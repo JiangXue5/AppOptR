@@ -22,115 +22,154 @@
       })();
     </script>
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#f4f5f7" id="mtc" />
+    <meta name="theme-color" content="#f7f7f7" id="mtc" />
     <title>AppOpt</title>
     <style>
-      /* tokens */
+      /* tokens: MIUIX palette */
       :root {
-        --accent: #0a9d98;
-        --accent-fill: #067a76;
-        --accent-ink: #07807c;
+        --rt: #ff9500; --ok: #34c759; --warn: #ff9f0a;
+        --e: #34c759; --p: #3482ff; --hp: #af52de; --all: #8e8e93;
+        --warn-bg: rgba(255, 159, 10, 0.16);
+        --r: 16px; --rc: 10px;
+        --font: "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", system-ui, -apple-system, "PingFang SC", sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color-scheme: light dark;
+        --accent: #3482ff;
+        --accent-fill: #2f6fe4;
+        --accent-ink: #2a67d6;
         --accent-fg: #fff;
-        --rt: #ff9500;
-        --ok: #34c759;
-        --warn: #ff9f0a;
         --ok-t: #1d7a37;
         --warn-t: #a35a00;
-        --err: #ff453a;
-        --err-t: #bf1f16;
-        /* 红底白字的填充色：--err 直接压白字只有 3.4:1，
-           而错误条、危险按钮上的字都是 13-14px 正文，AA 要 4.5。
-           加深到 #c0281f 后白字 5.9:1，深色主题下同样够用 */
-        --err-fill: #c0281f;
-        --badge-ink: #05605d;
-        --badge-p-ink: #0b57a4;
-        --e: #34c759;
-        --p: #0a84ff;
-        --hp: #af52de;
-        --all: #8e8e93;
-        /* 三档核心的文字色：淡底上的强调色单独给出，不要在 .chip 里写死 */
+        --err: #e94634;
+        --err-t: #c43324;
+        --err-fill: #d03a2a;
+        --badge-ink: #2a67d6;
+        --badge-p-ink: #2a67d6;
         --e-ink: #1d7a37;
-        --p-ink: #0a5fa8;
+        --p-ink: #1f5fc9;
         --hp-ink: #7b34a6;
-        --warn-bg: rgba(255, 159, 10, 0.16);
-        --toast-bg: #1c2026;
-        --toast-fg: #fff;
-        --toast-act: #5ee0d9;
-        --toast-x: #aab;
-        --toast-err-bg: #3a1414;
-        --bg: #f4f5f7;
+        --toast-bg: #2b2b2b;
+        --toast-act: #7fb0ff;
+        --toast-x: #b5b5b5;
+        --toast-err-bg: #5a1d17;
+        --bg: #f7f7f7;
         --card: #fff;
-        --line: rgba(0, 0, 0, 0.08);
-        --line2: rgba(0, 0, 0, 0.04);
-        --fg: #111417;
-        --sub: #5b6270;
-        --chip: rgba(0, 0, 0, 0.05);
-        --r: 14px;
-        --rc: 8px;
-        --font: system-ui, -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
-        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        --tab-h: 56px;
-        /* 原生控件（select、滚动条、复选框、日期选择器）跟着 data-theme 走。
-           <meta name="color-scheme"> 只跟随系统，手动选深色时这些控件仍是浅色。
-           没有 data-theme（脚本没跑起来）时交给 light dark 跟随系统 */
-        color-scheme: light dark;
+        --line: rgba(0,0,0,.09);
+        --line2: rgba(0,0,0,.06);
+        --fg: #000;
+        --sub: rgba(0,0,0,.6);
+        --chip: rgba(0,0,0,.05);
+        --field: #f0f0f0;
+        --btn2: rgba(0,0,0,.06);
+        --h2c: #666d8a;
+        --seg-on: #fff;
+        /* 分段控件选中项的文字：与 --accent-ink 分开，深色下需要更亮才够 4.5 */
+        --seg-fg: #2a67d6;
+        --sw-off: #e6e6e6;
+        --tert: rgba(52,130,255,.12);
+        /* toast 是深底，文字必须显式给白：--fg 在浅色下是黑的 */
+        --toast-fg: #fff;
+        --glass: rgba(255,255,255,.88);
+        --glass-top: rgba(247,247,247,.92);
+        --glass-edge: rgba(255,255,255,.7);
+        --glass-hi: rgba(255,255,255,.95);
+        --glass-lo: rgba(255,255,255,.35);
+        --glass-sheen: rgba(255,255,255,.4);
+        --glass-shadow: 0 0 0 .5px rgba(0,0,0,.07),0 10px 30px rgba(0,0,0,.14),0 2px 6px rgba(0,0,0,.06);
+        --ind: rgba(52,130,255,.14);
+        --shadow: 0 6px 20px rgba(0,0,0,.14);
+        --glass-solid: #fff;
       }
-      :root[data-theme="light"] {
-        color-scheme: light;
-      }
+      :root[data-theme="light"] { color-scheme: light; }
       :root[data-theme="dark"] {
         color-scheme: dark;
-        --accent: #3dd6cf;
-        --accent-fill: #3dd6cf;
-        --accent-ink: #4fe0d8;
-        --accent-fg: #03201f;
+        --accent: #277af7;
+        --accent-fill: #2a70e8;
+        --accent-ink: #5b9dff;
+        --accent-fg: #fff;
         --ok-t: #34c759;
         --warn-t: #ff9f0a;
+        --err: #f12522;
         --err-t: #ff6b60;
-        --badge-ink: #5ee6df;
-        --badge-p-ink: #6fb6ff;
+        --err-fill: #c0281f;
+        --badge-ink: #6aa7ff;
+        --badge-p-ink: #6aa7ff;
         --e-ink: #5be07f;
-        --p-ink: #5aa9ff;
+        --p-ink: #6aa7ff;
         --hp-ink: #c98bff;
-        --toast-bg: #2a2f37;
-        --toast-err-bg: #4a1a1a;
+        --toast-bg: #3a3a3c;
+        --toast-act: #7fb0ff;
         --toast-x: #b9c0cc;
-        --bg: #0e1013;
-        --card: #181b20;
-        --line: rgba(255, 255, 255, 0.09);
-        --line2: rgba(255, 255, 255, 0.045);
-        --fg: #eef1f5;
-        --sub: #9aa3b2;
-        --chip: rgba(255, 255, 255, 0.07);
+        --toast-err-bg: #5a1d17;
+        --bg: #000;
+        --card: #242424;
+        --line: rgba(255,255,255,.1);
+        --line2: rgba(255,255,255,.06);
+        --fg: #f2f2f2;
+        --sub: rgba(255,255,255,.55);
+        --chip: rgba(255,255,255,.08);
+        --field: #333;
+        --btn2: rgba(255,255,255,.1);
+        --h2c: #8f95ad;
+        --seg-on: #3a3a3a;
+        --seg-fg: #6aa7ff;
+        --sw-off: #505050;
+        --tert: rgba(39,122,247,.22);
+        --glass: rgba(44,44,46,.84);
+        --glass-top: rgba(0,0,0,.88);
+        --glass-edge: rgba(255,255,255,.14);
+        --glass-hi: rgba(255,255,255,.28);
+        --glass-lo: rgba(255,255,255,.08);
+        --glass-sheen: rgba(255,255,255,.08);
+        --glass-shadow: 0 0 0 .5px rgba(255,255,255,.1),0 12px 32px rgba(0,0,0,.6);
+        --ind: rgba(255,255,255,.16);
+        --shadow: 0 6px 20px rgba(0,0,0,.5);
+        --glass-solid: #242424;
       }
-      /* 无 JS 兜底：脚本没跑起来（CSP、老 WebView、样式先到脚本后到）时，
-         系统深色也要能落到深色，而不是先白一屏。显式选了主题时上面那条优先，
-         因为一旦有 data-theme，:not([data-theme]) 就不匹配了。
-         注意：这里的取值必须与 [data-theme="dark"] 保持一致 */
       @media (prefers-color-scheme: dark) {
         :root:not([data-theme]) {
-          --accent: #3dd6cf;
-          --accent-fill: #3dd6cf;
-          --accent-ink: #4fe0d8;
-          --accent-fg: #03201f;
+          --accent: #277af7;
+          --accent-fill: #2a70e8;
+          --accent-ink: #5b9dff;
+          --accent-fg: #fff;
           --ok-t: #34c759;
           --warn-t: #ff9f0a;
+          --err: #f12522;
           --err-t: #ff6b60;
-          --badge-ink: #5ee6df;
-          --badge-p-ink: #6fb6ff;
+          --err-fill: #c0281f;
+          --badge-ink: #6aa7ff;
+          --badge-p-ink: #6aa7ff;
           --e-ink: #5be07f;
-          --p-ink: #5aa9ff;
+          --p-ink: #6aa7ff;
           --hp-ink: #c98bff;
-          --toast-bg: #2a2f37;
-          --toast-err-bg: #4a1a1a;
+          --toast-bg: #3a3a3c;
+          --toast-act: #7fb0ff;
           --toast-x: #b9c0cc;
-          --bg: #0e1013;
-          --card: #181b20;
-          --line: rgba(255, 255, 255, 0.09);
-          --line2: rgba(255, 255, 255, 0.045);
-          --fg: #eef1f5;
-          --sub: #9aa3b2;
-          --chip: rgba(255, 255, 255, 0.07);
+          --toast-err-bg: #5a1d17;
+          --bg: #000;
+          --card: #242424;
+          --line: rgba(255,255,255,.1);
+          --line2: rgba(255,255,255,.06);
+          --fg: #f2f2f2;
+          --sub: rgba(255,255,255,.55);
+          --chip: rgba(255,255,255,.08);
+          --field: #333;
+          --btn2: rgba(255,255,255,.1);
+          --h2c: #8f95ad;
+          --seg-on: #3a3a3a;
+          --seg-fg: #6aa7ff;
+          --sw-off: #505050;
+          --tert: rgba(39,122,247,.22);
+          --glass: rgba(44,44,46,.84);
+          --glass-top: rgba(0,0,0,.88);
+          --glass-edge: rgba(255,255,255,.14);
+          --glass-hi: rgba(255,255,255,.28);
+          --glass-lo: rgba(255,255,255,.08);
+          --glass-sheen: rgba(255,255,255,.08);
+          --glass-shadow: 0 0 0 .5px rgba(255,255,255,.1),0 12px 32px rgba(0,0,0,.6);
+          --ind: rgba(255,255,255,.16);
+          --shadow: 0 6px 20px rgba(0,0,0,.5);
+          --glass-solid: #242424;
         }
       }
 
@@ -275,7 +314,7 @@
         font-size: 13px;
         font-weight: 600;
         color: var(--sub);
-        margin: 16px 4px 7px;
+        margin: 18px 16px 8px;
       }
       .h2:first-child {
         margin-top: 2px;
@@ -801,7 +840,6 @@
       .toast {
         position: fixed;
         left: 50%;
-        bottom: calc(var(--tab-h) + 14px + env(safe-area-inset-bottom));
         transform: translateX(-50%) translateY(8px);
         background: var(--toast-bg);
         color: var(--toast-fg);
@@ -848,78 +886,7 @@
       .toast.err {
         background: var(--toast-err-bg);
       }
-      @media (min-width: 900px) {
-        .toast {
-          bottom: 24px;
-        }
-      }
-      .tabbar {
-        display: flex;
-        height: calc(var(--tab-h) + env(safe-area-inset-bottom));
-        padding-bottom: env(safe-area-inset-bottom);
-        background: var(--card);
-        border-top: 1px solid var(--line);
-        flex-shrink: 0;
-      }
-      .tab {
-        flex: 1;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        justify-content: center;
-        gap: 2px;
-        /* 标签是导航的一部分，不是正文：11px 是允许的下限 */
-        font-size: 11px;
-        color: var(--sub);
-      }
-      .tab svg {
-        width: 22px;
-        height: 22px;
-        stroke: currentColor;
-        fill: none;
-        stroke-width: 1.8;
-        stroke-linecap: round;
-        stroke-linejoin: round;
-      }
-      .tab.on {
-        color: var(--accent-ink);
-        font-weight: 600;
-      }
-      @media (min-width: 900px) {
-        .app {
-          flex-direction: row;
-        }
-        .tabbar {
-          order: -1;
-          flex-direction: column;
-          width: 72px;
-          height: 100vh;
-          height: 100dvh;
-          border-top: 0;
-          border-right: 1px solid var(--line);
-          padding: 8px 0;
-          justify-content: flex-start;
-          gap: 2px;
-        }
-        .tab {
-          flex: 0 0 auto;
-          width: 100%;
-          height: 58px;
-        }
-        .page {
-          padding: 18px 24px 40px;
-        }
-        .rq {
-          padding-top: 18px;
-          margin-top: -18px;
-          top: -18px;
-        }
-        .wrap {
-          max-width: 820px;
-          margin: 0 auto;
-        }
-      }
-
+      
       /* pages */
       .hero {
         display: flex;
@@ -1199,7 +1166,6 @@
       .fab {
         position: fixed;
         right: 16px;
-        bottom: calc(var(--tab-h) + 18px + env(safe-area-inset-bottom));
         width: 56px;
         height: 56px;
         border-radius: 50%;
@@ -2215,19 +2181,123 @@
           transition: none !important;
         }
       }
+
+      /* ===== MIUIX layer: flat cards, large title, floating liquid-glass dock ===== */
+      :root {
+        --top-h: calc(52px + env(safe-area-inset-top));
+        --dock-h: 64px;
+        --dock-b: max(16px, calc(env(safe-area-inset-bottom) + 8px));
+        --dock-space: calc(var(--dock-h) + var(--dock-b) + 34px);
+        --spring: cubic-bezier(0.34, 1.4, 0.5, 1);
+      }
+      .col { position: relative; }
+      .wrap { max-width: 820px; margin: 0 auto; }
+      /* top bar: transparent at rest, glass once the page has scrolled */
+      .top { position: absolute; inset: 0 0 auto 0; z-index: 20; height: var(--top-h); background: none; border: 0; isolation: isolate;
+        /* 28px = 页面 12px + 大标题 16px，顶栏标题与 .lt 左缘对齐 */
+        padding: env(safe-area-inset-top) calc(28px + env(safe-area-inset-right)) 0 calc(28px + env(safe-area-inset-left)); }
+      .top::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--glass-top);
+        -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6);
+        box-shadow: 0 .5px 0 var(--line); opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+      .top.sc::before { opacity: 1; }
+      .top .t { display: inline-grid; font-size: 17px; font-weight: 600;
+        /* 固定最小宽度：「AppOpt」实测 66px，切到两字页名时状态点只挪 2px，
+           不会左右跳一大截，也不会在常态下留出过大空隙 */
+        min-width: 64px; }
+      .top .t i { grid-area: 1 / 1; font-style: normal; transition: opacity 0.2s, transform 0.2s; }
+      .top .t .tb { opacity: 0; transform: translateY(6px); }
+      .top.sc .t .ta { opacity: 0; transform: translateY(-6px); }
+      .top.sc .t .tb { opacity: 1; transform: none; }
+      .banner { position: absolute; z-index: 19; left: 12px; right: 12px; top: calc(var(--top-h) + 4px); border-radius: 14px; box-shadow: var(--shadow); }
+      .page { padding: 0 calc(12px + env(safe-area-inset-right)) var(--dock-space) calc(12px + env(safe-area-inset-left)); overscroll-behavior: contain; }
+      .page::before { content: ""; display: block; height: var(--top-h); }
+      #pg-rules { padding-bottom: calc(var(--dock-space) + 76px); }
+      .lt { font-size: 32px; line-height: 1.2; font-weight: 700; padding: 6px 16px 14px; }
+      .h2 { color: var(--h2c); }
+      .rq { top: var(--top-h); margin: 0; padding: 2px 0 8px; }
+      /* flat surfaces */
+      .card, .stat, .rrow, .gl, .search, .fchip { border-color: transparent; }
+      .stat, .rrow { border-radius: 16px; }
+      .trow, .fitem, .kv div { border-radius: 12px; }
+      .trow, .kv div, .fitem, .ev, .step { background: var(--field); }
+      .step { border-color: transparent; border-radius: 12px; }
+      .search { height: 44px; border-radius: 16px; }
+      .pk-in, .gi input.txt, .rtrow input.nm, .rtrow select, .qin, .gate input { background: var(--field); border-color: transparent; border-radius: 12px; }
+      .trow input { border-color: transparent; }
+      .seg { background: var(--field); border-radius: 14px; padding: 3px; }
+      .seg button { border-radius: 11px; }
+      .seg button.on { background: var(--seg-on); color: var(--seg-fg); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.1); }
+      .badge { background: var(--tert); }
+      .badge.proc { background: var(--chip); color: var(--sub); }
+      .btn { border-radius: 16px; }
+      .btn.sm { border-radius: 12px; }
+      .btn.ghost { background: var(--btn2); border: 0; color: var(--fg); }
+      .icon { border-radius: 14px; }
+      /* switch 49x28, thumb 20 (miuix Switch.kt) */
+      .sw { width: 49px; }
+      .sw button { background: var(--sw-off); }
+      .sw button::after { top: 4px; left: 4px; width: 20px; height: 20px; transition: transform 0.3s var(--spring); }
+      .sw button.on { background: var(--accent); }
+      .sw button.on.rt { background: var(--rt); }
+      .sw button.on::after { transform: translateX(21px); }
+      /* overlays */
+      .mask { background: rgba(0, 0, 0, 0.4); }
+      .sheet { border-radius: 28px 28px 0 0; animation: up 0.32s var(--spring); }
+      .grab i { width: 40px; background: rgba(128, 128, 128, 0.4); }
+      @media (min-width: 900px) { .sheet { border-radius: 24px; }
+        /* 宽屏内容居中在 820px，顶栏文字若不跟随就会贴在屏幕两角 */
+        .top { padding-left: max(20px, calc((100% - 820px) / 2 + 16px));
+               padding-right: max(20px, calc((100% - 820px) / 2 + 16px)); } }
+      .gate .box { border-radius: 24px; }
+      .nav { background: var(--bg); border-bottom: 0; }
+      .toast { bottom: calc(var(--dock-b) + var(--dock-h) + 14px); border-radius: 16px; }
+      .fab { width: 60px; height: 60px; right: calc(16px + env(safe-area-inset-right)); bottom: calc(var(--dock-b) + var(--dock-h) + 16px); box-shadow: var(--shadow); }
+      /* floating liquid-glass dock: blur + saturate, bevelled rim, springy lens indicator.
+         Only transforms animate; backdrop-filter covers just the 440x64 pill. */
+      .tabbar { position: fixed; z-index: 30; left: 50%; bottom: var(--dock-b); width: min(calc(100% - 24px), 440px); height: var(--dock-h);
+        padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px; transform: translateX(-50%);
+        background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.9); backdrop-filter: blur(26px) saturate(1.9);
+        box-shadow: var(--glass-shadow); isolation: isolate; }
+      .tabbar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+        background: linear-gradient(180deg, var(--glass-sheen), transparent 55%);
+        box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1.5px 1px -0.5px var(--glass-hi), inset 0 -1.5px 1px -0.5px var(--glass-lo); }
+      .tab-ind { position: absolute; z-index: 0; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 5);
+        transform: translateX(calc(var(--i, 0) * 100%)); pointer-events: none; }
+      .tabbar.rdy .tab-ind { transition: transform 0.5s var(--spring); }
+      .tab-ind i { position: absolute; inset: 0; border-radius: 999px; background: var(--ind);
+        box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1px 1px var(--glass-hi), 0 2px 8px rgba(0, 0, 0, 0.08);
+        transition: transform 0.25s var(--spring); }
+      .tabbar.press .tab-ind i { transform: scale(1.1); }
+      .tabbar.mv .tab-ind i { animation: squish 0.45s var(--spring); }
+      @keyframes squish { 0% { transform: scale(1); } 30% { transform: scale(1.16, 0.92); } 100% { transform: scale(1); } }
+      .tab { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+        gap: 2px; font-size: 11.5px; color: var(--sub); border-radius: 999px; text-align: center; transition: color 0.2s; }
+      .tab svg { width: 24px; height: 24px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+        transition: transform 0.35s var(--spring); }
+      .tab.on { color: var(--accent-ink); font-weight: 600; }
+      .tab.on svg { transform: scale(1.08); }
+      @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+        .tabbar { background: var(--glass-solid); }
+        .top::before { background: var(--bg); }
+      }
+      @media (prefers-reduced-transparency: reduce) {
+        .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+        .top::before { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+      }
     </style>
   </head>
   <body>
     <div class="app">
       <div class="col">
-        <header class="top">
-          <span class="t">AppOpt</span><span class="dot" id="dot" title="守护进程状态"></span
+        <header class="top" id="topbar">
+          <span class="t"><i class="ta">AppOpt</i><i class="tb" id="t-pg">概览</i></span><span class="dot" id="dot" title="守护进程状态"></span
           ><span class="r" id="top-sub"></span>
         </header>
         <div class="banner" id="banner" role="status" aria-live="polite" hidden>守护进程无响应，重试中…</div>
         <main class="main">
           <section class="page on" id="pg-over" data-pg="over" role="tabpanel" aria-labelledby="tb-over" tabindex="0">
             <div class="wrap">
+              <h1 class="lt">概览</h1>
               <div class="card">
                 <div class="hero" id="o-hero">
                   <div class="l">
@@ -2290,6 +2360,7 @@
           </section>
           <section class="page" id="pg-rules" data-pg="rules" role="tabpanel" aria-labelledby="tb-rules" tabindex="0">
             <div class="wrap">
+              <h1 class="lt">规则</h1>
               <div class="rq">
                 <div class="search">
                   <svg class="isvg" viewBox="0 0 24 24">
@@ -2323,6 +2394,7 @@
           </section>
           <section class="page" id="pg-sched" data-pg="sched" role="tabpanel" aria-labelledby="tb-sched" tabindex="0">
             <div class="wrap">
+              <h1 class="lt">调度</h1>
               <div class="card pad" id="c-rt">
                 <div class="h2 mt0">实时优先级（RT）</div>
                 <div class="seg" id="seg-rt">
@@ -2457,6 +2529,7 @@
           </section>
           <section class="page" id="pg-diag" data-pg="diag" role="tabpanel" aria-labelledby="tb-diag" tabindex="0">
             <div class="wrap">
+              <h1 class="lt">诊断</h1>
               <div class="fx mb10">
                 <button class="btn sm" id="d-copy">复制诊断报告</button><span class="sub" id="d-ts"></span>
               </div>
@@ -2512,6 +2585,7 @@
           </section>
           <section class="page" id="pg-set" data-pg="set" role="tabpanel" aria-labelledby="tb-set" tabindex="0">
             <div class="wrap">
+              <h1 class="lt">设置</h1>
               <div class="h2">运行方式</div>
               <div class="gl">
                 <div class="gi stack">
@@ -2688,6 +2762,7 @@
         </main>
       </div>
       <nav class="tabbar" id="tabbar" role="tablist" aria-label="主导航">
+        <span class="tab-ind" aria-hidden="true"><i></i></span>
         <button class="tab on" id="tb-over" data-tab="over" aria-controls="pg-over" role="tab" aria-selected="true">
           <svg viewBox="0 0 24 24">
             <path d="M4 15a8 8 0 0 1 16 0" />
@@ -3946,7 +4021,7 @@
           S.theme === "dark" || (auto && window.matchMedia && matchMedia("(prefers-color-scheme:dark)").matches);
         document.documentElement.dataset.theme = dark ? "dark" : "light";
         const m = $("mtc");
-        if (m) m.content = dark ? "#0e1013" : "#f4f5f7";
+        if (m) m.content = dark ? "#000000" : "#f7f7f7";
         document
           .querySelectorAll("#seg-theme button")
           .forEach((b) => b.classList.toggle("on", b.dataset.th === S.theme));
@@ -5671,6 +5746,7 @@
         const prev = document.querySelector(".page.on");
         if (prev) prev.__st = prev.scrollTop;
         S.tab = t;
+        uiTab(t);
         ls.set("appopt_tab", t);
         document.querySelectorAll(".tab").forEach((b) => {
           const on = b.dataset.tab === t;
@@ -5689,6 +5765,52 @@
         if (t === "diag") renderDiag();
         kick(t);
       }
+      /*! miuix chrome: dock indicator, collapsing title */
+      const TAB_NAMES = { over: "概览", rules: "规则", sched: "调度", diag: "诊断", set: "设置" };
+      function syncTop() {
+        const p = document.querySelector(".page.on");
+        /* 阈值必须很小：大标题从 top-h（52px）开始，滚过 4px 就会钻进顶栏，
+           等到 36px 才加玻璃会看到两行标题叠在一起 */
+        $("topbar").classList.toggle("sc", !!p && p.scrollTop > 4);
+        /* 大标题跟着滚出去时淡出：顶栏玻璃只盖到 52px，硬切会在下沿留半个字 */
+        const lt = p && p.querySelector(".lt");
+        if (lt) {
+          const k = Math.min(1, (p.scrollTop || 0) / 52);
+          /* 斜率而非线性：滚到 30px 时就该基本看不见，否则下沿一直挂着半个字 */
+          lt.style.opacity = k < 0.02 ? "" : String(Math.max(0, 1 - k * 1.7));
+        }
+      }
+      function uiTab(t) {
+        const bar = $("tabbar");
+        const first = !bar.classList.contains("rdy");
+        bar.style.setProperty("--i", TABS.indexOf(t));
+        $("t-pg").textContent = TAB_NAMES[t] || "";
+        if (first) requestAnimationFrame(() => requestAnimationFrame(() => bar.classList.add("rdy")));
+        else bar.classList.add("mv");
+        requestAnimationFrame(() => requestAnimationFrame(syncTop));
+      }
+      (function () {
+        let raf = 0;
+        document.querySelector(".main").addEventListener(
+          "scroll",
+          () => {
+            if (!raf)
+              raf = requestAnimationFrame(() => {
+                raf = 0;
+                syncTop();
+              });
+          },
+          { capture: true, passive: true },
+        );
+        const bar = $("tabbar");
+        bar.addEventListener("pointerdown", (e) => {
+          if (e.target.closest(".tab")) bar.classList.add("press");
+        });
+        ["pointerup", "pointercancel", "pointerleave"].forEach((n) =>
+          bar.addEventListener(n, () => bar.classList.remove("press")),
+        );
+        bar.addEventListener("animationend", () => bar.classList.remove("mv"));
+      })();
       $("tabbar").addEventListener("click", (e) => {
         const b = e.target.closest("[data-tab]");
         if (b) switchTab(b.dataset.tab);
