@@ -143,7 +143,11 @@ pub fn plan_target(
             source,
             reason: "与所在组无交集",
         },
-        GroupFit::Clamp(_, _) if migrate => Target {
+        // 系统后台组是内核有意把线程压在小核上的。respect 下按交集就地绑，
+        // 不往自有组搬：搬过去下一轮系统改组时又把它搬回来，真机日志里就是
+        // 每分钟 300-500 次「组上限」——写进去、立刻被收走，除了耗 CPU
+        // 没有任何效果，还会让后台线程短暂拿到大核。takeover 才抢归属
+        GroupFit::Clamp(_, _) if migrate && !(respect && group == SysGroup::Background) => Target {
             cpus: *want,
             blocked: false,
             clipped: None,
@@ -556,14 +560,47 @@ mod tests {
         assert_eq!(t.cpus, rule);
     }
 
-    /// 迁组路径不受组生效集合裁剪：迁进自己的组后组就是我们建的那一个
+    /// respect 下后台组不抢归属：按交集就地绑。搬进自有组下一轮又被系统
+    /// 搬回来，真机日志里就是每分钟 300-500 次「组上限」，写进去立刻被收走
     #[test]
-    fn migrate_skips_group_clamp() {
-        // 4-7 与 0-3 无交集属于 Blocked，不是 Clamp；能迁组时 Clamp 直写全集
+    fn respect_keeps_background_threads_in_place() {
         let t = plan_target(
             &range("0-7"),
             SysGroup::Background,
             Some("0-3"),
+            true,
+            true,
+            PolicySource::UserRule,
+        );
+        assert_eq!(t.cpus, range("0-3"));
+        assert!(!t.blocked);
+        assert_eq!(t.clipped.as_deref(), Some("0-3"));
+    }
+
+    /// takeover 仍要迁组：用户明确要拿完整集合
+    #[test]
+    fn takeover_migrates_background_out() {
+        let t = plan_target(
+            &range("0-7"),
+            SysGroup::Background,
+            Some("0-3"),
+            false,
+            true,
+            PolicySource::UserRule,
+        );
+        assert_eq!(t.cpus, range("0-7"));
+        assert!(!t.blocked);
+        assert!(t.clipped.is_none());
+    }
+
+    /// 前台组不受这条影响：迁进自有组是为了让线程拿到完整集合，
+    /// 前台组不会像后台组那样被系统反复收回
+    #[test]
+    fn respect_still_migrates_foreground_clamp() {
+        let t = plan_target(
+            &range("0-7"),
+            SysGroup::Foreground,
+            Some("0-5"),
             true,
             true,
             PolicySource::UserRule,

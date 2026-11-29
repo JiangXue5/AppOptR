@@ -1532,10 +1532,10 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         tag(
             "周期",
             &format!(
-                "组上限 {} {}；线程被系统放回这些组，规则集合超出该组可用集合，\
-                 每轮已拉回规则集合——系统行为，不是绑定失败",
-                caps,
-                segs.join("、")
+                "组上限 {caps} 次（同一线程每轮各计一次）：{list}；规则集合超出该组\
+                 可用集合，respect 下按交集就地绑定、不再往自有组搬——系统有意\
+                 压在小核，不是绑定失败",
+                list = segs.join("、")
             ),
         );
         // 谁被搬得最勤，直接给名字：用户看到「被改 167 次」时想知道的正是这个
@@ -1998,6 +1998,11 @@ mod tests {
     use super::*;
     use crate::apply_affinity::AffinityOutcome;
 
+    /// 失败计数是进程级全局量，`cargo test` 默认多线程并行跑，两个测试互相
+    /// 埋点会让「差值断言」偶发失败（本机 4 核就复现过）。凡是要对 failed /
+    /// einval / eperm 做差值断言的测试，先拿这把锁
+    static FAIL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn counters_split_by_outcome() {
         let before = snapshot().aff;
@@ -2013,6 +2018,7 @@ mod tests {
 
     #[test]
     fn failure_buckets_by_errno() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let before = snapshot().aff;
         let mut set = CpuSet::new();
         set.set(1);
@@ -2026,6 +2032,7 @@ mod tests {
 
     #[test]
     fn fail_samples_keep_one_row_per_thread_and_errno() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let set = set_of(&[4, 5, 6]);
         note_failure(999_998, "ProbeThread", &set, libc::ENOSYS);
         note_failure(999_998, "ProbeThread", &set, libc::ENOSYS);

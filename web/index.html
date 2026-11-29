@@ -2445,7 +2445,9 @@
                 </div>
                 <div id="l-body"></div>
                 <div class="sub cfoot">
-                  影子价格 λ 越高，说明该层越挤。分配按线程数占比计，容量是该层核数占比；两者对齐即收敛。
+                  影子价格 λ 越高，说明该层越挤。分配是近 8 个窗口的指数平滑值（不是单窗快照），容量是该层核数占比；两者对齐即收敛。
+                  收敛后还要连续稳 3 轮才会真的改绑核，避免抖一窗就动一次。
+                  样本不足（前台退到后台、只剩几十条系统线程）时冻结 λ：分配显示「—」，误差只说明此刻偏了多少。
                   是否按它改绑核，由调度页的 λmod 模式决定：按应用开启时，只对勾选的应用生效。
                 </div>
               </div>
@@ -5343,6 +5345,7 @@
         if (!ok) return;
         $("l-state").textContent = (l.state || "—") + (num(l.threads) ? " · " + num(l.threads) + " 线程" : "");
         const pct = (v) => Math.round(num(v));
+        const small = l.state === "样本不足";
         const rows = l.tiers
           .map(
             (t, i) =>
@@ -5351,22 +5354,33 @@
               '</span><span class="v sub mono">λ ' +
               num((l.lambda || [])[i]).toFixed(2) +
               " · 分配 " +
-              pct((l.share || [])[i]) +
-              "% → 容量 " +
+              (small ? "—" : pct((l.share || [])[i]) + "%") +
+              " → 容量 " +
               pct(t.rho) +
               "%</span></div>",
           )
           .join("");
-        const small = l.state === "样本不足";
         const tail = small
           ? '<div class="row"><span class="k">本轮</span><span class="v sub">样本太少，模型未更新（误差 ' +
             num(l.err).toFixed(1) +
             "%）· 前台回来会自动恢复</span></div>"
-          : '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
-            num(l.err).toFixed(1) +
-            "% · 已迭代 " +
-            num(l.rounds) +
-            " 轮</span></div>";
+          : l.state === "已收敛"
+            ? '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
+              num(l.err).toFixed(1) +
+              "%（采纳线 8%）· 连续稳定 " +
+              num(l.stable) +
+              " 轮，已可被采纳 · 已迭代 " +
+              num(l.rounds) +
+              " 轮</span></div>"
+            : '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
+              num(l.err).toFixed(1) +
+              "% · " +
+              (num(l.err) <= 8
+                ? "已进采纳线，连续稳定 " + num(l.stable) + "/3 轮后才改绑核"
+                : "高于采纳线 8%，本轮不改绑核") +
+              " · 已迭代 " +
+              num(l.rounds) +
+              " 轮</span></div>";
         const picks = (l.picks || [])
           .slice(0, 5)
           .map(
@@ -5384,7 +5398,8 @@
           $("l-body"),
           rows +
             tail +
-            (picks ? '<div class="h2 lhead">模型认为该上大核的线程</div>' + picks : ""),
+            // 冻结窗口的 picks 与分配同源，一样不可信；后端已经清空，这里再挡一次
+            (picks && !small ? '<div class="h2 lhead">模型认为该上大核的线程</div>' + picks : ""),
           JSON.stringify(l),
         );
       }

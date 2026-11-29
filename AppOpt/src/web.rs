@@ -1345,6 +1345,7 @@ fn diag_json() -> String {
                 "cap_share": l.cap_share.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>(),
                 "err": (l.err * 1000.0).round() / 10.0,
                 "rounds": l.rounds,
+                "stable": l.stable,
                 "threads": l.threads,
                 "picks": l.picks.iter().map(|(comm, tid, tier, p)| json!({
                     "comm": comm,

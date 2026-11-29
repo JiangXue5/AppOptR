@@ -73,6 +73,36 @@ const MIN_SAMPLES: usize = 64;
 /// 此时旧 λ 对应的是另一批线程，继续迭代等于用前台的解去套后台
 const SAMPLE_DROP: f64 = 0.3;
 
+// ---- 分配占比的时间平滑与步长整形 ----
+/// 每窗口吸收的新样本比例，时间常数约 8 个窗口（40-80 秒）。
+///
+/// 上游把单窗口的 `s` 直接当梯度用，在离线回放里成立——那里线程集固定。
+/// 真机上相邻窗口的线程集一直在换（新进程启动、线程退出、PMU 采样窗口
+/// 错位），softmax 在 TEMP=0.1 下又极尖锐，同一批负载换个线程集就能把
+/// `s` 从 26/26/48 翻到 0/0/100。误差方向每窗翻转，净推进为 0：
+/// 实测 7 小时、118 轮，λ 只在 0.95-1.08 之间摆动，一次都没收敛。
+///
+/// 取 0.12 而不是 0.2：0.2 时交替窗口的稳态 EMA 仍有 ±8.9% 的摆动，
+/// 刚好在 8% 采纳线两侧擦来擦去；0.12 压到 ±5.1%，线内
+const SHARE_EMA: f64 = 0.12;
+/// 步长增益随相对误差增长：10% 时 1.7，50% 时 2.8，200% 起封顶 3.0。
+/// 冷启动那种 300% 误差不该等几十轮才挪一步；收敛点附近增益回到 1，
+/// 不会在线上猛冲
+const GAIN_REL_REF: f64 = 0.1;
+const GAIN_MAX: f64 = 3.0;
+/// 单步 λ 增量上限。`share` 对 λ 的最敏感处（p≈0.5）导数约 2.5/单位 λ，
+/// 0.08 对应份额变化 0.2，不会越过目标；再大就是过冲振荡
+const MAX_STEP: f64 = 0.08;
+/// 份额差的饱和点。步长按 `raw·C/(C+|raw|)` 整形：小误差时系数≈1，
+/// 精度不丢；大误差时步长趋近 C 而不是同比放大
+const STEP_SAT: f64 = 0.35;
+/// 相对误差死区。低于它不再推进该层：收敛线是 8%，这里留 1.5% 余量，
+/// 只是不让已经对齐的层继续磨——λ 在 rho 附近来回蹭同样是一次都没收敛
+const ERR_DEAD: f64 = 0.015;
+/// 连续收敛多少轮才允许采纳。擦线一个窗口就改绑核，抖动一次就全退回来，
+/// 而每次改绑都是一次丢缓存。3 轮 ≈ 15-30 秒，代价可接受
+const ADOPT_STABLE: u32 = 3;
+
 /// 一层核的静态属性。层序：e_core → p_core → hp_core（低性能在前）
 #[derive(Clone, Debug)]
 pub struct TierInfo {
@@ -108,6 +138,13 @@ struct Lambda {
     rounds: u64,
     /// 上一窗口的活跃样本数。用于识别「样本骤降」，见 `SAMPLE_DROP`
     last_n: usize,
+    /// 分配占比的 EMA。驱动 λ 与收敛判定的是它，不是单窗口快照
+    share_ema: Vec<f64>,
+    /// EMA 是否已用实测值起算。首窗直接照抄，不从 0 爬——从 0 起步会让
+    /// 头几轮误差只有半量，λ 白推一段
+    ema_init: bool,
+    /// 连续满足收敛线的轮数，用于采纳滞回
+    stable: u32,
     congestion: Congestion,
 }
 
@@ -138,6 +175,8 @@ pub struct LambdaPlan {
     pub gamma: f64,
     /// 累计推进轮数
     pub rounds: u64,
+    /// 连续满足收敛线的轮数。未达 `ADOPT_STABLE` 时不给采纳
+    pub stable: u32,
     pub threads: usize,
     /// (线程名, tid, 建议层, 该层概率)，按概率降序
     pub picks: Vec<(String, i32, usize, f64)>,
@@ -167,8 +206,33 @@ impl LambdaPlan {
             .map(|t| format!("{:.0}", t.rho * 100.0))
             .collect::<Vec<_>>()
             .join("/");
+        // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。误差照报——
+        // 它说明「此刻偏了多少」；分配不能报，否则读者会把噪声当成配额结论
+        let assign = if self.state == "样本不足" {
+            format!("分配 — → 容量 {rho}%")
+        } else {
+            // 标「平滑」：这是 5 窗 EMA，不是单窗口快照。读者拿它跟
+            // 同一行的受管线程数对不上时，得知道对不上是设计如此
+            format!("分配 {sh}%（平滑） → 容量 {rho}%")
+        };
+        // 「收敛中」不只是学习进度：误差高于采纳线时这条线程根本不会被
+        // λmod 改绑核。日志里 7 小时全是「收敛中 + λmod 0」时，读者会以为
+        // 执行开关没生效——把这句话写出来
+        let note = match self.state {
+            // 压到线内但连续轮数不够：这时最容易误读成「明明收敛了为什么不动」
+            "收敛中" if self.err <= crate::arbiter::CONVERGED_ERR => format!(
+                "（已进采纳线，需连续稳定 {}/{ADOPT_STABLE} 轮才改绑核）",
+                self.stable
+            ),
+            "收敛中" => format!(
+                "（误差高于采纳线 {:.0}%，本轮未改绑核）",
+                crate::arbiter::CONVERGED_ERR * 100.0
+            ),
+            "已收敛" => "（可被采纳）".to_string(),
+            _ => String::new(),
+        };
         format!(
-            "{} 层 ｜ λ {} ｜ 分配 {sh}% → 容量 {rho}% ｜ 误差 {:.1}% ｜ γ {:.2} ｜ {}",
+            "{} 层 ｜ λ {} ｜ {assign} ｜ 误差 {:.1}% ｜ γ {:.2} ｜ {}{note}",
             self.tiers.len(),
             lam,
             self.err * 100.0,
@@ -239,6 +303,9 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
             gamma: 1.0,
             rounds: 0,
             last_n: 0,
+            share_ema: Vec::new(),
+            ema_init: false,
+            stable: 0,
             congestion: Congestion {
                 cone: 1.0,
                 ..Default::default()
@@ -271,6 +338,10 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
     let small = too_small(n, prev_n);
     lm.last_n = n;
     if small {
+        // 换了一批线程：旧 EMA 描述的是前台，留着会把后台窗口也往
+        // 前台的份额上拉。下个窗口从实测重新起算，滞回也清零
+        lm.ema_init = false;
+        lm.stable = 0;
         let err = lm.rel_err(&s);
         let plan = LambdaPlan {
             state: "样本不足",
@@ -281,6 +352,7 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
             err,
             gamma: lm.gamma,
             rounds: lm.rounds,
+            stable: lm.stable,
             threads: n,
             picks: Vec::new(),
         };
@@ -292,6 +364,13 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
     }
 
     let err = lm.advance(&s, n);
+    // 平滑后的份额才是「模型此刻认为的分配」，也是判定收敛的那一份。
+    // 报瞬时值会出现「分配 0/0/100 却已收敛」这种自相矛盾的日志
+    let share = lm.share_ema.clone();
+    // 滞回没满时 hint 顶一个大误差：裁决层只做 `<= CONVERGED_ERR` 比较，
+    // 这样不用给 arbiter 加状态机，也不会被「刚好擦线一个窗口」骗到
+    let adopt = err <= crate::arbiter::CONVERGED_ERR && lm.stable >= ADOPT_STABLE;
+    let hint_err = if adopt { err } else { f64::MAX };
 
     // 最终 λ 下的每线程建议。展示用 argmax：pick_tier 每轮重采样会让同一
     // 线程在两轮之间跳层，面板上看着像统计坏了（上游只在真正绑核时才需要采样）
@@ -307,7 +386,7 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
                 f.tid,
                 Hint {
                     cpus: lm.tiers[best].cpus,
-                    err,
+                    err: hint_err,
                 },
             );
             (f.comm.clone(), f.tid, best, p)
@@ -317,18 +396,15 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
     picks.truncate(MAX_PICKS);
 
     let plan = LambdaPlan {
-        state: if err <= crate::arbiter::CONVERGED_ERR {
-            "已收敛"
-        } else {
-            "收敛中"
-        },
+        state: if adopt { "已收敛" } else { "收敛中" },
         tiers: lm.tiers.clone(),
         lambda: lm.lambda.clone(),
-        share: s,
+        share,
         cap_share: cap_share(&lm.tiers),
         err,
         gamma: lm.gamma,
         rounds: lm.rounds,
+        stable: lm.stable,
         threads: feats.len(),
         picks,
     };
@@ -360,15 +436,41 @@ impl Lambda {
         })
     }
 
-    /// 迭代一次 λ。上游原式：`λ = max(0, λ + γ·η·err)`，没有单步限幅，
-    /// 靠 γ 阻尼压过冲
+    /// 迭代一次 λ。上游原式 `λ = max(0, λ + γ·η·(s-rho))` 线性无界，这里在
+    /// 三处整形：
+    ///
+    /// 1. 增益随相对误差增长（`gain`）：核数少的层同样一个份额偏差意味着
+    ///    更大的相对偏差，本来就需要更大的推力；
+    /// 2. 份额差经 `STEP_SAT` 饱和：小误差仍保线性精度，大误差不再同比放大；
+    /// 3. 单步增量封顶 `MAX_STEP`，并让相对误差进 `ERR_DEAD` 的层停手——
+    ///    已经对齐的层继续磨，只会让 λ 在 rho 附近空转
     fn step_lambdas(&mut self, s: &[f64]) {
         let gamma = self.gamma;
         for r in 0..self.m() {
             let cap = self.capacity(r);
-            let err = s[r] - cap;
-            self.lambda[r] = (self.lambda[r] + gamma * self.eta(r) * err).max(0.0);
+            let raw = s[r] - cap;
+            let rel = raw.abs() / cap.max(FLOAT_EPS);
+            if rel <= ERR_DEAD {
+                continue;
+            }
+            let shaped = raw * STEP_SAT / (STEP_SAT + raw.abs());
+            let step = (gamma * self.eta(r) * gain(rel) * shaped).clamp(-MAX_STEP, MAX_STEP);
+            self.lambda[r] = (self.lambda[r] + step).max(0.0);
         }
+    }
+
+    /// 把实测份额并入 EMA，返回平滑后的份额。首窗（或场景切换后 `ema_init`
+    /// 被清）直接照抄实测值：从 0 爬升会让头几轮误差只有半量，λ 白推一段
+    fn smooth_share(&mut self, s: &[f64]) -> Vec<f64> {
+        if !self.ema_init || self.share_ema.len() != s.len() {
+            self.share_ema = s.to_vec();
+            self.ema_init = true;
+        } else {
+            for (e, &v) in self.share_ema.iter_mut().zip(s) {
+                *e += SHARE_EMA * (v - *e);
+            }
+        }
+        self.share_ema.clone()
     }
 
     /// 单线程：各层权重与最优层
@@ -450,22 +552,24 @@ impl Lambda {
         (assign, s)
     }
 
-    /// 用 solve 的累积量推进 λ 与 gamma，返回最大相对误差
-    fn advance(&mut self, s: &[f64], n_threads: usize) -> f64 {
-        // 误差统计（先算，供 boost 使用）
-        let max_rel = self.rel_err(s);
+    /// 用 solve 的累积量推进 λ 与 gamma，返回最大相对误差。
+    ///
+    /// 分工要分清：**误差与 λ 推进吃平滑份额**（方向要稳），**拥堵度量吃
+    /// 瞬时份额**（系统真的在剧烈变化时才该压学习率）。反过来会让阻尼
+    /// 跟着采样噪声走，把学习率长期压在 0.2 上
+    fn advance(&mut self, s_raw: &[f64], n_threads: usize) -> f64 {
+        let s = self.smooth_share(s_raw);
+        let max_rel = self.rel_err(&s);
 
         // 拥塞感知阻尼：系统变化剧烈时压低学习率。
         // 缺失时 γ 峰值达 8（误差 26 时单步 Δλ≈21）→ 必然过冲，
         // 表现为 λ 在约束间反复拉扯、长时间不收敛。
         let gamma = {
             let cg = &mut self.congestion;
-            // v_fr：层分配分布的相对变化率（相邻周期 s 的归一化变化）
+            // v_fr：相邻窗口分配分布的相对变化率，用瞬时值
             let v_fr = if cg.prev_tier.len() == self.tiers.len() {
                 let mut sq = 0.0f64;
-                for kk in 0..self.tiers.len() {
-                    let a = s[kk];
-                    let b = cg.prev_tier[kk];
+                for (&a, &b) in s_raw.iter().zip(&cg.prev_tier) {
                     let avg = ((a + b) / 2.0).max(FLOAT_EPS);
                     let d = a - b;
                     sq += d * d / avg;
@@ -474,7 +578,7 @@ impl Lambda {
             } else {
                 0.0
             };
-            cg.prev_tier = s.to_vec();
+            cg.prev_tier = s_raw.to_vec();
             // dz：约束量变化 + 线程数变化率
             let dn = if cg.init && cg.n > 0 {
                 (n_threads as f64 - cg.n as f64).abs() / cg.n as f64
@@ -498,9 +602,16 @@ impl Lambda {
             (cg.cone * boost).clamp(0.05, 2.0)
         };
 
-        self.step_lambdas(s);
+        self.step_lambdas(&s);
         self.gamma = gamma;
         self.rounds = self.rounds.saturating_add(1);
+        // 采纳滞回：擦线一个窗口就改绑核，抖一次就全退回来，而每次改绑
+        // 都是一次丢缓存。连续 `ADOPT_STABLE` 轮在线内才算稳定收敛
+        if max_rel <= crate::arbiter::CONVERGED_ERR {
+            self.stable = self.stable.saturating_add(1);
+        } else {
+            self.stable = 0;
+        }
         max_rel
     }
 
@@ -558,6 +669,12 @@ fn pick_tier(tid: i32, probs: &[f64], salt: u64) -> usize {
         }
     }
     probs.len() - 1
+}
+
+/// 相对误差 → 步长增益。对数增长，避免核数少的层（rho 0.12）因为
+/// 「同样的份额偏差 = 8 倍相对误差」而拿到 8 倍步长
+fn gain(rel: f64) -> f64 {
+    (1.0 + (rel / GAIN_REL_REF).ln_1p()).min(GAIN_MAX)
 }
 
 fn argmax(probs: &[f64]) -> (usize, f64) {
@@ -718,6 +835,9 @@ mod tests {
             gamma: 1.0,
             rounds: 0,
             last_n: 0,
+            share_ema: Vec::new(),
+            ema_init: false,
+            stable: 0,
             congestion: Congestion {
                 cone: 1.0,
                 ..Default::default()
@@ -798,6 +918,164 @@ mod tests {
                 lm.lambda
             );
         }
+    }
+
+    /// 首窗直接照抄实测：从 0 爬升会让头几轮误差只有半量，λ 白推一段
+    #[test]
+    fn ema_starts_from_first_window() {
+        let mut lm = solver(vec![tier(&[0, 1], 256.0, 0.5), tier(&[2, 3], 256.0, 0.5)]);
+        assert_eq!(lm.smooth_share(&[0.7, 0.3]), vec![0.7, 0.3]);
+        let s2 = lm.smooth_share(&[0.9, 0.1]);
+        assert!(
+            (s2[0] - 0.724).abs() < 1e-9,
+            "第二窗起按 SHARE_EMA 吸收：{s2:?}"
+        );
+    }
+
+    /// 真机上的交替模式：两个窗口轮流占满不同簇，瞬时误差 +80%/-80% 翻转。
+    /// 旧式线性推进的净位移为 0（7 小时 λ 只在 0.95-1.08 摆动），平滑后
+    /// 应停在两窗均值并真正收敛
+    #[test]
+    fn ema_filters_alternating_windows() {
+        let mut lm = solver(vec![tier(&[0, 1], 256.0, 0.5), tier(&[2, 3], 256.0, 0.5)]);
+        for i in 0..40 {
+            let s = if i % 2 == 0 {
+                vec![0.9, 0.1]
+            } else {
+                vec![0.1, 0.9]
+            };
+            assert!(lm.rel_err(&s) > 0.7, "瞬时误差确实在两极");
+            lm.advance(&s, 400);
+        }
+        let e = lm.share_ema.clone();
+        assert!((e[0] - 0.5).abs() < 0.06, "EMA 应停在中点：{e:?}");
+        assert!(
+            lm.rel_err(&e) <= crate::arbiter::CONVERGED_ERR,
+            "平滑后误差应进采纳线：{}",
+            lm.rel_err(&e)
+        );
+        assert!(
+            lm.stable >= ADOPT_STABLE,
+            "连续收敛后应可采纳，实得 stable={}",
+            lm.stable
+        );
+    }
+
+    /// 滞回：抖一窗就清零，连续 `ADOPT_STABLE` 轮才放行。否则改绑一次、
+    /// 退回来一次，每条线程每次都是一次丢缓存
+    #[test]
+    fn adoption_needs_consecutive_converged_rounds() {
+        let mut lm = solver(vec![tier(&[0, 1], 256.0, 0.5), tier(&[2, 3], 256.0, 0.5)]);
+        // 首窗恰好等于容量：误差 0，开始计稳定轮数
+        assert_eq!(lm.advance(&[0.5, 0.5], 20), 0.0);
+        assert_eq!(lm.stable, 1);
+        // 抖一下立即清零，前面的轮数不作数
+        lm.advance(&[0.9, 0.1], 20);
+        assert_eq!(lm.stable, 0, "抖动必须清零");
+        // 之后连续稳定，EMA 追上后重新累计
+        let mut rounds = 0;
+        while lm.stable < ADOPT_STABLE {
+            lm.advance(&[0.5, 0.5], 20);
+            rounds += 1;
+            assert!(rounds < 40, "应在有限轮内达门槛");
+        }
+        assert_eq!(lm.stable, ADOPT_STABLE);
+    }
+
+    /// 增益随相对误差增长，但封顶：核数少的层不该拿到 8 倍步长
+    #[test]
+    fn gain_grows_with_error_but_capped() {
+        assert!((gain(0.0) - 1.0).abs() < 1e-9);
+        assert!(gain(0.1) > 1.5 && gain(0.1) < 2.0, "{}", gain(0.1));
+        assert!(gain(0.5) > gain(0.1));
+        assert!((gain(5.0) - GAIN_MAX).abs() < 1e-9, "大误差必须封顶");
+    }
+
+    /// 单步增量封顶：份额差再大也不越过 `MAX_STEP`，冷启动不会一步推飞
+    #[test]
+    fn step_is_capped() {
+        let mut lm = solver(vec![tier(&[0, 1], 256.0, 0.5), tier(&[2, 3], 256.0, 0.5)]);
+        lm.gamma = 2.0; // 最坏情况：boost 拉满
+        let before = lm.lambda[0];
+        lm.step_lambdas(&[0.99, 0.01]);
+        let d = lm.lambda[0] - before;
+        assert!(d <= MAX_STEP + 1e-9, "单步必须封顶，实得 {d}");
+        assert!(d > 0.05, "方向不能丢，实得 {d}");
+    }
+
+    /// 死区：相对误差 1.5% 以内不再推 λ，已经在收敛线内的层不该空转
+    #[test]
+    fn dead_band_holds_lambda() {
+        let mut lm = solver(vec![tier(&[0, 1], 256.0, 0.5), tier(&[2, 3], 256.0, 0.5)]);
+        let before = lm.lambda.clone();
+        lm.step_lambdas(&[0.505, 0.495]); // 相对误差 1%
+        assert_eq!(lm.lambda, before, "死区内 λ 不应变化");
+        lm.step_lambdas(&[0.6, 0.4]); // 20%
+        assert!(lm.lambda[0] > before[0], "出死区必须推进");
+    }
+
+    /// 闭环：三层、hp 只占 12%，λ 要把分配压回窄层。这是原算法走不动的
+    /// 场景——窄层需要 λ 涨到几倍，旧式每轮 0.004 的步长永远到不了
+    #[test]
+    fn closed_loop_reaches_narrow_tier() {
+        let mut lm = solver(vec![
+            tier(&[0, 1], 512.0, 0.5),
+            tier(&[2, 3, 4], 512.0, 0.375),
+            tier(&[5], 1024.0, 0.125),
+        ]);
+        let mk = |tid0: i32| -> Vec<Feat> {
+            (0..240)
+                .map(|i| Feat {
+                    tid: tid0 + i,
+                    comm: "w".into(),
+                    c_llc: 0.02 + (i % 7) as f64 * 0.001,
+                    m_mem: 0.04,
+                    insn_share: 1.0 / 240.0,
+                })
+                .collect()
+        };
+        // 两个线程集交替：结构与负载相同、tid 不同，对应真机上「窗口换批
+        // 线程但负载没变」。真正的换场景由 `too_small` 拦，不走这条路
+        let a = mk(1000);
+        let b = mk(9000);
+        for i in 0..600 {
+            let f = if i % 2 == 0 { &a } else { &b };
+            let s = share_of(&lm, f);
+            lm.advance(&s, f.len());
+        }
+        let e = lm.share_ema.clone();
+        assert!(
+            lm.rel_err(&e) < 0.08,
+            "交替线程集下应压到容量附近：share={e:?} λ={:?}",
+            lm.lambda
+        );
+        assert!(lm.stable >= ADOPT_STABLE, "稳定后应可采纳");
+    }
+
+    /// 日志行必须能说清「为什么没采纳」。擦线未满与远离采纳线是两种原因，
+    /// 混成一句会让排查的人以为执行开关没生效
+    #[test]
+    fn log_text_explains_why_not_adopted() {
+        let mut p = LambdaPlan {
+            state: "收敛中",
+            tiers: vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 512.0, 0.5)],
+            lambda: vec![1.0, 1.0],
+            share: vec![0.52, 0.48],
+            err: 0.04,
+            stable: 1,
+            threads: 300,
+            ..Default::default()
+        };
+        let s = p.log_text();
+        assert!(s.contains("平滑"), "{s}");
+        assert!(s.contains("连续稳定 1/3"), "{s}");
+        p.err = 0.3;
+        p.stable = 0;
+        let s = p.log_text();
+        assert!(s.contains("高于采纳线"), "{s}");
+        p.state = "已收敛";
+        p.err = 0.04;
+        assert!(p.log_text().contains("可被采纳"));
     }
 
     /// 拥塞阻尼必须真的起作用：分配分布连续剧变时 γ 要降到 1 以下，

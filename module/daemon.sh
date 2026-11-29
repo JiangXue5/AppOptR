@@ -17,10 +17,15 @@ LOG_MAX_KB=1024
 # 有的只认完整路径；/proc/*/comm 在 Android 4.4 之后都能读。
 # comm 上限 15 字符，AppOpt 只有 6 个，不会被截断（AppOpt-ebpf 是另一个名字，
 # 不会误伤）
+#
+# 读 comm 用 read 内建，不用 cat：daemon_stop 每 0.1 秒调一次这里，真机 /proc
+# 有几百个进程，cat 每条都要 fork 一次，几十轮就是上万次 fork，把「最多等 3 秒」
+# 拖成十几秒（沙箱 48 进程实测：30 轮 0.7~1.0 秒，换 read 后 0.01 秒）。
 daemon_pids() {
 	for _d in /proc/[0-9]*; do
 		[ -r "$_d/comm" ] || continue
-		[ "$(cat "$_d/comm" 2>/dev/null)" = "$DAEMON" ] || continue
+		read -r _c 2>/dev/null <"$_d/comm" || continue
+		[ "$_c" = "$DAEMON" ] || continue
 		printf '%s\n' "${_d#/proc/}"
 	done
 }

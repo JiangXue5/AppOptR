@@ -312,6 +312,10 @@ impl ProcCache {
         // 豁免包只写亲和性，不迁组：与其他管 cpuset 的模块共存
         let exempt = cfg.is_exempt(pkg);
         let migrate = cfg.topo.cpuset_enabled && !crate::apply_affinity::cpuset_paused() && !exempt; // 短路时组已知是 Own，生效集合按规则目录自己算，不再走 /proc
+        // respect 下后台组不抢归属。规则要 0-6、系统把线程压在 /background(0-3)
+        // 时，交集是 0-3；把它搬进 /AppOpt/0-3 只是换个地方待着，系统下一次
+        // 改组又搬回来。真机日志里这是「补写组归属 157 次/分钟」的主来源
+        let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
         let eff = if reuse {
             crate::cpuset::group_effective_cached(&own_dir_path(&result.cpuset_dir))
         } else {
@@ -385,7 +389,7 @@ impl ProcCache {
         let changed =
             !prev.is_some_and(|old| old.applied) || prev.is_some_and(|old| old.cpus != target.cpus);
         let verify_group = need_verify_group(
-            migrate && cfg.group_own,
+            migrate && cfg.group_own && take_group,
             &result.cpuset_dir,
             changed,
             reuse,
@@ -425,7 +429,7 @@ impl ProcCache {
         let outcome = apply_fn(
             tid,
             &target.cpus,
-            cpuset_arg(exempt, &result.cpuset_dir),
+            cpuset_arg(exempt || !take_group, &result.cpuset_dir),
             recheck,
             verify_group,
         );
@@ -549,6 +553,8 @@ impl ProcCache {
             // 抢归属，两边互相覆盖比谁都不管更糟
             let exempt = cfg.is_exempt(&e.pkg);
             let migrate = can_migrate && !exempt;
+            // 与 task_apply 同一条判据：respect 下后台组不抢归属
+            let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
             // 降档只在用户显式打开时才算——`floor_of` 与 `is_background` 都在
             // 闸门里面调用，默认配置下这条路径零系统调用
             let floor = if crate::background::should_demote(
@@ -635,7 +641,7 @@ impl ProcCache {
             // 掩码对但组不对时补写一次组归属。短路复用组时不必校验：
             // 那一轮的组本来就记着 Own
             let verify_group = need_verify_group(
-                migrate && cfg.group_own,
+                migrate && cfg.group_own && take_group,
                 &e.cpuset_dir,
                 changed,
                 reuse,
@@ -649,7 +655,7 @@ impl ProcCache {
                 // 豁免包必须与 task_apply 同口径传 None：这里过去无条件传
                 // Some，导致「只写亲和性」的承诺在周期同步里被推翻——线程
                 // 会被迁进 AppOpt 组，与 LKT/Uperf 互相覆盖
-                cpuset_arg(exempt, &e.cpuset_dir),
+                cpuset_arg(exempt || !take_group, &e.cpuset_dir),
                 topo,
                 reason,
                 &e.comm,

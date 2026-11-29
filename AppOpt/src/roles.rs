@@ -64,6 +64,13 @@ const LATENCY_PREFIX: &[&str] = &[
     // 但 Critical 会被 RT 提升，把 SystemUI 主线程提成 RT 会抢占前台渲染
     "ndroid.systemui",
     "com.android.sys",
+    // MIUI 启动器主线程（`rt-launcher-main` 截到 15 字节）。真机日志里它
+    // 长期占着「未识别线程名」top5：不迁是对的，但每轮记一次未识别既刷日志，
+    // 也挡着真正的未命名线程。归 Latency 与 SystemUI 同理，不给 RT
+    "rt-launcher-mai",
+    // 联发科 MAML 调优框架的异步/初始化线程。它们替内核做 placement 决策，
+    // 迁走等于把框架自己的判断打断；不迁最安全
+    "maml-",
 ];
 
 /// 前缀表：这类名字带序号，精确比较覆盖不到
@@ -83,9 +90,21 @@ const WORKER_PREFIX: &[&str] = &[
     "DartWorker",
     // 微信 Mars 的异步日志线程，纯写文件
     "mars::xlog",
+    // Android 公共前台线程池（`ThreadPoolForegroundWorker` 截断）。与
+    // ThreadPoolExecutor 的 pool-N 同族，可让位
+    "ThreadPoolForeg",
 ];
 
-const BACKGROUND_PREFIX: &[&str] = &["bg", "Bg", "BG", "Background", "background"];
+const BACKGROUND_PREFIX: &[&str] = &[
+    "bg",
+    "Bg",
+    "BG",
+    "Background",
+    "background",
+    // 小米的应用冻结/预加载池。名字带 pool 但不符合 pool-N 格式，
+    // 真机上是未识别榜第一名（1024 次/分钟）
+    "app-frb-pool",
+];
 
 /// 线程池的**模式**命名。非游戏应用（IM、电商、浏览器壳）的线程几乎全是
 /// 这一类，光靠前缀表一条都命中不了，真机上 60% 的线程因此落到 Unknown。
@@ -287,5 +306,19 @@ mod tests {
         for r in [Role::Latency, Role::Worker, Role::Background, Role::Unknown] {
             assert!(!r.rt_candidate(), "{:?}", r);
         }
+    }
+
+    /// 真机 7 小时日志里「未识别线程名」长期被这几个占满（每轮各计一次）。
+    /// 它们要么是系统 UI 主线程，要么是厂商调优框架，都不该被 S7 迁走
+    #[test]
+    fn vendor_threads_leave_unknown() {
+        assert_eq!(role_of("rt-launcher-mai"), Role::Latency, "启动器主线程");
+        assert_eq!(role_of("maml-async-runt"), Role::Latency, "MTK MAML");
+        assert_eq!(role_of("maml-init-runti"), Role::Latency, "MTK MAML");
+        assert_eq!(role_of("ThreadPoolForeg"), Role::Worker, "公共前台池");
+        assert_eq!(role_of("app-frb-pool"), Role::Background, "小米冻结池");
+        // 这些都是「不动」或「可让位」，没有一个是 RT 候选
+        assert!(!Role::Latency.rt_candidate());
+        assert!(!Role::Background.rt_candidate());
     }
 }

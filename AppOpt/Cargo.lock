@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "AppOpt"
-version = "2.7.0-beta39"
+version = "2.7.0-beta40"
 dependencies = [
  "aya",
  "libc",

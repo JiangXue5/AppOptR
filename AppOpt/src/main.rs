@@ -64,11 +64,29 @@ pub static CONFIG_UPDATED: AtomicBool = AtomicBool::new(false);
 /// 自动模式下 eBPF 初始化失败后的放弃标记，用户强制切换时清除
 pub static EBPF_GAVE_UP: AtomicBool = AtomicBool::new(false);
 
+/// 取锁，忽略 poison。
+///
+/// poison 只说明有线程持锁时 panic 过，锁保护的数据对本进程而言仍是那个临界区
+/// 最后一次写下的完整状态（缓存、计数器、账本都是就地更新）。为了「数据可能
+/// 不一致」而让整个守护进程随 panic 一起停摆，代价更大：进程一退，已绑的线程
+/// 和 RT 时间片就没人回收了。
+///
+/// 但也不能每次访问都报一遍：`into_inner` 不会清掉 poison 标志，不清的话之后
+/// 每一次 lock 都走这里，日志会被同一句警告刷满，把真正有用的行挤出去。
+/// 只报一次，然后把标志清掉。
 pub(crate) fn lock_ignore_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| {
-        eprintln!("警告: 互斥锁中毒，尝试恢复...");
-        e.into_inner()
-    })
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(e) => {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!("警告: 互斥锁中毒（持锁线程曾 panic），已忽略并继续");
+            }
+            let guard = e.into_inner();
+            mutex.clear_poison();
+            guard
+        }
+    }
 }
 
 fn print_help(prog_name: &str) {
@@ -924,5 +942,32 @@ fn wall_clock() -> String {
             tm.tm_min,
             tm.tm_sec
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 中毒的锁必须能继续用，且 poison 标志只报一次
+    #[test]
+    fn lock_ignore_poison_recovers_and_clears() {
+        let m = Mutex::new(7u32);
+        assert_eq!(*lock_ignore_poison(&m), 7);
+
+        // 故意在持锁时 panic 把锁打成中毒态；静音 panic 输出，别刷测试日志
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.lock().unwrap();
+            panic!("模拟持锁线程 panic");
+        }));
+        std::panic::set_hook(prev);
+        assert!(r.is_err());
+
+        // 中毒后照样拿到锁里的数据，而不是让调用方跟着 panic
+        assert_eq!(*lock_ignore_poison(&m), 7);
+        // 标志已清：下一次走正常加锁路径，不会每轮再打印一遍警告
+        assert!(m.lock().is_ok());
     }
 }
