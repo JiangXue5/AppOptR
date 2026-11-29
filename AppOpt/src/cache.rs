@@ -357,15 +357,19 @@ impl ProcCache {
             None
         };
         // λmod 只是候选：裁决层会让位给降档、RT 与已有 S7 落点。
-        // 采样或配额任一关掉，旧提示就不再代表当前负载，一律不采纳
-        let hint = if cfg.pmu_observe && cfg.pmu_alloc {
+        // 采样或配额关掉，旧提示就不再代表当前负载；本包没开 λmod、或这条
+        // 线程本来就不许迁（Critical/Latency/Unknown），也不该把 hint 递进
+        // 裁决层——否则每秒每条线程都记一次「本包未开 / 角色」，
+        // 面板上的否决统计会被这个常数淹没，真正越界的信号反而看不见
+        let lambda_on = cfg.lambda.enabled(pkg);
+        let movable = crate::roles::role_of(thread_name).movable();
+        let hint = if cfg.pmu_observe && cfg.pmu_alloc && lambda_on && movable {
             crate::pmu_lambda::hint(tid)
         } else {
             None
         };
         // RT 查询要拿账本锁，只在真会采纳 λmod 时才查；默认闸门关闭时零成本
         // 逐包判定：per_app 模式下只有名单里的包才去查 RT 账本
-        let lambda_on = cfg.lambda.enabled(pkg);
         let rt = lambda_on && cfg.rt_active() && crate::lifecycle::rt_owned_raw(tid).is_some();
         let (target, keep) = plan(&Entry {
             rule: &result.cpus,
@@ -378,7 +382,7 @@ impl ProcCache {
             hint,
             lambda_apply: lambda_on,
             rt,
-            movable: crate::roles::role_of(thread_name).movable(),
+            movable,
             cooling_ok: crate::arbiter::cooling_ok(tid, std::time::Instant::now()),
             current: prev.map(|p| p.cpus),
             owned_lambda: prev.is_some_and(|p| matches!(p.source, PolicySource::Lambda)),
@@ -616,13 +620,15 @@ impl ProcCache {
             };
             // S7 接管过的线程按落点维持，不按规则原值重算：`want` 是规则集，
             // 直接拿它算会把刚迁到 4-7 的线程拉回 0-7，迁移白做
-            // 采样或配额关掉时旧提示立即失效，与 task_apply 同一判据
-            let hint = if cfg.pmu_observe && cfg.pmu_alloc {
+            // 采样或配额关掉时旧提示立即失效，与 task_apply 同一判据；
+            // 未开 λmod 的包与不可迁角色不进裁决，理由同 task_apply
+            let lambda_on = cfg.lambda.enabled(&e.pkg);
+            let movable = crate::roles::role_of(&e.comm).movable();
+            let hint = if cfg.pmu_observe && cfg.pmu_alloc && lambda_on && movable {
                 crate::pmu_lambda::hint(*tid)
             } else {
                 None
             };
-            let lambda_on = cfg.lambda.enabled(&e.pkg);
             let rt = lambda_on && cfg.rt_active() && crate::lifecycle::rt_owned_raw(*tid).is_some();
             let (target, keep) = plan(&Entry {
                 rule: &e.want,
@@ -635,7 +641,7 @@ impl ProcCache {
                 hint,
                 lambda_apply: lambda_on,
                 rt,
-                movable: crate::roles::role_of(&e.comm).movable(),
+                movable,
                 cooling_ok: crate::arbiter::cooling_ok(*tid, std::time::Instant::now()),
                 current: Some(e.cpus),
                 owned_lambda: matches!(e.source, PolicySource::Lambda),

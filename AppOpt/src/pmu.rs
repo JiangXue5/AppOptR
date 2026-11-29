@@ -699,8 +699,12 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     if cfg.pmu_alloc {
         if fresh.is_empty() {
             crate::pmu_allocator::clear();
-            crate::pmu_lambda::clear();
-            crate::arbiter::clear();
+            // λmod 不能跟着清：这只是「这个 5 秒窗口没有线程在跑」，不是
+            // 「用户关了 PMU」。清掉等于把学了几分钟的 λ 打回 1.0，日志里
+            // 表现为误差刚降下去又跳回 400%，永远到不了收敛线
+            crate::pmu_lambda::pause_window();
+            // 冷却表同理：清一次等于把 60 秒防抖整个关掉，线程会被反复搬
+            // （`arbiter::clear` 只在暂停 / 关闭 / 硬件不可用时调用）
         } else {
             crate::pmu_allocator::update(&fresh, &cfg.topo);
             // λmod 与配额并行跑：一个报「簇间平不平衡」，一个报「谁该上大核」。

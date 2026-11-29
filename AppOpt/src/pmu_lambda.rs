@@ -66,9 +66,15 @@ const DN_WEIGHT: f64 = 1.0;
 /// 面板与日志展示的线程数
 const MAX_PICKS: usize = 8;
 /// 参与求解的活跃样本下限。低于此数时 λ 冻结：真机上前台一退，PMU 只剩
-/// 39 条系统线程（surfaceflinger / binder），它们的分布不代表受管负载，
+/// 几十条系统线程（surfaceflinger / binder），它们的分布不代表受管负载，
 /// 拿它推配额会把唯一的 hp 核分配到 24%、误差顶到 88%，前台一回来又跳回 2%
-const MIN_SAMPLES: usize = 64;
+///
+/// 原来定 64，真机日志（beta42，8 核 4+3+1）60 个窗口里 56 个判「样本不足」：
+/// 这台设备受管线程有计数增量的常态是 30-50 条，64 几乎只在大型游戏满载时
+/// 才够到，λ 长期停在 1.00/1.00/1.00、一次都没迭代。放到 32 后每层仍有约
+/// 十条，配合 `SAMPLE_DROP`（骤降三成即冻结）与 3 窗滞回，单窗口噪声不会
+/// 直接变成一次改绑核
+const MIN_SAMPLES: usize = 32;
 /// 相对上一窗口的骤降比例。样本掉到三成以下按「换了一个负载场景」处理，
 /// 此时旧 λ 对应的是另一批线程，继续迭代等于用前台的解去套后台
 const SAMPLE_DROP: f64 = 0.3;
@@ -208,7 +214,7 @@ impl LambdaPlan {
             .join("/");
         // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。误差照报——
         // 它说明「此刻偏了多少」；分配不能报，否则读者会把噪声当成配额结论
-        let assign = if self.state == "样本不足" {
+        let assign = if self.state == "样本不足" || self.share.is_empty() {
             format!("分配 — → 容量 {rho}%")
         } else {
             // 标「平滑」：这是 5 窗 EMA，不是单窗口快照。读者拿它跟
@@ -232,9 +238,10 @@ impl LambdaPlan {
             _ => String::new(),
         };
         format!(
-            "{} 层 ｜ λ {} ｜ {assign} ｜ 误差 {:.1}% ｜ γ {:.2} ｜ {}{note}",
+            "{} 层 ｜ λ {} ｜ {} 线程 ｜ {assign} ｜ 误差 {:.1}% ｜ γ {:.2} ｜ {}{note}",
             self.tiers.len(),
             lam,
+            self.threads,
             self.err * 100.0,
             self.gamma,
             self.state
@@ -258,6 +265,28 @@ pub fn clear() {
 
 pub fn snapshot() -> Option<LambdaPlan> {
     lock_ignore_poison(&PLAN).clone()
+}
+
+/// 本窗口没有可用样本：撤掉建议，但**不丢已经学到的 λ**。
+///
+/// 调用方原先是直接 `clear()`。5 秒窗口里一次采样空档（线程刚退出、短暂
+/// 空闲、息屏前最后一轮）就会把 λ 打回 1.0/1.00/1.00，日志里表现为「误差
+/// 刚降到 60% 又跳回 400%」，学习永远走不完。`update` 内部对空样本的处理
+/// 本来就写着「保持上一窗口的 λ 不动」，只是被调用方提前 clear 掉了。
+///
+/// 只清 HINTS：它描述的是上一窗口的线程分布，拿去改绑核就是按过期数据搬
+/// 线程。λ 与轮次保留，下个有样本的窗口接着迭代。
+pub fn pause_window() {
+    *lock_ignore_poison(&HINTS) = None;
+    let mut guard = lock_ignore_poison(&PLAN);
+    if let Some(p) = guard.as_mut() {
+        p.state = "无活跃线程";
+        // 份额与候选都是上一窗口的，留着会让面板显示「分配 40/40/20」而
+        // 这一窗口一条样本都没有
+        p.share.clear();
+        p.picks.clear();
+        p.threads = 0;
+    }
 }
 
 /// 本窗口是否应当冻结 λ。两条独立触发：
@@ -318,13 +347,16 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
     };
     if samples.is_empty() {
         // 没有活跃线程：s 全 0，继续迭代会把 λ 推到 0（所有层都「空闲」），
-        // 下次一有线程就全部涌向 L2 最大的层。保持上一窗口的 λ 不动
+        // 下次一有线程就全部涌向 L2 最大的层。保持上一窗口的 λ 不动，
+        // 同时撤掉上一窗口的建议——它已经不对应当前线程集
+        pause_window();
         return;
     }
 
     let feats = features(samples);
     if feats.is_empty() {
         // 全是空闲线程：与「没有活跃线程」同一处理，保持 λ 不动
+        pause_window();
         return;
     }
     let n = feats.len();
@@ -817,6 +849,14 @@ fn features(samples: &[Sample]) -> Vec<Feat> {
 mod tests {
     use super::*;
 
+    /// 碰全局 LAMBDA/PLAN/HINTS 的用例必须串行：cargo test 默认并行，
+    /// 两个 update 交错会把对方的快照读成自己的
+    static GLOBAL_GUARD: Mutex<()> = Mutex::new(());
+
+    fn globals() -> std::sync::MutexGuard<'static, ()> {
+        GLOBAL_GUARD.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn tier(cpus: &[usize], l2: f64, rho: f64) -> TierInfo {
         let mut s = CpuSet::new();
         for &c in cpus {
@@ -1246,15 +1286,17 @@ mod tests {
         assert_eq!(t1.count(), 2, "最高层不参与 min_cpus 扩容");
     }
 
-    /// 真机上的两组数字：前台在时 400-900，退到后台剩 39
+    /// 真机上的两组数字：前台在时 400-900，退到后台剩 39。
+    /// 门槛从 64 降到 32 后，39 条本身够用，冻结只由「骤降」触发
     #[test]
     fn small_windows_are_detected() {
         // 绝对下限
-        assert!(too_small(39, 0), "首窗就 39 条必须冻结");
-        assert!(too_small(39, 39), "持续 39 条仍然冻结");
-        assert!(too_small(63, 900), "不到 64 条一律冻结");
+        assert!(too_small(MIN_SAMPLES - 1, 0), "低于门槛必须冻结");
+        assert!(too_small(20, 20), "20 条持续也冻结");
+        assert!(!too_small(39, 0), "39 条已够门槛");
         // 骤降：900 → 39 是前台退出，不是「负载变小」
         assert!(too_small(39, 900), "掉到 4% 必须冻结");
+        assert!(too_small(63, 900), "63 条够门槛，但从 900 骤降仍冻结");
         assert!(too_small(157, 848), "掉到 18% 按换场景处理");
         // 持平与回升都不能冻
         assert!(!too_small(900, 900), "持平应继续迭代");
@@ -1266,19 +1308,20 @@ mod tests {
     #[test]
     fn small_window_freezes_only_one_round() {
         let mut prev = 900usize;
-        let mut n = 39usize;
-        assert!(too_small(n, prev));
-        prev = n; // 第二窗口同样 39 条
-        assert!(too_small(n, prev), "39 条低于绝对下限，继续冻结");
+        let mut n = 20usize;
+        assert!(too_small(n, prev), "900 → 20 是前台退出");
+        prev = n; // 第二窗口同样 20 条
+        assert!(too_small(n, prev), "20 条低于绝对下限，继续冻结");
         // 前台回来
         n = 320;
         assert!(!too_small(n, prev), "样本回升后必须恢复");
     }
 
-    /// 整条路径：39 条系统线程的窗口必须报「样本不足」且不递 hint，
+    /// 整条路径：样本低于门槛的窗口必须报「样本不足」且不递 hint，
     /// 否则裁决层会拿旧 λ 生成一批假的「超出规则集合」
     #[test]
     fn tiny_window_publishes_sample_shortage() {
+        let _g = globals();
         clear();
         let mut topo = CpuTopology::empty();
         topo.all_tiers = vec![
@@ -1305,9 +1348,12 @@ mod tests {
         if build_tiers(&topo).len() < 2 {
             return; // 容器里读不到在线核时退化，跳过
         }
-        let samples: Vec<Sample> = (0..39)
+        // 门槛下一条：39 条（旧门槛 64 会冻结）现在够用，所以这里必须取
+        // MIN_SAMPLES 以下，否则测的就不是「样本不足」这条路径了
+        let n = MIN_SAMPLES - 1;
+        let samples: Vec<Sample> = (0..n)
             .map(|i| Sample {
-                tid: 1000 + i,
+                tid: 1000 + i as i32,
                 pkg: "com.a".into(),
                 comm: "surfaceflinger".into(),
                 inst: 100,
@@ -1320,9 +1366,141 @@ mod tests {
         update(&samples, &topo);
         let plan = snapshot().expect("应发布计划");
         assert_eq!(plan.state, "样本不足");
-        assert_eq!(plan.threads, 39);
+        assert_eq!(plan.threads, n);
         assert!(plan.picks.is_empty(), "冻结时不给建议");
         assert!(hint(1000).is_none(), "hint 必须清空");
         clear();
+    }
+
+    /// 门槛卡在 MIN_SAMPLES 上，且骤降仍然冻结
+    #[test]
+    fn sample_floor_admits_typical_window() {
+        assert!(too_small(MIN_SAMPLES - 1, 0), "门槛下一条必须冻结");
+        assert!(!too_small(MIN_SAMPLES, 0));
+        assert!(!too_small(39, 0), "39 条是真机常态，不该再永久冻结");
+        // 35 条本身够门槛，但从 120 骤降（不足三成）：仍按换场景处理
+        assert!(too_small(35, 120));
+    }
+
+    /// 空窗口只撤建议，不重置学习成果：λ 与轮次必须原样留着
+    #[test]
+    fn empty_window_keeps_learned_lambda() {
+        let _g = globals();
+        clear();
+        let mut topo = CpuTopology::empty();
+        topo.all_tiers = vec![
+            tier_set(&[0, 1, 2, 3]),
+            tier_set(&[4, 5, 6]),
+            tier_set(&[7]),
+        ];
+        if build_tiers(&topo).len() < 2 {
+            return; // 容器里读不到在线核时退化，跳过
+        }
+        let tiers = build_tiers(&topo);
+        let mut lm = solver(tiers.clone());
+        lm.lambda = vec![0.72, 1.31, 0.94];
+        lm.rounds = 9;
+        lm.stable = 2;
+        *lock_ignore_poison(&LAMBDA) = Some(lm);
+        *lock_ignore_poison(&PLAN) = Some(LambdaPlan {
+            state: "收敛中",
+            tiers: tiers.clone(),
+            lambda: vec![0.72, 1.31, 0.94],
+            share: vec![0.4, 0.4, 0.2],
+            err: 0.3,
+            threads: 40,
+            ..Default::default()
+        });
+        *lock_ignore_poison(&HINTS) = Some(HashMap::new());
+
+        update(&[], &topo);
+
+        // guard 必须在 `clear()` 之前释放：std Mutex 不可重入，同一个线程
+        // 二次加锁会直接挂住（第一次跑测试就是这么卡了十几分钟）
+        {
+            let lam = lock_ignore_poison(&LAMBDA);
+            let kept = lam.as_ref().expect("λ 不能被空窗口清掉");
+            assert_eq!(kept.lambda, vec![0.72, 1.31, 0.94], "学到的 λ 必须保留");
+            assert_eq!(kept.rounds, 9, "轮次跟着 λ 一起保留");
+        }
+        assert!(lock_ignore_poison(&HINTS).is_none(), "过期建议必须撤掉");
+        let p = snapshot().expect("计划保留，供面板说明状态");
+        assert_eq!(p.state, "无活跃线程");
+        assert!(p.share.is_empty(), "不展示上一窗口的份额");
+        assert_eq!(p.threads, 0);
+        clear();
+    }
+
+    /// 日志要能直接回答「这一窗口到底几条线程」，否则门槛是否合适无从判断
+    #[test]
+    fn log_text_reports_sample_count() {
+        let p = LambdaPlan {
+            state: "收敛中",
+            tiers: vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 512.0, 0.5)],
+            lambda: vec![1.0, 1.0],
+            share: vec![0.5, 0.5],
+            err: 0.3,
+            threads: 37,
+            ..Default::default()
+        };
+        assert!(p.log_text().contains("37 线程"), "{}", p.log_text());
+    }
+
+    /// 真机常态窗口（40 条活跃线程）连续推进，λ 必须真的动起来并进入采纳线。
+    /// 这是「λmod 为什么不落地」的回归：门槛过高、空窗口重置、滞回不足，
+    /// 任何一环坏掉都会退回「λ 恒 1.0、误差不降」
+    #[test]
+    fn typical_windows_converge() {
+        let _g = globals();
+        clear();
+        let mut topo = CpuTopology::empty();
+        topo.all_tiers = vec![
+            tier_set(&[0, 1, 2, 3]),
+            tier_set(&[4, 5, 6]),
+            tier_set(&[7]),
+        ];
+        if build_tiers(&topo).len() < 2 {
+            return; // 容器里读不到在线核时退化，跳过
+        }
+        let samples: Vec<Sample> = (0..40)
+            .map(|i| Sample {
+                tid: 3000 + i,
+                pkg: "com.game".into(),
+                comm: format!("w{i}"),
+                inst: 1_000,
+                cycles: 3_000,
+                misses: Some(20),
+                cpu_ns: None,
+                window_ms: 5_000,
+            })
+            .collect();
+        update(&samples, &topo);
+        let first = snapshot().expect("首窗应发布计划").err;
+        let mut best = first;
+        for _ in 0..60 {
+            update(&samples, &topo);
+            best = best.min(snapshot().expect("计划").err);
+        }
+        assert!(
+            best <= crate::arbiter::CONVERGED_ERR,
+            "40 条连续 60 窗仍未进采纳线：最好 {:.1}%，首窗 {:.1}%",
+            best * 100.0,
+            first * 100.0
+        );
+        let p = snapshot().unwrap();
+        assert!(
+            p.lambda.iter().any(|&v| (v - 1.0).abs() > 0.02),
+            "λ 必须真的被推动：{:?}",
+            p.lambda
+        );
+        clear();
+    }
+
+    fn tier_set(cpus: &[usize]) -> CpuSet {
+        let mut s = CpuSet::new();
+        for &c in cpus {
+            s.set(c);
+        }
+        s
     }
 }
