@@ -707,6 +707,13 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
             // 两者都只写快照，不参与任何迁移决策
             crate::pmu_lambda::update(&fresh, &cfg.topo);
         }
+    } else {
+        // 关掉配额时必须清理：旧的 HINTS/PLAN 否则会一直留到进程退出。
+        // 采样还在跑（pmu_observe），但配额结论已经不该再影响绑核。
+        // 三个 clear 都是「锁 + 置 None」，每窗口一次可以忽略
+        crate::pmu_allocator::clear();
+        crate::pmu_lambda::clear();
+        crate::arbiter::clear();
     }
 
     // 截断前先给 Auto Assign 留一份全量：它按 (包, 线程名) 查，
@@ -839,6 +846,11 @@ fn disable(p: &mut Pmu, reason: String) {
     );
     p.off = Some(reason);
     p.close_all();
+    // 永久关闭同样要收掉派生状态：`tick` 见到 `off` 直接返回，不清理的话
+    // 旧的 λmod 提示与配额裁决会一直留在内存里被读取方看到
+    crate::pmu_allocator::clear();
+    crate::pmu_lambda::clear();
+    crate::arbiter::clear();
 }
 
 fn publish(p: &Pmu, state: String) {

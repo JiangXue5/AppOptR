@@ -2,6 +2,14 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
+    <!-- 只挡三类与现有功能完全无关的劫持：注入 <base> 改相对地址、object/embed
+         插件、表单外发。不设 default-src / script-src 是因为页面本身是内联脚本，
+         且 KernelSU/APatch 的 WebUI 会往页面注入自己的桥接脚本，严格白名单会把
+         它们一起拦掉（令牌自动读取就失效）。真正的严格 CSP 要先把 JS 拆成外链 -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="base-uri 'none'; object-src 'none'; form-action 'none'"
+    />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
     <!-- 主题必须在首帧之前定下来：等脚本末尾的 applyTheme() 跑到，会先闪一下浅色。
          这里只处理用户显式选过 light/dark 的情况；auto 交给 CSS 的媒体查询兜底 -->
@@ -30,6 +38,10 @@
         --warn-t: #a35a00;
         --err: #ff453a;
         --err-t: #bf1f16;
+        /* 红底白字的填充色：--err 直接压白字只有 3.4:1，
+           而错误条、危险按钮上的字都是 13-14px 正文，AA 要 4.5。
+           加深到 #c0281f 后白字 5.9:1，深色主题下同样够用 */
+        --err-fill: #c0281f;
         --badge-ink: #05605d;
         --badge-p-ink: #0b57a4;
         --e: #34c759;
@@ -58,8 +70,16 @@
         --font: system-ui, -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
         --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
         --tab-h: 56px;
+        /* 原生控件（select、滚动条、复选框、日期选择器）跟着 data-theme 走。
+           <meta name="color-scheme"> 只跟随系统，手动选深色时这些控件仍是浅色。
+           没有 data-theme（脚本没跑起来）时交给 light dark 跟随系统 */
+        color-scheme: light dark;
+      }
+      :root[data-theme="light"] {
+        color-scheme: light;
       }
       :root[data-theme="dark"] {
+        color-scheme: dark;
         --accent: #3dd6cf;
         --accent-fill: #3dd6cf;
         --accent-ink: #4fe0d8;
@@ -214,7 +234,7 @@
         background: var(--err);
       }
       .banner {
-        background: var(--err);
+        background: var(--err-fill);
         color: #fff;
         font-size: 13px;
         padding: 7px 16px;
@@ -293,6 +313,12 @@
         max-width: 100%;
         overflow: hidden;
         white-space: nowrap;
+      }
+      /* chip 当按钮用时（诊断页「复制」）只有 20px 高，低于 WCAG 2.2 的
+         24px 目标尺寸。标签态不动，只把按钮撑到 24 */
+      button.chip {
+        min-height: 24px;
+        padding: 3px 10px;
       }
       .chip.e {
         background: rgba(52, 199, 89, 0.16);
@@ -434,7 +460,7 @@
         font-weight: 500;
       }
       .btn.danger {
-        background: var(--err);
+        background: var(--err-fill);
         color: #fff;
       }
       .btn.sm {
@@ -630,18 +656,20 @@
         position: absolute;
         inset: -4px;
       }
+      /* 格内是 12px 粗体 CPU 编号，白字压这三个亮色只有 2.2/3.6/4.1:1，
+         都够不到 4.5。底色是亮块，改深色文字最省事，对比 6.6/4.8/4.6 */
       .pk-cell.on.e {
         background: var(--e);
-        color: #fff;
+        color: #05300f;
         border-color: transparent;
       }
       .pk-cell.on.p {
         background: var(--p);
-        color: #fff;
+        color: #001a33;
       }
       .pk-cell.on.hp {
         background: var(--hp);
-        color: #fff;
+        color: #1a0529;
       }
       .pk-cell.on {
         font-weight: 700;
@@ -809,6 +837,11 @@
       .toast .x {
         color: var(--toast-x);
         flex-shrink: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 24px;
+        min-height: 24px;
         padding: 4px;
         font-size: 14px;
       }
@@ -2191,9 +2224,9 @@
           <span class="t">AppOpt</span><span class="dot" id="dot" title="守护进程状态"></span
           ><span class="r" id="top-sub"></span>
         </header>
-        <div class="banner" id="banner" hidden>守护进程无响应，重试中…</div>
+        <div class="banner" id="banner" role="status" aria-live="polite" hidden>守护进程无响应，重试中…</div>
         <main class="main">
-          <section class="page on" id="pg-over" data-pg="over">
+          <section class="page on" id="pg-over" data-pg="over" role="tabpanel" aria-labelledby="tb-over" tabindex="0">
             <div class="wrap">
               <div class="card">
                 <div class="hero" id="o-hero">
@@ -2255,7 +2288,7 @@
               <div class="mini" id="o-mini"></div>
             </div>
           </section>
-          <section class="page" id="pg-rules" data-pg="rules">
+          <section class="page" id="pg-rules" data-pg="rules" role="tabpanel" aria-labelledby="tb-rules" tabindex="0">
             <div class="wrap">
               <div class="rq">
                 <div class="search">
@@ -2288,7 +2321,7 @@
               <div class="rlist" id="r-list"></div>
             </div>
           </section>
-          <section class="page" id="pg-sched" data-pg="sched">
+          <section class="page" id="pg-sched" data-pg="sched" role="tabpanel" aria-labelledby="tb-sched" tabindex="0">
             <div class="wrap">
               <div class="card pad" id="c-rt">
                 <div class="h2 mt0">实时优先级（RT）</div>
@@ -2422,7 +2455,7 @@
               </details>
             </div>
           </section>
-          <section class="page" id="pg-diag" data-pg="diag">
+          <section class="page" id="pg-diag" data-pg="diag" role="tabpanel" aria-labelledby="tb-diag" tabindex="0">
             <div class="wrap">
               <div class="fx mb10">
                 <button class="btn sm" id="d-copy">复制诊断报告</button><span class="sub" id="d-ts"></span>
@@ -2477,7 +2510,7 @@
               </div>
             </div>
           </section>
-          <section class="page" id="pg-set" data-pg="set">
+          <section class="page" id="pg-set" data-pg="set" role="tabpanel" aria-labelledby="tb-set" tabindex="0">
             <div class="wrap">
               <div class="h2">运行方式</div>
               <div class="gl">
@@ -2655,30 +2688,30 @@
         </main>
       </div>
       <nav class="tabbar" id="tabbar" role="tablist" aria-label="主导航">
-        <button class="tab on" data-tab="over" role="tab" aria-selected="true">
+        <button class="tab on" id="tb-over" data-tab="over" aria-controls="pg-over" role="tab" aria-selected="true">
           <svg viewBox="0 0 24 24">
             <path d="M4 15a8 8 0 0 1 16 0" />
             <path d="M12 15l4-4" />
             <circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none" />
             <path d="M5 19h14" /></svg
           >概览</button
-        ><button class="tab" data-tab="rules" role="tab" aria-selected="false">
+        ><button class="tab" id="tb-rules" data-tab="rules" aria-controls="pg-rules" role="tab" tabindex="-1" aria-selected="false">
           <svg viewBox="0 0 24 24">
             <path d="M8 6h13M8 12h13M8 18h13" />
             <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
             <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
             <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" /></svg
           >规则</button
-        ><button class="tab" data-tab="sched" role="tab" aria-selected="false">
+        ><button class="tab" id="tb-sched" data-tab="sched" aria-controls="pg-sched" role="tab" tabindex="-1" aria-selected="false">
           <svg viewBox="0 0 24 24">
             <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h8M16 17h4" />
             <circle cx="16" cy="7" r="2" />
             <circle cx="10" cy="12" r="2" />
             <circle cx="14" cy="17" r="2" /></svg
           >调度</button
-        ><button class="tab" data-tab="diag" role="tab" aria-selected="false">
+        ><button class="tab" id="tb-diag" data-tab="diag" aria-controls="pg-diag" role="tab" tabindex="-1" aria-selected="false">
           <svg viewBox="0 0 24 24"><path d="M3 12h4l2-6 3 12 2.5-6H21" /></svg>诊断</button
-        ><button class="tab" data-tab="set" role="tab" aria-selected="false">
+        ><button class="tab" id="tb-set" data-tab="set" aria-controls="pg-set" role="tab" tabindex="-1" aria-selected="false">
           <svg viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="3" />
             <path d="M12 3v2M12 19v2M4.2 7.5l1.8 1M18 15.5l1.8 1M4.2 16.5l1.8-1M18 8.5l1.8-1" /></svg
@@ -2780,7 +2813,7 @@
       </section>
     </div>
     <div class="mask" id="mask" hidden>
-      <div class="sheet" id="sheet" role="dialog" aria-modal="true">
+      <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sh-t">
         <div class="grab" id="grab"><i></i></div>
         <div class="sh">
           <h3 id="sh-t"></h3>
@@ -2793,15 +2826,15 @@
       </div>
     </div>
     <div class="mask cf" id="cmask" hidden>
-      <div class="sheet sm">
+      <div class="sheet sm" role="dialog" aria-modal="true" aria-labelledby="cm-t">
         <div class="sh spt"><h3 id="cm-t"></h3></div>
         <div class="sb" id="cm-b"></div>
         <div class="sf" id="cm-f"></div>
       </div>
     </div>
     <div class="gate" id="gate" hidden>
-      <div class="box">
-        <h3>需要访问令牌</h3>
+      <div class="box" role="dialog" aria-modal="true" aria-labelledby="gate-t">
+        <h3 id="gate-t">需要访问令牌</h3>
         <p>
           令牌位于模块目录 web.token（root 可读）。KernelSU/APatch WebUI 会自动读取；浏览器直连请用 root 终端
           cat 该文件后粘贴。
@@ -2818,7 +2851,7 @@
         <div class="tok-err" id="tok-err" role="alert" hidden></div>
       </div>
     </div>
-    <div class="toast" id="toast"><span class="msg"></span></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"><span class="msg"></span></div>
 
     <script>
       /*! util: esc fmtUp parseRanges fmtRanges */
@@ -2970,12 +3003,17 @@
          initToken / autoToken 内部只用 fetch，绝不走 api，避免自锁。 */
       let tokenReady = null;
       let booted = false;
-      let authTried = false;
+      /* 上次自动重取令牌的时间戳，0 表示还没试过。用冷却而不是一次性开关：
+         模块更新会轮换令牌，页面不刷新也要能自己恢复 */
+      let authTried = 0;
       let authWait = null;
       async function api(path, body, opt) {
         if (tokenReady && !booted) await tokenReady.catch(() => {});
         const ctl = new AbortController();
-        const tm = setTimeout(() => ctl.abort(), (opt && opt.timeout) || 8e3);
+        /* 写请求给 15 秒：改配置要重载规则、落盘，8 秒在慢设备上会误报超时；
+           读请求 8 秒够用 */
+        const timeout = (opt && opt.timeout) || (body !== undefined ? 15e3 : 8e3);
+        const tm = setTimeout(() => ctl.abort(), timeout);
         const send = () => {
           const h = TOKEN ? { "X-AppOpt-Token": TOKEN } : {};
           const o =
@@ -2997,15 +3035,19 @@
           r = await send();
         } catch (e) {
           clearTimeout(tm);
-          throw new Error(
-            e && e.name === "AbortError"
-              ? "请求超时（8 秒）"
-              : "无法连接本机服务，请用浏览器打开 http://127.0.0.1:8889/",
-          );
+          if (e && e.name === "AbortError") {
+            /* 写请求超时不能断言「失败」：服务端可能已经落盘，只是响应没回来 */
+            throw new Error(
+              body !== undefined
+                ? "请求超时（" + Math.round(timeout / 1e3) + " 秒），操作可能已生效，请刷新确认"
+                : "请求超时（" + Math.round(timeout / 1e3) + " 秒）",
+            );
+          }
+          throw new Error("无法连接本机服务，请用浏览器打开 http://127.0.0.1:8889/");
         }
         if (r.status === 401) {
-          if (!authTried) {
-            authTried = true;
+          if (Date.now() - authTried > 5e3 && !authWait) {
+            authTried = Date.now();
             authWait = (async () => {
               const t = await autoToken();
               if (!t || t === TOKEN) return false;
@@ -3144,6 +3186,8 @@
           }
       }
       /*! components js */
+      /* 带 action 的 toast 默认给 6 秒：1.6 秒根本来不及点「撤销」。
+         悬停或键盘聚焦时暂停倒计时，移开再按剩余时间继续 */
       function toast(msg, opt) {
         const o = opt || {};
         const t = $("toast");
@@ -3168,9 +3212,25 @@
         x.textContent = "✕";
         x.onclick = hideToast;
         x.setAttribute("aria-label", "关闭");
-        if (o.type === "err" || o.ms) t.appendChild(x);
-        clearTimeout(toast._tm);
-        toast._tm = setTimeout(hideToast, o.ms || (o.type === "err" ? 5e3 : 1600));
+        if (o.type === "err" || o.ms || o.action) t.appendChild(x);
+
+        const total = o.ms || (o.action ? 6e3 : o.type === "err" ? 5e3 : 1600);
+        let left = total;
+        let t0 = Date.now();
+        const arm = () => {
+          clearTimeout(toast._tm);
+          t0 = Date.now();
+          toast._tm = setTimeout(hideToast, left);
+        };
+        const pause = () => {
+          clearTimeout(toast._tm);
+          left = Math.max(0, left - (Date.now() - t0));
+        };
+        t.onmouseenter = pause;
+        t.onmouseleave = arm;
+        t.onfocusin = pause;
+        t.onfocusout = arm;
+        arm();
       }
       function hideToast() {
         $("toast").className = "toast";
@@ -3179,6 +3239,10 @@
         if (!el) return;
         const s = sig === undefined ? html : sig;
         if (el.__sig === s) return;
+        /* 用户正在这块里选文本（多半在抄线程名去写规则），这一轮先不重绘：
+           innerHTML 一换选区就没了。下一轮数据再变时若已取消选择，自然补上 */
+        const sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.anchorNode && el.contains(sel.anchorNode)) return;
         el.__sig = s;
         el.innerHTML = html;
       }
@@ -3513,9 +3577,17 @@
           document.querySelectorAll(".page2.on").forEach((p) => p.classList.remove("on"));
           return;
         }
-        /* Tab 不出框：焦点在 Sheet 内循环，别跑到背后的页面上 */
-        if (e.key !== "Tab" || $("mask").hidden) return;
-        const box = $("sheet");
+        /* Tab 不出框：焦点在最上层弹窗内循环，别跑到背后的页面上。
+           令牌闸门和确认框也是模态的，同样要拦 */
+        if (e.key !== "Tab") return;
+        const box = !$("gate").hidden
+          ? $("gate").querySelector(".box")
+          : !$("cmask").hidden
+            ? $("cmask").querySelector(".sheet")
+            : !$("mask").hidden
+              ? $("sheet")
+              : null;
+        if (!box) return;
         const f = [...box.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
           .filter((x) => !x.disabled && x.offsetParent !== null);
         if (!f.length) return;
@@ -3559,14 +3631,20 @@
           } else sh.style.transform = "";
         });
       })();
+      /* 关闭确认框要把焦点还给触发它的按钮，否则读屏和键盘用户会掉回 body */
+      let cmFocus = null;
       function confirmLayer() {
         $("cmask").hidden = true;
+        const back = cmFocus;
+        cmFocus = null;
+        if (back && back.focus && document.contains(back)) back.focus({ preventScroll: true });
       }
       function closeConfirm() {
         if (!$("cmask").hidden) uiPop(confirmLayer);
       }
       function confirmSheet(o) {
         const wasOpen = !$("cmask").hidden;
+        if (!wasOpen) cmFocus = document.activeElement;
         $("cm-t").textContent = o.title || "确认";
         $("cm-b").innerHTML = '<p class="sub pmsg">' + esc(o.msg || "") + "</p>";
         const f = $("cm-f");
@@ -4021,7 +4099,7 @@
       $("set-tokclr").onclick = () => {
         ls.del(TOK_KEY);
         TOKEN = "";
-        authTried = false;
+        authTried = 0;
         authWait = null;
         toast("已清除本地令牌");
         showGate();
@@ -5585,16 +5663,25 @@
         else toast("复制失败", { type: "err" });
       };
       /*! boot */
+      /* 每个 .page 自己是滚动容器，display:none 一上一下就把 scrollTop 丢了。
+         切走前记一笔，切回来再放回去，翻长列表不用重新滚 */
+      const TABS = ["over", "rules", "sched", "diag", "set"];
       function switchTab(t) {
-        if (!["over", "rules", "sched", "diag", "set"].includes(t)) t = "over";
+        if (!TABS.includes(t)) t = "over";
+        const prev = document.querySelector(".page.on");
+        if (prev) prev.__st = prev.scrollTop;
         S.tab = t;
         ls.set("appopt_tab", t);
         document.querySelectorAll(".tab").forEach((b) => {
           const on = b.dataset.tab === t;
           b.classList.toggle("on", on);
           b.setAttribute("aria-selected", on ? "true" : "false");
+          // roving tabindex：Tab 只停在当前项，其余靠方向键
+          b.tabIndex = on ? 0 : -1;
         });
         document.querySelectorAll(".page").forEach((p) => p.classList.toggle("on", p.dataset.pg === t));
+        const next = document.querySelector('.page[data-pg="' + t + '"]');
+        if (next && next.__st) requestAnimationFrame(() => (next.scrollTop = next.__st));
         $("r-add").hidden = t !== "rules";
         if (t === "over") renderOver();
         if (t === "rules") loadCand();
@@ -5605,6 +5692,21 @@
       $("tabbar").addEventListener("click", (e) => {
         const b = e.target.closest("[data-tab]");
         if (b) switchTab(b.dataset.tab);
+      });
+      /* role=tablist 要配方向键，否则键盘用户被卡在当前标签上出不去 */
+      $("tabbar").addEventListener("keydown", (e) => {
+        const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 };
+        const tabs = [...document.querySelectorAll(".tab")];
+        const i = tabs.indexOf(document.activeElement);
+        if (i < 0) return;
+        let n = i;
+        if (e.key === "Home") n = 0;
+        else if (e.key === "End") n = tabs.length - 1;
+        else if (step[e.key]) n = (i + step[e.key] + tabs.length) % tabs.length;
+        else return;
+        e.preventDefault();
+        tabs[n].focus();
+        switchTab(tabs[n].dataset.tab);
       });
       $("tok-ok").onclick = async () => {
         const el = $("tok");

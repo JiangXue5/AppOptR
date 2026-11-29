@@ -536,7 +536,39 @@ fn main() {
 
         // 模式切换必须立即生效：`on -> off` 依赖 policy_sig 变化触发全量重扫，
         // 这里同时清空 S7 状态，让已迁移线程按规则重新落地
+        let mut base_switched = false;
         if config_changed {
+            // 改 base 目录必须在这里做，不能在 Web 请求线程里做：释放旧组
+            // 时要用旧 base 判定归属。顺序固定为「先释放、再换名、再建目录」
+            if let Some(new_base) = crate::cpuset::take_pending_base() {
+                // force：改名后旧组里的每一条都要还回去，不能按「是否仍匹配规则」
+                // 过滤——匹配与否跟组归属是两件事
+                let rep = crate::lifecycle::release_unmanaged(&cfg, true);
+                // 账本只覆盖「我们接管过的」线程。被外部塞进旧组、或上个进程
+                // 被 kill -9 留下的那些不在账本里，必须趁旧 base 还有效时扫一遍：
+                // 换名之后孤儿扫描以新目录为入口，再也看不到它们
+                crate::lifecycle::sweep_orphans(&cfg);
+                if let Err(why) = set_base_cpuset(&new_base) {
+                    crate::diag::tag("失败", &format!("切换 cpuset 目录失败：{}", why));
+                } else {
+                    crate::apply_affinity::reset_cpuset_dir_cache();
+                    if cfg.topo.cpuset_enabled {
+                        crate::cpuset::create_base_dir(
+                            &crate::cpuset::base_cpuset(),
+                            &cfg.topo.present_str,
+                            &cfg.topo.mems_str,
+                        );
+                    }
+                    base_switched = true;
+                    crate::diag::tag(
+                        "配置",
+                        &format!(
+                            "cpuset 基目录切到 {}（旧组已释放 {} 条，重绑 {} 条失败待重试）",
+                            new_base, rep.released, rep.failed
+                        ),
+                    );
+                }
+            }
             // 规则可能被删掉了：先把不再受管的线程还回原组，再回收空目录。
             // 顺序不能反——线程还留在子组里，目录就不是空的，GC 只会白跑一趟
             let rep = crate::lifecycle::release_unmanaged(&cfg, false);
@@ -635,6 +667,15 @@ fn main() {
         }
 
         let mut ebpf_dead = false;
+
+        // base 换过之后所有落点路径都失效：全量重扫按新目录重建缓存，
+        // 否则 affinity_sync 还拿着旧路径往旧组里写
+        if base_switched
+            && let Some(es) = ebpf_state.as_mut()
+        {
+            full_scan(&cfg, es);
+            affinity_deadline = Instant::now();
+        }
 
         let need_reload = if let Some(es) = ebpf_state.as_mut() {
             if config_changed {

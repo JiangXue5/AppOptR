@@ -130,6 +130,12 @@ say "    zip:   $(command -v zip)"
 [ -f "$ROOT/web/index.html" ] || die "缺少 web/index.html，用户态程序无法编译"
 say "    web:   web/index.html ($(wc -c <"$ROOT/web/index.html") 字节)"
 
+# 前端的区间解析、语义名展开没有类型系统兜底，打错一个边界就会把线程绑到错核上。
+# 有 node 就跑一遍；没装也不拦着构建（产物本身不依赖 node）
+if command -v node >/dev/null 2>&1; then
+	node "$ROOT/tools/test_web.mjs" || die "web 纯函数测试失败"
+fi
+
 # ---------- 2. Rust 工具链 ----------
 # 交叉构建需要目标架构的 std 与链接器，缺失时直接说明缺什么
 check_target() {

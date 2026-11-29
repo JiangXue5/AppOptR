@@ -260,6 +260,11 @@ impl ProcCache {
             crate::auto_assign::note(pkg, thread_name, tid, fg);
         }
         let Some(result) = thread_affinity(pkg, thread_name, cfg) else {
+            // 改名后不再命中任何规则：缓存里的名字仍要更新，否则 S7 角色和
+            // RT 资格会一直按旧名字判定（`rt::reconcile` 用的就是缓存里的
+            // comm）。这条路径返回 false，调用方不会再去调 `rt::note`，
+            // 所以 RT 复核只能在这里补上
+            self.refresh_comm(tid, pid, comm, cfg);
             return false;
         };
         // 只在新线程登记时说明「按哪条规则绑的」：稳态每轮都打等于刷屏
@@ -275,6 +280,11 @@ impl ProcCache {
         }
 
         if !result.is_thread_rule && self.tasks.get(&tid).is_some_and(|old| old.is_thread_rule) {
+            // 线程规则撤掉、落到包级兜底：亲和性不动，但名字得跟着更新。
+            // 返回 true 之后调用方会按 `e.comm` 复核 RT，所以这里只改名字
+            if let Some(e) = self.tasks.get_mut(&tid) {
+                e.comm = comm.to_string();
+            }
             return true;
         }
 
@@ -346,8 +356,13 @@ impl ProcCache {
         } else {
             None
         };
-        // λmod 只是候选：裁决层会让位给降档、RT 与已有 S7 落点
-        let hint = crate::pmu_lambda::hint(tid);
+        // λmod 只是候选：裁决层会让位给降档、RT 与已有 S7 落点。
+        // 采样或配额任一关掉，旧提示就不再代表当前负载，一律不采纳
+        let hint = if cfg.pmu_observe && cfg.pmu_alloc {
+            crate::pmu_lambda::hint(tid)
+        } else {
+            None
+        };
         // RT 查询要拿账本锁，只在真会采纳 λmod 时才查；默认闸门关闭时零成本
         // 逐包判定：per_app 模式下只有名单里的包才去查 RT 账本
         let lambda_on = cfg.lambda.enabled(pkg);
@@ -480,6 +495,26 @@ impl ProcCache {
         true
     }
 
+    /// 线程改名但没命中任何规则：同步名字，并按新名字复核 RT。
+    ///
+    /// 亲和性刻意不动——名字变了不等于规则撤了，旧绑定在用户改规则之前
+    /// 仍然有效。RT 不一样：资格是按线程名匹配的，名字变了必须重判，
+    /// 否则会出现「配置已经不再涵盖这条线程，它还在按 SCHED_RR 跑」
+    fn refresh_comm(&mut self, tid: i32, pid: i32, comm: &str, cfg: &AppConfig) {
+        let Some(e) = self.tasks.get_mut(&tid) else {
+            return;
+        };
+        if e.comm == comm {
+            return;
+        }
+        e.comm = comm.to_string();
+        let (pkg, cpus) = (e.pkg.clone(), e.cpus);
+        // 没被提升过的线程不为改名多付一次 /proc 读
+        if cfg.rt_active() && crate::lifecycle::rt_owned_raw(tid).is_some() {
+            crate::rt::note(tid, pid, &pkg, comm, &cpus, cfg);
+        }
+    }
+
     /// 遍历 tasks 应用亲和性，返回 dead_tids 供 eBPF 调用方清理 APPLIED_MAP。
     /// 只有 ESRCH 才算退出，设置失败（EPERM/EINVAL）的线程保留在缓存里等下一轮
     ///
@@ -510,6 +545,8 @@ impl ProcCache {
         // 旧线程的落点不能继承。快照在循环外做，循环里已经可变借用了 tasks
         let landings = self.valid_landings();
         let mut stale: Vec<i32> = Vec::new();
+        // 同进程多条线程只判一次前后台：`app_background` 要读 /proc
+        let mut fg_cache: HashMap<i32, bool> = HashMap::new();
         for (tid, e) in self.tasks.iter_mut() {
             // 组归属每轮都重看，不只在「已被拦住」时看。应用切后台时系统会把
             // 线程从 top-app 搬进 background(0-3)，规则却仍要 4-6，交集为空。
@@ -555,6 +592,16 @@ impl ProcCache {
             let migrate = can_migrate && !exempt;
             // 与 task_apply 同一条判据：respect 下后台组不抢归属
             let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
+            // Auto Assign 的观察必须跟着周期同步走。`task_apply` 在 eBPF
+            // 模式下只在「新线程 / 改名 / 被外部改写」时执行，名字稳定的
+            // 线程一辈子只被观察一次，`fg_secs` 不增长，60 秒门槛永远到不了——
+            // 表现为「开关打开了，但从来没有候选」
+            if cfg.auto_assign && !e.comm.is_empty() {
+                let fg = *fg_cache
+                    .entry(e.pid)
+                    .or_insert_with(|| !crate::background::app_background(e.pid).unwrap_or(false));
+                crate::auto_assign::note(&e.pkg, &e.comm, *tid, fg);
+            }
             // 降档只在用户显式打开时才算——`floor_of` 与 `is_background` 都在
             // 闸门里面调用，默认配置下这条路径零系统调用
             let floor = if crate::background::should_demote(
@@ -569,7 +616,12 @@ impl ProcCache {
             };
             // S7 接管过的线程按落点维持，不按规则原值重算：`want` 是规则集，
             // 直接拿它算会把刚迁到 4-7 的线程拉回 0-7，迁移白做
-            let hint = crate::pmu_lambda::hint(*tid);
+            // 采样或配额关掉时旧提示立即失效，与 task_apply 同一判据
+            let hint = if cfg.pmu_observe && cfg.pmu_alloc {
+                crate::pmu_lambda::hint(*tid)
+            } else {
+                None
+            };
             let lambda_on = cfg.lambda.enabled(&e.pkg);
             let rt = lambda_on && cfg.rt_active() && crate::lifecycle::rt_owned_raw(*tid).is_some();
             let (target, keep) = plan(&Entry {
@@ -916,5 +968,46 @@ mod tests {
         // 读不到 path 才退回缓存
         assert_eq!(resolve_group(None, Some(&old)), SysGroup::TopApp);
         assert_eq!(resolve_group(None, None), SysGroup::Unknown);
+    }
+
+    /// 改名后不命中任何规则时，缓存里的名字必须跟着更新。
+    /// 不更新的话 `rt::reconcile` 会拿旧名字重算 RT 资格，结论永远是
+    /// 「仍然符合」——eBPF 模式没有周期性全量扫描，这条旧名字能留到进程退出
+    #[test]
+    fn rename_updates_cached_comm_without_touching_affinity() {
+        let mut c = ProcCache::new();
+        let cpus = set_of("4-6");
+        c.tasks.insert(
+            4242,
+            TaskEntry {
+                pid: 100,
+                pkg: "com.x".into(),
+                want: cpus,
+                cpus,
+                cpuset_dir: "4-6".into(),
+                is_thread_rule: true,
+                comm: "RenderThread".into(),
+                applied: true,
+                group: SysGroup::Own,
+                group_eff: None,
+                blocked: false,
+                source: PolicySource::UserRule,
+            },
+        );
+
+        let cfg = AppConfig::empty();
+        c.refresh_comm(4242, 100, "Worker", &cfg);
+        let e = &c.tasks[&4242];
+        assert_eq!(e.comm, "Worker", "名字必须换成新的");
+        assert_eq!(e.cpus, cpus, "亲和性不动：改名不等于规则撤了");
+        assert!(e.applied && e.is_thread_rule, "接管状态与规则来源不变");
+
+        // 同名再调是幂等的
+        c.refresh_comm(4242, 100, "Worker", &cfg);
+        assert_eq!(c.tasks[&4242].comm, "Worker");
+
+        // 缓存里没有的 tid 不建条目
+        c.refresh_comm(9999, 100, "Ghost", &cfg);
+        assert!(!c.tasks.contains_key(&9999));
     }
 }

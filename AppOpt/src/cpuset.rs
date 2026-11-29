@@ -41,7 +41,56 @@ pub fn validate_cpuset_name(name: &str) -> Result<(), &'static str> {
     if name.bytes().any(|b| b <= b' ') {
         return Err("目录名不能包含空白或控制字符");
     }
+    if is_system_group(name) {
+        return Err("不能与 Android 系统 cpuset 组重名");
+    }
     Ok(())
+}
+
+/// Android / 厂商内核里由系统自己管理的 cpuset 组。
+///
+/// 这些名字必须禁掉：`init_cpu_topo` 会对 `/dev/cpuset/<name>` 直接
+/// `mkdir` + `chmod` + `chown` + 覆写 `cpus`/`mems`，撞上系统组就会把
+/// Android 的前后台调度限制改成我们的样子，而且不可撤销。
+/// 列表取 AOSP init.rc 里的标准组，加上几个常见厂商扩展
+const SYSTEM_GROUPS: &[&str] = &[
+    "top-app",
+    "foreground",
+    "background",
+    "system-background",
+    "restricted",
+    "system",
+    "root",
+    "dex2oat",
+    "camera-daemon",
+    "foreground/rt",
+    "nnapi-hal",
+    "vendor",
+];
+
+fn is_system_group(name: &str) -> bool {
+    SYSTEM_GROUPS.contains(&name)
+}
+
+/// 运行中改名请求。Web 线程不能直接改：`BASE_CPUSET_PATH` 一换，
+/// 下一次释放就会用新名字判定组归属，旧组里的线程被当成「别人的组」，
+/// 只还原亲和性不迁出，账本记录随后被删——线程永久留在旧 cpuset 里，
+/// 而孤儿扫描以新 base 为入口，再也找不到它们。
+/// 所以改名必须由主循环按「先释放、再切换」的顺序执行。
+static PENDING_BASE: RwLock<Option<String>> = RwLock::new(None);
+
+/// 请求把 base 切到 `name`，真正生效在主循环的配置重载分支
+pub fn request_base_cpuset(name: &str) -> Result<(), &'static str> {
+    validate_cpuset_name(name)?;
+    if let Ok(mut g) = PENDING_BASE.write() {
+        *g = Some(name.to_string());
+    }
+    Ok(())
+}
+
+/// 取走待切换的名字。返回 Some 时，调用方必须先释放旧组
+pub fn take_pending_base() -> Option<String> {
+    PENDING_BASE.write().ok().and_then(|mut g| g.take())
 }
 
 /// 设置 BASE_CPUSET 目录名。失败时返回原因，调用方必须停下来——
@@ -455,6 +504,8 @@ pub fn invalidate_effective(path: &str) {
     {
         m.remove(path);
     }
+    // 组上限变了，「写进去也会被裁」的结论就不能再沿用
+    crate::apply_affinity::reset_stuck();
 }
 
 /// 作废某线程**所在组**的缓存。写入失败时连组路径都要重读：
@@ -723,6 +774,45 @@ pub(crate) fn create_cpuset_dir(path: &str, cpus: &str, mems: &str) -> bool {
     fs::write(&mems_path, mems).is_ok()
 }
 
+/// 建 base 目录。与子目录不同，base 的名字来自用户配置，可能撞上已存在的
+/// 他人目录（另一个模块的组、厂商自建组）。`create_cpuset_dir` 对 EEXIST
+/// 是「直接接管」语义，用在这里就会把别人组的 cpus/mems 改成我们的值。
+///
+/// 这里多一道归属判断：目录已存在时，它的 `cpus` 必须与我们要写的有交集——
+/// 我们每次都写当前在线集合，所以有理交是「上一轮自己写的」的充分迹象；
+/// 完全无交集说明这个组有自己的 CPU 限制，不是我们建的，一个字节都不改。
+/// 名字层面的系统组由 `validate_cpuset_name` 挡住，这里是第二道。
+pub(crate) fn create_base_dir(path: &str, cpus: &str, mems: &str) -> bool {
+    let cpus_path = format!("{}/cpus", path);
+    if let Ok(raw) = fs::read_to_string(&cpus_path) {
+        let old = raw.trim();
+        if !old.is_empty() {
+            let old_set = parse_cpu_ranges(old, None);
+            let want = parse_cpu_ranges(cpus, None);
+            if old_set.count() > 0 && want.count() > 0 && {
+                let mut any = false;
+                for cpu in 0..CPU_SETSIZE {
+                    if old_set.is_set(cpu) && want.is_set(cpu) {
+                        any = true;
+                        break;
+                    }
+                }
+                !any
+            } {
+                crate::diag::tag(
+                    "警告",
+                    &format!(
+                        "{} 已存在且 cpus={}（本次为 {}），与本模块管理的集合无交集，拒绝接管",
+                        path, old, cpus
+                    ),
+                );
+                return false;
+            }
+        }
+    }
+    create_cpuset_dir(path, cpus, mems)
+}
+
 /// 回收 `AppOpt/` 下不再被规则引用、且没有线程驻留的空子目录。
 ///
 /// 只读 + `rmdir`，不做递归：`tasks` 非空一律跳过，`referenced` 里的名字跳过。
@@ -742,6 +832,7 @@ pub fn gc_empty_dirs(referenced: &HashSet<String>) -> usize {
         if let Ok(mut g) = EFF_CACHE.write() {
             *g = None;
         }
+        crate::apply_affinity::reset_stuck();
     }
     removed
 }
@@ -1258,7 +1349,7 @@ pub fn init_cpu_topo() -> CpuTopology {
         .unwrap_or_else(|| "0".to_string());
     topo.mems_str = mems;
 
-    if !create_cpuset_dir(&base_cpuset(), &topo.present_str, &topo.mems_str) {
+    if !create_base_dir(&base_cpuset(), &topo.present_str, &topo.mems_str) {
         return topo;
     }
     match probe_cpuset(&base_cpuset()) {
@@ -2041,5 +2132,72 @@ mod tests {
         // 写入最早的那条被淘汰，最新插入的保留
         assert!(!m.contains_key(&format!("/g{}", EFF_CACHE_CAP + 31)));
         assert!(m.contains_key("/g0"));
+    }
+
+    /// Android 的系统组名必须挡在校验层：init 会直接 chmod/chown 并覆写
+    /// 这些目录的 cpus/mems，撞上 `top-app` 就等于改掉系统调度限制
+    #[test]
+    fn system_group_names_are_rejected() {
+        for bad in [
+            "top-app",
+            "foreground",
+            "background",
+            "system-background",
+            "restricted",
+            "system",
+            "root",
+            "dex2oat",
+            "camera-daemon",
+        ] {
+            assert!(
+                validate_cpuset_name(bad).is_err(),
+                "{:?} 是系统组，必须拒绝",
+                bad
+            );
+        }
+        for ok in ["AppOpt", "appopt", "AppOpt-2", "top-app2", "my-top-app"] {
+            assert!(validate_cpuset_name(ok).is_ok(), "{:?} 应当通过", ok);
+        }
+    }
+
+    /// 已存在的目录只有在「cpus 与我们管理的集合有交集」时才接管。
+    /// 无交集说明这是别人的组（另一个模块、厂商自建），一个字节都不能改
+    #[test]
+    fn base_dir_refuses_foreign_cpus() {
+        let d = tmp("foreign-base");
+        write(&d.join("cpus"), "0-1\n");
+        write(&d.join("mems"), "0\n");
+        let p = d.to_str().unwrap();
+
+        assert!(!create_base_dir(p, "4-7", "0"), "无交集必须拒绝接管");
+        assert_eq!(
+            fs::read_to_string(d.join("cpus")).unwrap().trim(),
+            "0-1",
+            "拒绝时不能改写原有 cpus"
+        );
+
+        // 有交集 = 上一轮自己写的（或 CPU 集合因热插拔缩过），可以接管
+        let d2 = tmp("own-base");
+        write(&d2.join("cpus"), "4-7\n");
+        write(&d2.join("mems"), "0\n");
+        assert!(create_base_dir(d2.to_str().unwrap(), "4-6", "0"));
+        assert_eq!(
+            fs::read_to_string(d2.join("cpus")).unwrap().trim(),
+            "4-6",
+            "接管后按本次集合重写"
+        );
+    }
+
+    /// 改名请求只登记、不立刻改全局路径：改了之后释放逻辑就会把旧组
+    /// 当成别人的组，只还原亲和性不迁出，线程留在旧目录里
+    #[test]
+    fn base_rename_is_deferred_and_validated() {
+        assert!(
+            request_base_cpuset("top-app").is_err(),
+            "系统组名不能进改名队列"
+        );
+        assert!(request_base_cpuset("AppOpt-Next").is_ok());
+        assert_eq!(take_pending_base().as_deref(), Some("AppOpt-Next"));
+        assert!(take_pending_base().is_none(), "取走后清空");
     }
 }

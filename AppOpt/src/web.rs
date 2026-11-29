@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::apply_affinity::{read_cmdline, reset_cpuset_dir_cache, task_tids};
+use crate::apply_affinity::{read_cmdline, task_tids};
 use crate::cache::ProcCache;
 use crate::config::LambdaScope;
 use crate::config::{
@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::config::{RtMatch, RtScope};
 use crate::cpuset::{
-    CpuSet, CpuTopology, DEFAULT_CPUSET_NAME, base_cpuset, create_cpuset_dir, parse_cpu_spec,
+    CpuSet, CpuTopology, DEFAULT_CPUSET_NAME, base_cpuset, parse_cpu_spec,
 };
 use crate::diag;
 use crate::ebpf_mode::ebpf_probe;
@@ -1757,8 +1757,12 @@ fn config_set_api(req: &Request) -> (u16, String) {
     if interval.is_some_and(|n| !(1..=3600).contains(&n)) {
         return err_json(400, "间隔需在 1-3600 秒之间");
     }
-    if name.is_some_and(|n| !valid_name(n)) {
-        return err_json(400, "无效的 cpuset 目录名");
+    if let Some(n) = name
+        && let Err(why) = crate::cpuset::validate_cpuset_name(n)
+    {
+        // 返回具体原因：填了 `top-app` 时只说「无效目录名」，
+        // 用户会以为是字符问题，换个名字继续试
+        return err_json(400, why);
     }
     if path.is_some_and(|p| !valid_path(p) || !path_allowed(p)) {
         return err_json(400, "无效的配置文件路径");
@@ -1775,19 +1779,19 @@ fn config_set_api(req: &Request) -> (u16, String) {
         CHECK_INTERVAL.store(n, Ordering::Relaxed);
     }
     if let Some(n) = name {
-        // 非法名字不能静默回落到默认目录：Web 上看着改成功了，
-        // 实际 base 没变，后面的所有组都建在旧路径下
-        if crate::cpuset::set_base_cpuset(n).is_err() {
-            return err_json(400, "无效的 cpuset 目录名");
+        // 非法名字已在上面的统一校验里拦掉；这里只登记「待切换」，不直接
+        // 改全局路径。切换前必须先把旧组里的线程迁回去，而释放判定用的是
+        // 当前 base——在这个线程里先改，旧组立刻被归成「别人的组」，释放
+        // 只还原亲和性、不迁组，线程就留在旧目录里了。
+        //
+        // 名字没变就不登记：切换要强制释放并全量重绑，一次「保存设置」
+        // 不该把整机线程重新搬一遍
+        if base_cpuset().rsplit('/').next() != Some(n) {
+            if crate::cpuset::request_base_cpuset(n).is_err() {
+                return err_json(400, "无效的 cpuset 目录名");
+            }
+            FORCE_RELOAD.store(true, Ordering::Release);
         }
-        // 目录全部换到新 base 下，旧的“已建”记录必须作废
-        reset_cpuset_dir_cache();
-        if let Some(cfg) = current_cfg()
-            && cfg.topo.cpuset_enabled
-        {
-            create_cpuset_dir(&base_cpuset(), &cfg.topo.present_str, &cfg.topo.mems_str);
-        }
-        FORCE_RELOAD.store(true, Ordering::Release);
     }
     if let Some(p) = path {
         if std::fs::metadata(p).is_err()
@@ -1832,15 +1836,13 @@ impl Default for Settings {
 /// cpuset 目录名。`.` 会让 base 变成 `/dev/cpuset/.`（等于根组，
 /// 线程被迁进去就退出了系统分组）；`..` 会让 base 变成 `/dev`，
 /// 守护进程随后在 `/dev` 下建 cpus/mems 与 `4-6` 目录。两者都必须拒绝，
-/// 而且值会落进 AppOpt.json，重启后依然有效
+/// 而且值会落进 AppOpt.json，重启后依然有效。
+///
+/// 判据直接复用 `cpuset::validate_cpuset_name`，不再另写一套：以前两套
+/// 各写一遍，`-b .` 过了命令行检查却在这里被拒，单实例锁按 `.` 命名、
+/// 实际操作的是默认目录
 fn valid_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() < 64
-        && s != "."
-        && s != ".."
-        && !s.contains('/')
-        && !s.contains("..")
-        && !s.bytes().any(|b| b <= b' ')
+    crate::cpuset::validate_cpuset_name(s).is_ok()
 }
 
 fn valid_path(s: &str) -> bool {

@@ -877,11 +877,15 @@ fn add_rule(
 /// `@blacklist=com.a,com.b` 在用户眼里是一回事，只认逗号会让前者被当成
 /// 一个名为 `com.a com.b` 的包，静默失效——名单类配置失效没有任何提示，
 /// 用户只会觉得「这个开关没用」
-fn split_names(s: &str) -> Option<Vec<String>> {
+///
+/// `max` 必须由调用方给：这个函数同时解析线程名（32 字节）和包名
+/// （128 字节）。以前统一按线程名长度截断，长度 32-127 的合法包名会被
+/// 静默丢掉——黑名单少一项没有任何提示，用户只会觉得「这个开关没用」
+fn split_names(s: &str, max: usize) -> Option<Vec<String>> {
     let names: Vec<String> = s
         .split([',', ' ', '\t'])
         .map(str::trim)
-        .filter(|x| !x.is_empty() && x.len() < MAX_THREAD_LEN)
+        .filter(|x| !x.is_empty() && x.len() < max)
         .map(str::to_string)
         .collect();
     if names.is_empty() { None } else { Some(names) }
@@ -930,11 +934,11 @@ fn parse_rt_app(arg: &str, default_max: u8) -> Option<(String, AppRt)> {
                     rest = &rest[1..];
                 }
                 "names" => {
-                    app.mode = RtMatch::Names(split_names(rest.get(1)?)?);
+                    app.mode = RtMatch::Names(split_names(rest.get(1)?, MAX_THREAD_LEN)?);
                     rest = &rest[2..];
                 }
                 _ => {
-                    app.mode = RtMatch::Names(split_names(m.strip_prefix("names:")?)?);
+                    app.mode = RtMatch::Names(split_names(m.strip_prefix("names:")?, MAX_THREAD_LEN)?);
                     rest = &rest[1..];
                 }
             }
@@ -1303,13 +1307,13 @@ fn load_config_with(
                 ("lambda", "per_app" | "per-app" | "perapp") => lambda_scope = LambdaScope::PerApp,
                 // 分应用名单可写多行，累加；`@lambda=per_app` 才真正生效，
                 // 名单先写好再切模式，避免切过去的一瞬间全部包都被放开
-                ("lambda.app", v) if !v.is_empty() => match split_names(v) {
+                ("lambda.app", v) if !v.is_empty() => match split_names(v, MAX_PKG_LEN) {
                     Some(names) => lambda_apps.extend(names),
                     None => fails.hit(no, line),
                 },
                 // 名单可写多行、逗号或空格分隔；空值不算错误，等价于本行无效
                 ("blacklist", v) | ("exempt", v) if v.is_empty() => {}
-                ("blacklist", v) | ("exempt", v) => match split_names(v) {
+                ("blacklist", v) | ("exempt", v) => match split_names(v, MAX_PKG_LEN) {
                     Some(names) => {
                         let dest = if key == "blacklist" {
                             &mut blacklist
@@ -1340,7 +1344,7 @@ fn load_config_with(
                 },
                 // 分应用条目：@rt.app=com.x auto 2 / names:RenderThread,RHI* / off
                 ("rt.app", v) if !v.is_empty() => rt_apps.push(v.to_string()),
-                ("rt", v) if !v.is_empty() => match split_names(v) {
+                ("rt", v) if !v.is_empty() => match split_names(v, MAX_THREAD_LEN) {
                     Some(names) => {
                         rt.scope = RtScope::Global;
                         rt.global = RtMatch::Names(names);
@@ -2496,5 +2500,31 @@ mod tests {
         // 微信仍走跨簇：IM 场景下轻线程下放小核是省电的，不该跟着游戏一起改
         let mm = crate::rule_match::thread_affinity("com.tencent.mm", "", &cfg).unwrap();
         assert_eq!(mm.cpus, set(&[0, 1, 2, 3, 4, 5, 6]));
+    }
+
+    /// 名单解析的长度上限必须按「这条名单装的是什么」来定。
+    /// 以前统一用线程名的 32 字节，长度 32-127 的合法包名被静默丢弃，
+    /// 黑名单少一项没有任何提示
+    #[test]
+    fn name_list_limit_depends_on_kind() {
+        let pkg32 = "com.".to_string() + &"a".repeat(28); // 恰好 32 字节
+        assert_eq!(pkg32.len(), 32);
+        let pkg127 = "p".repeat(127);
+        let pkg128 = "p".repeat(128);
+        let thr31 = "t".repeat(31);
+        let thr32 = "t".repeat(32);
+
+        // 包名：32 与 127 都要留下，128 才超限
+        assert!(split_names(&pkg32, MAX_PKG_LEN).is_some());
+        assert!(split_names(&pkg127, MAX_PKG_LEN).is_some());
+        assert!(split_names(&pkg128, MAX_PKG_LEN).is_none());
+
+        // 线程名：31 通过，32 超限
+        assert!(split_names(&thr31, MAX_THREAD_LEN).is_some());
+        assert!(split_names(&thr32, MAX_THREAD_LEN).is_none());
+
+        // 混合名单不能因为长包名把整行吞掉，也不能把短名字一起丢
+        let mixed = split_names(&format!("com.short,{pkg32}"), MAX_PKG_LEN).unwrap();
+        assert_eq!(mixed.len(), 2, "混合名单必须两项都在：{:?}", mixed);
     }
 }

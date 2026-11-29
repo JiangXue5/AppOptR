@@ -195,29 +195,50 @@ pub fn cpuset_paused() -> bool {
 pub(crate) const STUCK_PAUSE: Duration = Duration::from_secs(300);
 const STUCK_CAP: usize = 2048;
 
-static STUCK: Mutex<Option<std::collections::HashMap<i32, Instant>>> = Mutex::new(None);
+/// 暂停记录必须带上「当时写的是哪个集合」。
+///
+/// 只按 tid 记的话，用户把规则从「写不进的 4-6」改成「写得到的 4-5」之后，
+/// 新目标明明能生效，这条线程却还要在暂停期里被跳过五分钟——期间被系统
+/// 改写也不会纠正。目标一变就作废，是这里唯一的失效条件
+static STUCK: Mutex<Option<std::collections::HashMap<i32, (Instant, CpuSet)>>> = Mutex::new(None);
 
-fn stuck_hit(tid: i32) -> bool {
+fn stuck_hit(tid: i32, target: &CpuSet) -> bool {
     let mut guard = lock_ignore_poison(&STUCK);
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
     match map.get(&tid) {
-        Some(&until) if Instant::now() < until => true,
-        Some(_) => {
-            map.remove(&tid);
-            false
+        Some(&(until, ref cpus)) => {
+            if *cpus != *target {
+                // 目标变了：上次「写不进」的结论对新目标不成立
+                map.remove(&tid);
+                return false;
+            }
+            if Instant::now() < until {
+                true
+            } else {
+                map.remove(&tid);
+                false
+            }
         }
         None => false,
     }
 }
 
-fn stuck_mark(tid: i32) {
+fn stuck_mark(tid: i32, target: &CpuSet) {
     let mut guard = lock_ignore_poison(&STUCK);
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
     if map.len() >= STUCK_CAP {
         let now = Instant::now();
-        map.retain(|_, &mut until| until > now);
+        map.retain(|_, &mut (until, _)| until > now);
     }
-    map.insert(tid, Instant::now() + STUCK_PAUSE);
+    map.insert(tid, (Instant::now() + STUCK_PAUSE, *target));
+}
+
+/// 生效集合变了（热插拔、组被重配、目录重建）：所有「写不进」的判断都是
+/// 按旧集合得出的，整表作废比逐条推导可靠
+pub(crate) fn reset_stuck() {
+    if let Ok(mut g) = STUCK.lock() {
+        *g = None;
+    }
 }
 
 /// 被暂停重绑的线程数，Web 诊断展示用
@@ -226,7 +247,7 @@ pub fn stuck_count() -> usize {
     let now = Instant::now();
     guard
         .as_ref()
-        .map(|m| m.values().filter(|&&until| until > now).count())
+        .map(|m| m.values().filter(|&&(until, _)| until > now).count())
         .unwrap_or(0)
 }
 
@@ -568,7 +589,7 @@ pub fn affinity_apply(
 ) -> (AffinityOutcome, bool) {
     // 上一轮已经证明「写进去也会被裁」，这一轮别再动它：
     // 反复迁移只会把线程在簇之间踢来踢去
-    if reason == ApplyReason::Sync && stuck_hit(tid) {
+    if reason == ApplyReason::Sync && stuck_hit(tid, cpus) {
         diag::note_stuck();
         return (AffinityOutcome::Set, false);
     }
@@ -634,7 +655,7 @@ pub fn affinity_apply(
                 && let Some(after) = CpuSet::get_affinity(tid)
                 && after != *cpus
             {
-                stuck_mark(tid);
+                stuck_mark(tid, cpus);
                 diag::note_ineffective(tid, comm, cpus, &after);
             }
             (AffinityOutcome::Set, true)
@@ -846,5 +867,47 @@ mod tests {
         assert!(!rep.wrote);
         assert_eq!(rep.readback, Some(Readback::Exact));
         assert_eq!(rep.actual, Some(curr));
+    }
+
+    /// STUCK 是全局表，这两个用例都断言整表状态，并行跑会互相清掉
+    static STUCK_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 暂停记录绑定目标集合：规则从「写不进的 4-6」改成「写得到的 4-5」后，
+    /// 新目标必须立刻能过闸。只按 tid 记会让用户改完配置还要等满五分钟
+    #[test]
+    fn stuck_expires_when_target_changes() {
+        let _g = lock_ignore_poison(&STUCK_LOCK);
+        let tid = 990_001;
+        let blocked = set("4-6");
+        let fixed = set("4-5");
+        stuck_mark(tid, &blocked);
+
+        assert!(stuck_hit(tid, &blocked), "同一目标仍在暂停期内");
+        assert!(!stuck_hit(tid, &fixed), "目标变了就该立刻放行");
+        // 失效是一次性的：再查同一目标也不会恢复暂停
+        assert!(!stuck_hit(tid, &blocked));
+
+        // 目标没变时，暂停到期后同样放行
+        stuck_mark(tid, &blocked);
+        {
+            let mut g = lock_ignore_poison(&STUCK);
+            let m = g.as_mut().unwrap();
+            m.insert(tid, (Instant::now() - Duration::from_secs(1), blocked));
+        }
+        assert!(!stuck_hit(tid, &blocked), "过期记录应被清掉");
+    }
+
+    /// 组上限变了（热插拔、目录重建）整表作废：所有「写不进」的结论
+    /// 都是按旧生效集合得出的
+    #[test]
+    fn reset_stuck_clears_everything() {
+        let _g = lock_ignore_poison(&STUCK_LOCK);
+        let a = set("0-1");
+        stuck_mark(990_002, &a);
+        stuck_mark(990_003, &a);
+        assert!(stuck_count() >= 2);
+        reset_stuck();
+        assert_eq!(stuck_count(), 0);
+        assert!(!stuck_hit(990_002, &a));
     }
 }

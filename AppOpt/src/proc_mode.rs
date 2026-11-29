@@ -216,14 +216,23 @@ fn recheck_names(cfg: &AppConfig, state: &mut ProcScanState) {
         let Some(&pid) = state.known_tids.get(&tid) else {
             continue;
         };
-        let Some(e) = state.cache.tasks.get(&tid) else {
-            continue;
-        };
-        let pkg = e.pkg.clone();
         let Some(comm) = tid_comm(tid) else { continue };
-        if comm == e.comm {
-            continue;
-        }
+        // 缓存里没有条目也照样要试：线程刚出现时名字常读不到，那一轮
+        // `task_apply` 没命中、没建缓存，但 `known_tids` 已经登记过，
+        // 增量扫描不会再处理它。只认缓存条目的话，这类线程得等 60 秒
+        // 全量重建才轮到——线程规则凭空延迟一个周期
+        let pkg = match state.cache.tasks.get(&tid) {
+            Some(e) => {
+                if comm == e.comm {
+                    continue;
+                }
+                e.pkg.clone()
+            }
+            None => match state.tracked_pids.get(&pid) {
+                Some(p) => p.clone(),
+                None => continue,
+            },
+        };
         if state
             .cache
             .task_apply(tid, pid, &pkg, &comm, cfg, |_, _, _, _, _| {
@@ -234,11 +243,9 @@ fn recheck_names(cfg: &AppConfig, state: &mut ProcScanState) {
             if let Some(e) = state.cache.tasks.get(&tid) {
                 rt::note(tid, pid, &e.pkg, &e.comm, &e.cpus, cfg);
             }
-        } else if let Some(e) = state.cache.tasks.get_mut(&tid) {
-            // 改名后没命中任何规则：亲和性保持不变，但名字要更新，
-            // 否则 S7 角色判定会一直拿旧名字当 Unknown
-            e.comm = comm;
         }
+        // 没命中时不在这里补动作：`task_apply` 内部已经同步了名字，
+        // 并对被提升过的线程复核过 RT
     }
     if changed > 0 {
         state.force_affinity = true;
