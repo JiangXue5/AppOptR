@@ -24,6 +24,7 @@
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f7f7f7" id="mtc" />
     <title>AppOpt</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fe4'/%3E%3Cpath d='M8 22l8-13 8 13' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
     <style>
       /* tokens: MIUIX palette */
       :root {
@@ -65,12 +66,12 @@
         --seg-on: #fff;
         /* 分段控件选中项的文字：与 --accent-ink 分开，深色下需要更亮才够 4.5 */
         --seg-fg: #2a67d6;
-        --sw-off: #e6e6e6;
+        --sw-off: #d9d9d9;
         --tert: rgba(52,130,255,.12);
         /* toast 是深底，文字必须显式给白：--fg 在浅色下是黑的 */
         --toast-fg: #fff;
-        --glass: rgba(255,255,255,.88);
-        --glass-top: rgba(247,247,247,.92);
+        --glass: rgba(255,255,255,.78);
+        --glass-top: rgba(255,255,255,.82);
         --glass-edge: rgba(255,255,255,.7);
         --glass-hi: rgba(255,255,255,.95);
         --glass-lo: rgba(255,255,255,.35);
@@ -115,8 +116,8 @@
         --seg-fg: #6aa7ff;
         --sw-off: #505050;
         --tert: rgba(39,122,247,.22);
-        --glass: rgba(44,44,46,.84);
-        --glass-top: rgba(0,0,0,.88);
+        --glass: rgba(44,44,46,.78);
+        --glass-top: rgba(30,30,32,.82);
         --glass-edge: rgba(255,255,255,.14);
         --glass-hi: rgba(255,255,255,.28);
         --glass-lo: rgba(255,255,255,.08);
@@ -160,8 +161,8 @@
           --seg-fg: #6aa7ff;
           --sw-off: #505050;
           --tert: rgba(39,122,247,.22);
-          --glass: rgba(44,44,46,.84);
-          --glass-top: rgba(0,0,0,.88);
+          --glass: rgba(44,44,46,.78);
+          --glass-top: rgba(30,30,32,.82);
           --glass-edge: rgba(255,255,255,.14);
           --glass-hi: rgba(255,255,255,.28);
           --glass-lo: rgba(255,255,255,.08);
@@ -2193,13 +2194,17 @@
       .col { position: relative; }
       .wrap { max-width: 820px; margin: 0 auto; }
       /* top bar: transparent at rest, glass once the page has scrolled */
-      .top { position: absolute; inset: 0 0 auto 0; z-index: 20; height: var(--top-h); background: none; border: 0; isolation: isolate;
+      /* 玻璃层不能是负 z-index：负层在部分 WebView 里采不到背后内容，模糊恒为空。
+         改成 z-index:0 的普通层，文字抬到 1 层；也不要给模糊层做 opacity 过渡——
+         opacity<1 会让它成为 backdrop root，动画期间采样自身，iOS 上还可能永久失效 */
+      .top { position: absolute; inset: 0 0 auto 0; z-index: 20; height: var(--top-h); background: none; border: 0;
         /* 28px = 页面 12px + 大标题 16px，顶栏标题与 .lt 左缘对齐 */
         padding: env(safe-area-inset-top) calc(28px + env(safe-area-inset-right)) 0 calc(28px + env(safe-area-inset-left)); }
-      .top::before { content: ""; position: absolute; inset: 0; z-index: -1; background: var(--glass-top);
-        -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6);
-        box-shadow: 0 .5px 0 var(--line); opacity: 0; transition: opacity 0.2s; pointer-events: none; }
-      .top.sc::before { opacity: 1; }
+      .top > * { position: relative; z-index: 1; }
+      .top::before { content: ""; position: absolute; inset: 0; z-index: 0; background: transparent;
+        transition: background-color 0.18s; pointer-events: none; }
+      .top.sc::before { background: var(--glass-top); box-shadow: 0 .5px 0 var(--line);
+        -webkit-backdrop-filter: blur(16px) saturate(1.5); backdrop-filter: blur(16px) saturate(1.5); }
       .top .t { display: inline-grid; font-size: 17px; font-weight: 600;
         /* 固定最小宽度：「AppOpt」实测 66px，切到两字页名时状态点只挪 2px，
            不会左右跳一大截，也不会在常态下留出过大空隙 */
@@ -2211,6 +2216,12 @@
       .banner { position: absolute; z-index: 19; left: 12px; right: 12px; top: calc(var(--top-h) + 4px); border-radius: 14px; box-shadow: var(--shadow); }
       .page { padding: 0 calc(12px + env(safe-area-inset-right)) var(--dock-space) calc(12px + env(safe-area-inset-left)); overscroll-behavior: contain; }
       .page::before { content: ""; display: block; height: var(--top-h); }
+      /* 内容滚到 dock 下方时逐渐淡进页面底色：不只是好看——真机不渲染 backdrop-filter 时，
+         半透明 dock 背后直接透出正文，读得出字就是「脏」。有这层淡出，最坏也只是一层干净的玻璃板 */
+      .col::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; z-index: 5; pointer-events: none;
+        height: calc(var(--dock-h) + var(--dock-b) + 28px);
+        /* 停靠点用长度而不是百分比：dock 区域必须全实色，否则正文正好从 dock 顶上透出来 */
+        background: linear-gradient(to top, var(--bg) calc(var(--dock-h) + var(--dock-b) + 4px), transparent); }
       #pg-rules { padding-bottom: calc(var(--dock-space) + 76px); }
       .lt { font-size: 32px; line-height: 1.2; font-weight: 700; padding: 6px 16px 14px; }
       .h2 { color: var(--h2c); }
@@ -2256,8 +2267,8 @@
          Only transforms animate; backdrop-filter covers just the 440x64 pill. */
       .tabbar { position: fixed; z-index: 30; left: 50%; bottom: var(--dock-b); width: min(calc(100% - 24px), 440px); height: var(--dock-h);
         padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px; transform: translateX(-50%);
-        background: var(--glass); -webkit-backdrop-filter: blur(26px) saturate(1.9); backdrop-filter: blur(26px) saturate(1.9);
-        box-shadow: var(--glass-shadow); isolation: isolate; }
+        background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6);
+        box-shadow: var(--glass-shadow); overflow: hidden; }
       .tabbar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
         background: linear-gradient(180deg, var(--glass-sheen), transparent 55%);
         box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1.5px 1px -0.5px var(--glass-hi), inset 0 -1.5px 1px -0.5px var(--glass-lo); }
@@ -2278,11 +2289,14 @@
       .tab.on svg { transform: scale(1.08); }
       @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
         .tabbar { background: var(--glass-solid); }
-        .top::before { background: var(--bg); }
+        .top.sc::before { background: var(--glass-solid); }
       }
+      /* 软件渲染（SwiftShader / llvmpipe）下模糊每帧重算会拖垮滚动，直接给实色 */
+      .noblur .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+      .noblur .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
       @media (prefers-reduced-transparency: reduce) {
         .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
-        .top::before { background: var(--bg); -webkit-backdrop-filter: none; backdrop-filter: none; }
+        .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
       }
     </style>
   </head>
@@ -3982,7 +3996,8 @@
           iss.map((x) => x.t).join("|"),
         );
         const vis = semanticVisible();
-        $("o-strip").innerHTML = stripHTML(CORE.all.size ? fmtRanges(CORE.all) : "");
+        /* 2 秒一次的状态轮询不必重建这排色块：签名没变就跳过，省一次 DOM 替换 */
+        mount($("o-strip"), stripHTML(CORE.all.size ? fmtRanges(CORE.all) : ""));
         $("o-e").textContent = st.e_core || "无";
         $("o-p").textContent = st.p_core || "无";
         $("o-hp").textContent = st.hp_core || "无";
@@ -5786,7 +5801,12 @@
         bar.style.setProperty("--i", TABS.indexOf(t));
         $("t-pg").textContent = TAB_NAMES[t] || "";
         if (first) requestAnimationFrame(() => requestAnimationFrame(() => bar.classList.add("rdy")));
-        else bar.classList.add("mv");
+        else {
+          /* 连点时上一段动画可能还没结束，先摘掉再强制重排，否则新动画不会播 */
+          bar.classList.remove("mv");
+          void bar.offsetWidth;
+          bar.classList.add("mv");
+        }
         requestAnimationFrame(() => requestAnimationFrame(syncTop));
       }
       (function () {
@@ -5885,6 +5905,22 @@
       S.theme = ls.get("appopt_theme", "auto");
       if (!["auto", "light", "dark"].includes(S.theme)) S.theme = "auto";
       applyTheme();
+      /* 软件渲染（模拟器、关掉硬件加速的 WebView）下 backdrop-filter 每帧重算，
+         滚动会从 60 帧掉到十几帧，而且常常渲染不出模糊。从 WebGL renderer 认出来，
+         直接切实色，宁可没有玻璃也不要卡 */
+      (function () {
+        try {
+          const c = document.createElement("canvas");
+          const gl = c.getContext("webgl") || c.getContext("experimental-webgl");
+          if (!gl) return;
+          const ext = gl.getExtension("WEBGL_debug_renderer_info");
+          const r = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
+          if (/swiftshader|llvmpipe|softwarerasterizer/i.test(r))
+            document.documentElement.classList.add("noblur");
+          const lose = gl.getExtension("WEBGL_lose_context");
+          if (lose) lose.loseContext();
+        } catch (e) {}
+      })();
       const qtab = new URLSearchParams(location.search).get("tab");
       (async () => {
         tokenReady = initToken();
