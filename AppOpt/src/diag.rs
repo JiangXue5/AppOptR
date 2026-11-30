@@ -172,6 +172,9 @@ struct Counters {
     group_read: u64,
     /// 本窗口打印过几条规则命中明细，仅用于限流
     rule_hits: u64,
+    /// 命中明细之外、被「同包同规则只报一次」压掉的次数。周期行里报总账，
+    /// 否则读者看到命中明细从几百条掉到几条，会以为扫描漏了线程
+    rule_hit_repeat: u64,
     /// 漂移分类计数：裁剪 / 重置 / 挪簇
     kinds: [u64; 3],
 }
@@ -198,6 +201,10 @@ struct Seen {
     /// 已经说明过「按哪条规则绑的」的 `包:线程名`。一场游戏里同名线程会成批
     /// 出现（Thread-1…Thread-40），按名字去重才能既说清规则又不刷屏
     rule_hit: HashSet<String>,
+    /// 已按「包 + 规则档位 + pattern」说过的命中。线程名每次都是新的
+    /// （thread_sp_db_44/45/46），按线程名去重根本挡不住；真正的重复是
+    /// 「同一个包的同一条规则」，按它去重才能一批只留一条
+    rule_hit_rule: HashSet<String>,
     /// 本窗口是否已打过「其余规则命中不再列出」
     rule_hit_capped: bool,
     /// 本周期逐条打了几条「外部写入」。厂商 HAL 一次能把整批线程拉回去，
@@ -995,12 +1002,31 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
             expect, actual, gpath, cpus_note
         )
     } else {
-        format!(
-            "期望 {} 实际 {}，{} 里的核都在线，{}({}，{}) 本应容纳目标却写不进去——\
-             说明被扣掉的核此刻不可调度（core_ctl 收核、热插拔进行中或 sched 隔离），\
-             不是规则写错，下一轮会自动重试",
-            expect, actual, expect, gpath, cpus_note, eff_note
-        )
+        // 组里有、核也在线，内核仍然裁掉。先看是不是 isolcpus：
+        // 隔离核是被开机参数排掉的，重绑不会恢复，等下去等于白等；
+        // 而 core_ctl 收核 / 热插拔下一轮会自己好。两种结论必须分开说
+        let mut lost = *want;
+        lost.and_not(&crate::cpuset::parse_cpu_ranges(actual, None));
+        let isolated = crate::cpuset::isolated_cpus().map(|iso| {
+            let mut hit = lost;
+            hit.and(&iso);
+            hit
+        });
+        match isolated.filter(|h| h.count() > 0) {
+            Some(hit) => format!(
+                "期望 {} 实际 {}，CPU {} 被内核隔离（isolcpus），普通任务写不进这几个核——\
+                 这是开机参数决定的，重绑不会恢复；把规则改成未被隔离的核即可",
+                expect,
+                actual,
+                hit.to_range_string()
+            ),
+            None => format!(
+                "期望 {} 实际 {}，{} 里的核都在线，{}({}，{}) 本应容纳目标却写不进去——\
+                 说明被扣掉的核此刻不可调度（core_ctl 收核、热插拔进行中或 sched 隔离），\
+                 不是规则写错，下一轮会自动重试",
+                expect, actual, expect, gpath, cpus_note, eff_note
+            ),
+        }
     }
 }
 
@@ -1216,6 +1242,14 @@ pub fn note_rule_hit(
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     let name = if comm.is_empty() { "<包级>" } else { comm };
+    // 先按规则去重：同一个包的同一条兜底规则会命中一整批线程，线程名
+    // 各不相同（thread_sp_db_44/45/46…）。只按线程名去重，日志里就是
+    // 几十行只差末尾数字的「命中」，真正异常的规则反而被冲走
+    let rule_key = format!("{}|{}|{}", pkg, spec.label(), pattern.unwrap_or(""));
+    if !s.seen.rule_hit_rule.insert(rule_key) {
+        s.counters.rule_hit_repeat += 1;
+        return;
+    }
     if !s.seen.rule_hit.insert(format!("{}:{}", pkg, name)) {
         return;
     }
@@ -1386,6 +1420,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     let group_read = std::mem::take(&mut s.counters.group_read);
     // 规则命中明细每窗口重新给 8 条：新开一局、换了应用要能看到新的依据
     std::mem::take(&mut s.counters.rule_hits);
+    let hit_repeat = std::mem::take(&mut s.counters.rule_hit_repeat);
     s.seen.rule_hit_capped = false;
     // 省略提示跟着窗口走：下一窗口前 3 条又能逐条打出来
     s.seen.group_fix_capped = false;
@@ -1593,6 +1628,17 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 head,
                 SUMMARY_GAP.as_secs(),
                 sysgroup
+            ),
+        );
+    }
+    if hit_repeat > 0 {
+        // 明细被压掉多少必须报出来：否则读者对比「受管 1300、命中明细 3 条」，
+        // 会以为规则大面积没命中
+        tag(
+            "周期",
+            &format!(
+                "命中明细 {hit_repeat} 条同包同规则的重复命中未逐条列出（绑定结果不受影响）\
+                 ｜ 每包每条规则只报第一条，其余计入此数"
             ),
         );
     }
@@ -2062,6 +2108,29 @@ mod tests {
             "被并发写入挤掉太多：{mine}/{}",
             EVENT_CAP
         );
+    }
+
+    /// 同一个包的同一条兜底规则命中一批线程时，线程名各不相同
+    /// （thread_sp_db_44/45/46…），不能每来一个就再打一行
+    #[test]
+    fn same_rule_hits_collapse_to_one_line() {
+        let set = set_of(&[4, 5, 6]);
+        let spec = crate::config::MatchSpecificity::PackageFallback;
+        note_rule_hit("com.probe.collapse", "thread-1", spec, 1, &set, None);
+        let base = {
+            let mut g = sink();
+            let s = g.as_mut().expect("sink 应已初始化");
+            (s.counters.rule_hits, s.counters.rule_hit_repeat)
+        };
+        note_rule_hit("com.probe.collapse", "thread-2", spec, 1, &set, None);
+        note_rule_hit("com.probe.collapse", "thread-3", spec, 1, &set, None);
+        let after = {
+            let mut g = sink();
+            let s = g.as_mut().unwrap();
+            (s.counters.rule_hits, s.counters.rule_hit_repeat)
+        };
+        assert_eq!(after.0 - base.0, 0, "同规则不再打明细");
+        assert_eq!(after.1 - base.1, 2, "压掉的条数要记账");
     }
 
     fn set_of(cpus: &[usize]) -> CpuSet {

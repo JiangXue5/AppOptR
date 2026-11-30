@@ -921,6 +921,10 @@ pub struct OrphanReport {
     pub samples: Vec<String>,
 }
 
+/// 上一次「遗留线程」报告的 (found, managed, freed)。启动流程会调两次
+/// 清理，结论相同就只认第一次
+static LAST_LEGACY: std::sync::Mutex<Option<(usize, usize, usize)>> = std::sync::Mutex::new(None);
+
 /// 启动时的安全对账。
 ///
 /// 上个进程若是被 `kill -9` 结束的，账本随进程消失，而线程仍留在
@@ -978,6 +982,21 @@ pub fn sweep_orphans(cfg: &AppConfig) -> OrphanReport {
         }
     }
     if rep.found > 0 {
+        // 启动流程会调两次（cgroup 就绪一次、eBPF 就绪一次），结论一模一样。
+        // 真机日志开头因此出现两条逐字相同的「上次运行遗留」——第二条对读者
+        // 只是噪音，且会让人以为漏了一次清理
+        let key = (rep.found, rep.managed, rep.freed);
+        let dup = {
+            let mut last = LAST_LEGACY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dup = *last == Some(key);
+            *last = Some(key);
+            dup
+        };
+        if dup {
+            return rep;
+        }
         let mut line = format!(
             "上次运行遗留 {} 个线程在 AppOpt 组：{} 个仍匹配规则（将重新接管），{} 个已不匹配",
             rep.found,

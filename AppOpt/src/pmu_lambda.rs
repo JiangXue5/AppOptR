@@ -212,14 +212,21 @@ impl LambdaPlan {
             .map(|t| format!("{:.0}", t.rho * 100.0))
             .collect::<Vec<_>>()
             .join("/");
-        // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。误差照报——
-        // 它说明「此刻偏了多少」；分配不能报，否则读者会把噪声当成配额结论
+        // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。
+        // 样本不足时连误差也不报：分母是这一窗的样本，样本不够时
+        // 算出来的 596% 只是噪声——真机日志里满屏「误差 596.4% ｜ 样本不足」，
+        // 读者第一反应是「模块算错了」，却无从判断
         let assign = if self.state == "样本不足" || self.share.is_empty() {
             format!("分配 — → 容量 {rho}%")
         } else {
             // 标「平滑」：这是 5 窗 EMA，不是单窗口快照。读者拿它跟
             // 同一行的受管线程数对不上时，得知道对不上是设计如此
             format!("分配 {sh}%（平滑） → 容量 {rho}%")
+        };
+        let err_text = if self.state == "样本不足" {
+            "—".to_string()
+        } else {
+            format!("{:.1}%", self.err * 100.0)
         };
         // 「收敛中」不只是学习进度：误差高于采纳线时这条线程根本不会被
         // λmod 改绑核。日志里 7 小时全是「收敛中 + λmod 0」时，读者会以为
@@ -238,11 +245,10 @@ impl LambdaPlan {
             _ => String::new(),
         };
         format!(
-            "{} 层 ｜ λ {} ｜ {} 线程 ｜ {assign} ｜ 误差 {:.1}% ｜ γ {:.2} ｜ {}{note}",
+            "{} 层 ｜ λ {} ｜ {} 线程 ｜ {assign} ｜ 误差 {err_text} ｜ γ {:.2} ｜ {}{note}",
             self.tiers.len(),
             lam,
             self.threads,
-            self.err * 100.0,
             self.gamma,
             self.state
         )

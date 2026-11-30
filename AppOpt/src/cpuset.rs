@@ -418,6 +418,16 @@ pub fn online_cpus() -> Option<CpuSet> {
     Some(parse_cpu_ranges(t, None))
 }
 
+/// `isolcpus=` 隔离出去的核。它们仍显示 online、也仍在 cpuset 的
+/// effective_cpus 里，但内核不会把普通任务放上去，`sched_setaffinity`
+/// 写进去会被静默裁掉。真机日志里「核都在线、组也包含，却写不进去」
+/// 多半是这一条，而不是 core_ctl 收核——后者下一轮会自己恢复，
+/// 隔离核一辈子不恢复，两者的处置完全不同（改规则 vs 等）
+pub fn isolated_cpus() -> Option<CpuSet> {
+    let s = fs::read_to_string("/sys/devices/system/cpu/isolated").ok()?;
+    Some(parse_cpu_ranges(s.trim(), None))
+}
+
 /// 生效集合的短时缓存。校验一轮要遍历几百个线程，同一组会被反复求交
 /// （`/foreground` 上 172 个线程就是 344 次 open + 按父链求交）。
 /// 组配置以秒级稳定，5 秒缓存既跟得上真实变更，也不会把这份开销摊到每个线程

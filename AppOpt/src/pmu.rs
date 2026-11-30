@@ -332,6 +332,11 @@ struct Pmu {
     pkg_sig: u64,
     /// 上次尝试硬件计数器的时刻，用于冷却
     hw_tried: Option<Instant>,
+    /// 连续几次「切回硬件 → 又判不可用」。每失败一次冷却翻倍，
+    /// 免得每次切应用都重开一遍几百个 FD、再打两行一样的日志
+    hw_fails: u8,
+    /// 上一次「没有读数/空闲」那行的（文本, 时刻）。内容不变就不再逐窗口打
+    last_quiet: Option<(String, Instant)>,
 }
 
 impl Pmu {
@@ -360,6 +365,8 @@ impl Pmu {
             read_fails: 0,
             pkg_sig: 0,
             hw_tried: None,
+            hw_fails: 0,
+            last_quiet: None,
         }
     }
 
@@ -483,12 +490,21 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     let sig = pkg_signature(cache);
     if sig != p.pkg_sig {
         p.pkg_sig = sig;
-        let cooled = p.hw_tried.is_none_or(|t| t.elapsed() >= HW_RETRY_GAP);
+        // 每失败一次冷却翻倍：120s → 240 → 480 → 960 → 1920（封顶 30 分钟）。
+        // 真机上这台机器的 PMU 恒被厂商独占，切一次游戏就重开几百个 FD、
+        // 再打一行「重新尝试/不可用」，纯噪音。硬件真恢复时 734 行会把计数清零
+        let gap = HW_RETRY_GAP * (1u32 << p.hw_fails.min(4));
+        let cooled = p.hw_tried.is_none_or(|t| t.elapsed() >= gap);
         if p.mode == Mode::Sw && cooled && !cache.tasks.is_empty() {
             p.hw_tried = Some(Instant::now());
             crate::diag::tag(
                 "PMU",
-                "受管应用变化：重新尝试硬件计数器（此前的软件计时读数不受影响，失败会再退回去）",
+                &format!(
+                    "受管应用变化：重新尝试硬件计数器（第 {} 次，距上次成功已失败 {} 次；\
+                     此前的软件计时读数不受影响，失败会再退回去）",
+                    p.hw_fails.saturating_add(1),
+                    p.hw_fails
+                ),
             );
             switch_to_hw(p);
             publish(p, "运行中".to_string());
@@ -609,6 +625,8 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
                 "PMU",
                 &format!("硬件计数器不可用（{why}）→ 改用 CPU 时间统计，绑核不受影响"),
             );
+            // 记一次失败，下次「切回硬件」的冷却按 2^n 拉长
+            p.hw_fails = p.hw_fails.saturating_add(1);
             switch_to_sw(p, p.exclude_kernel);
             publish(p, "运行中（CPU 时间）".to_string());
             return;
@@ -732,6 +750,10 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     p.samples = fresh;
 
     let had = !p.samples.is_empty();
+    // 硬件窗口真的采到数了：把失败计数清掉，下次再切应用不必背旧帐
+    if had && p.mode == Mode::Hw {
+        p.hw_fails = 0;
+    }
     let gap = if had || p.open_threads() > 0 {
         LOG_GAP
     } else {
@@ -875,7 +897,7 @@ fn publish(p: &Pmu, state: String) {
     });
 }
 
-fn log_line(p: &Pmu, cfg: &AppConfig) {
+fn log_line(p: &mut Pmu, cfg: &AppConfig) {
     if p.samples.is_empty() {
         // 「没有线程在跑」和「开了 FD 却没有读数」是两种完全不同的状态：
         // 前者正常，后者说明计数器没工作。日志混成一句会把故障说成正常
@@ -889,9 +911,20 @@ fn log_line(p: &Pmu, cfg: &AppConfig) {
         } else {
             "等待游戏启动（没有受管线程）".to_string()
         };
+        // 同一句话反复打没有信息量：真机上一半 PMU 行都是「无读数 128」，
+        // 每 30 秒一次，把真正变化的行冲走。内容不变就压到 5 分钟一次，
+        // 一变（线程数变了、故障变空闲）立刻出声
+        let quiet = p.last_quiet.as_ref().is_some_and(|(t, at)| {
+            *t == text && at.elapsed() < IDLE_LOG_GAP
+        });
+        if quiet {
+            return;
+        }
+        p.last_quiet = Some((text.clone(), Instant::now()));
         crate::diag::tag("PMU", &text);
         return;
     }
+    p.last_quiet = None;
     let top = p
         .samples
         .iter()
@@ -943,8 +976,11 @@ fn lambda_should_log(plan: &crate::pmu_lambda::LambdaPlan) -> bool {
     let changed = match *guard {
         None => true,
         Some((state, err, at)) => {
+            // 「样本不足」时误差本身是噪声（一行 596% 一行 31%），拿它当触发
+            // 条件等于每窗口都说一遍。这个状态只看翻转与超时
+            let noisy = plan.state == "样本不足";
             state != plan.state
-                || (plan.err - err).abs() >= ERR_STEP
+                || (!noisy && (plan.err - err).abs() >= ERR_STEP)
                 || now.duration_since(at) >= QUIET
         }
     };

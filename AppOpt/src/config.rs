@@ -784,6 +784,15 @@ pub enum OuterLine<'a> {
 
 pub fn parse_outer(p: &str) -> OuterLine<'_> {
     let p = strip_comment(p);
+    // `pkg{}`：空块。以前只认结尾的 `{`，这种写法会把 `{}` 整个当成包名，
+    // 白名单里多出一个永远匹配不到的键——真机日志里的 `app.komikku.beta{}`
+    // 就是这么来的（旁边还有一行正常的 `app.komikku.beta`，等于白写一条）。
+    // 单行规则 `pkg{thread=0-3}` 也以 `}` 结尾，但 `}` 前面不是 `{`，不会误判
+    if let Some(head) = p.trim_end().strip_suffix('}') {
+        if head.trim_end().ends_with('{') {
+            return OuterLine::Junk;
+        }
+    }
     let (open, body) = match p.strip_suffix('{') {
         Some(b) => (true, b.trim_end()),
         None => (false, p),
@@ -1524,19 +1533,44 @@ fn load_config_with(
     );
 
     // 同一包多条包级规则按并集生效，顺序无关；只提示不改变语义。
-    // 热重载时这条结论没变就不再重复——它是配置的性质，不是这次改动
-    let mut multi: Vec<&str> = rule_index
+    // 热重载时这条结论没变就不再重复——它是配置的性质，不是这次改动。
+    // 光列包名用户没法动手：真正要改的是那几条规则，所以把各自的集合和
+    // 并集结果一并给出（「0-3 + 4-6 → 0-6」）
+    let mut multi: Vec<(&str, String)> = rule_index
         .iter()
         .filter(|(_, v)| v.pkg_rules.len() > 1)
-        .map(|(k, _)| k.as_str())
+        .map(|(k, v)| {
+            let mut sets: Vec<String> = v
+                .pkg_rules
+                .iter()
+                .map(|&i| rules[i].cpus.to_range_string())
+                .collect();
+            sets.sort();
+            sets.dedup();
+            let mut union = crate::cpuset::CpuSet::new();
+            for &i in &v.pkg_rules {
+                union.or(&rules[i].cpus);
+            }
+            (
+                k.as_str(),
+                format!("{} → 并集 {}", sets.join(" + "), union.to_range_string()),
+            )
+        })
         .collect();
-    multi.sort_unstable();
+    multi.sort_by(|a, b| a.0.cmp(b.0));
+    let multi_names: Vec<&str> = multi.iter().map(|(k, _)| *k).collect();
     let multi_before: Vec<String> = match prev {
         Some(p) => multi_pkgs(&p.rules),
         None => Vec::new(),
     };
-    if !multi.is_empty() && multi != multi_before {
-        let sample = multi.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    let multi_before: Vec<&str> = multi_before.iter().map(|s| s.as_str()).collect();
+    if !multi.is_empty() && multi_names != multi_before {
+        let sample = multi
+            .iter()
+            .take(3)
+            .map(|(_, d)| d.as_str())
+            .collect::<Vec<_>>()
+            .join("；");
         crate::diag::tag(
             "警告",
             &format!(
@@ -2050,6 +2084,35 @@ mod tests {
         let cfg = load_config(&path, topo, &mut mtime).expect("配置应能加载");
         let _ = fs::remove_file(&path);
         cfg.sched_scope
+    }
+
+    /// `pkg{}` 是空块，不该变成包名的一部分。真机日志里出现的
+    /// `app.komikku.beta{}` 就是这个：旁边还有正常的 `app.komikku.beta`，
+    /// 等于多带一个永远匹配不到的键
+    #[test]
+    fn empty_block_does_not_pollute_package_name() {
+        let t = topo_of(&[0, 1, 2, 3], &[4, 5, 6], &[7]);
+        let p = "/tmp/appopt_empty_block.conf";
+        fs::write(p, "app.komikku.beta{}\napp.komikku.beta=4-6\n").unwrap();
+        let mut mtime = -1i64;
+        let cfg = load_config(p, &t, &mut mtime).expect("配置应能加载");
+        let _ = fs::remove_file(p);
+        assert!(cfg.pkgs.contains("app.komikku.beta"));
+        assert!(!cfg.pkgs.iter().any(|x| x.contains('{')));
+        assert_eq!(cfg.rules.len(), 1);
+    }
+
+    /// 单行块 `pkg{thread}=cpus` 与空块只差一个 `}` 的位置，不能一起被吞掉
+    #[test]
+    fn single_line_block_still_parses() {
+        let t = topo_of(&[0, 1, 2, 3], &[4, 5, 6], &[7]);
+        let p = "/tmp/appopt_single_block.conf";
+        fs::write(p, "com.x{RenderThread}=4-6\n").unwrap();
+        let mut mtime = -1i64;
+        let cfg = load_config(p, &t, &mut mtime).expect("配置应能加载");
+        let _ = fs::remove_file(p);
+        assert_eq!(cfg.rules.len(), 1);
+        assert!(cfg.rules.iter().any(|r| r.thread == "RenderThread"));
     }
 
     /// 内容指纹：同一次保存的多个事件必须同值（否则每次都重解析），
