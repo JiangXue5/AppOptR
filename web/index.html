@@ -2742,14 +2742,14 @@
                   </div>
                 </div>
                 <div class="gi">
-                  <div class="lb">液态玻璃<small>底栏与顶栏的模糊透光；关掉改用实色底板</small></div>
+                  <div class="lb">磨砂玻璃<small>底栏与顶栏的模糊透光；关掉改用实色底板</small></div>
                   <div class="rt2">
                     <span class="sw"
                       ><button
                         role="switch"
                         id="sw-glass"
                         aria-checked="true"
-                        aria-label="液态玻璃"
+                        aria-label="磨砂玻璃"
                       ></button
                     ></span>
                   </div>
@@ -4141,7 +4141,7 @@
         S.glass = S.glass === false;
         ls.set("appopt_glass", S.glass ? "1" : "0");
         applyGlass();
-        toast(S.glass ? "已开启液态玻璃" : "已改为实色底板");
+        toast(S.glass ? "已开启磨砂玻璃" : "已改为实色底板");
       });
       S.glass = ls.get("appopt_glass", "1") !== "0";
       applyGlass();
