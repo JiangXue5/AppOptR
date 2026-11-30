@@ -54,6 +54,9 @@
         --toast-x: #b5b5b5;
         --toast-err-bg: #5a1d17;
         --bg: #f7f7f7;
+        /* 极淡的纵向渐变：玻璃要把背后的东西拿来做折射，纯平底色下永远像块白板。
+           幅度小到看不出，只给 dock 与顶栏留一点明暗差 */
+        --bg-grad: linear-gradient(180deg, #fcfcfd 0%, var(--bg) 38%, #f3f3f5 100%);
         --card: #fff;
         --line: rgba(0,0,0,.09);
         --line2: rgba(0,0,0,.06);
@@ -70,13 +73,18 @@
         --tert: rgba(52,130,255,.12);
         /* toast 是深底，文字必须显式给白：--fg 在浅色下是黑的 */
         --toast-fg: #fff;
-        --glass: rgba(255,255,255,.78);
-        --glass-top: rgba(255,255,255,.82);
-        --glass-edge: rgba(255,255,255,.7);
-        --glass-hi: rgba(255,255,255,.95);
-        --glass-lo: rgba(255,255,255,.35);
-        --glass-sheen: rgba(255,255,255,.4);
-        --glass-shadow: 0 0 0 .5px rgba(0,0,0,.07),0 10px 30px rgba(0,0,0,.14),0 2px 6px rgba(0,0,0,.06);
+        /* dock 的玻璃必须真的半透明：.78 叠在 #f7f7f7 上等于纯白，模糊了也看不出来。
+           上缘厚、下缘薄，既托得住图标，下缘又能透出滚过内容的颜色 */
+        --glass: linear-gradient(180deg, rgba(255,255,255,.76), rgba(255,255,255,.62));
+        /* 顶栏只在滚动后出现，压住正文，透明度要高一些 */
+        --glass-top: rgba(255,255,255,.8);
+        --glass-edge: rgba(255,255,255,.85);
+        --glass-hi: rgba(255,255,255,1);
+        --glass-lo: rgba(0,0,0,.05);
+        --glass-sheen: rgba(255,255,255,.9);
+        --glass-shadow: 0 0 0 .5px rgba(0,0,0,.12),0 14px 34px rgba(0,0,0,.16),0 3px 8px rgba(0,0,0,.06);
+        /* 浅色底本来就亮，再提一点亮度玻璃才不像一块灰板 */
+        --glass-filter: blur(24px) saturate(1.75) brightness(1.06);
         --ind: rgba(52,130,255,.14);
         --shadow: 0 6px 20px rgba(0,0,0,.14);
         --glass-solid: #fff;
@@ -103,6 +111,7 @@
         --toast-x: #b9c0cc;
         --toast-err-bg: #5a1d17;
         --bg: #000;
+        --bg-grad: linear-gradient(180deg, #0d0d10 0%, var(--bg) 38%, #06060a 100%);
         --card: #242424;
         --line: rgba(255,255,255,.1);
         --line2: rgba(255,255,255,.06);
@@ -116,13 +125,14 @@
         --seg-fg: #6aa7ff;
         --sw-off: #505050;
         --tert: rgba(39,122,247,.22);
-        --glass: rgba(44,44,46,.78);
-        --glass-top: rgba(30,30,32,.82);
-        --glass-edge: rgba(255,255,255,.14);
-        --glass-hi: rgba(255,255,255,.28);
-        --glass-lo: rgba(255,255,255,.08);
-        --glass-sheen: rgba(255,255,255,.08);
-        --glass-shadow: 0 0 0 .5px rgba(255,255,255,.1),0 12px 32px rgba(0,0,0,.6);
+        --glass: linear-gradient(180deg, rgba(52,52,56,.74), rgba(28,28,31,.64));
+        --glass-top: rgba(26,26,28,.78);
+        --glass-edge: rgba(255,255,255,.16);
+        --glass-hi: rgba(255,255,255,.34);
+        --glass-lo: rgba(255,255,255,.10);
+        --glass-sheen: rgba(255,255,255,.10);
+        --glass-shadow: 0 0 0 .5px rgba(255,255,255,.12),0 14px 34px rgba(0,0,0,.7);
+        --glass-filter: blur(24px) saturate(1.6) brightness(.94);
         --ind: rgba(255,255,255,.16);
         --shadow: 0 6px 20px rgba(0,0,0,.5);
         --glass-solid: #242424;
@@ -148,6 +158,7 @@
           --toast-x: #b9c0cc;
           --toast-err-bg: #5a1d17;
           --bg: #000;
+          --bg-grad: linear-gradient(180deg, #0d0d10 0%, var(--bg) 38%, #06060a 100%);
           --card: #242424;
           --line: rgba(255,255,255,.1);
           --line2: rgba(255,255,255,.06);
@@ -161,13 +172,14 @@
           --seg-fg: #6aa7ff;
           --sw-off: #505050;
           --tert: rgba(39,122,247,.22);
-          --glass: rgba(44,44,46,.78);
-          --glass-top: rgba(30,30,32,.82);
-          --glass-edge: rgba(255,255,255,.14);
-          --glass-hi: rgba(255,255,255,.28);
-          --glass-lo: rgba(255,255,255,.08);
-          --glass-sheen: rgba(255,255,255,.08);
-          --glass-shadow: 0 0 0 .5px rgba(255,255,255,.1),0 12px 32px rgba(0,0,0,.6);
+          --glass: linear-gradient(180deg, rgba(52,52,56,.74), rgba(28,28,31,.64));
+          --glass-top: rgba(26,26,28,.78);
+          --glass-edge: rgba(255,255,255,.16);
+          --glass-hi: rgba(255,255,255,.34);
+          --glass-lo: rgba(255,255,255,.10);
+          --glass-sheen: rgba(255,255,255,.10);
+          --glass-shadow: 0 0 0 .5px rgba(255,255,255,.12),0 14px 34px rgba(0,0,0,.7);
+          --glass-filter: blur(24px) saturate(1.6) brightness(.94);
           --ind: rgba(255,255,255,.16);
           --shadow: 0 6px 20px rgba(0,0,0,.5);
           --glass-solid: #242424;
@@ -227,6 +239,12 @@
         height: 100vh;
         height: 100dvh;
         overflow: hidden;
+        /* 纯 #f7f7f7 上做玻璃，透出来还是 #f7f7f7——数学上不可能有质感。
+           垫两团几乎看不见的冷色环境光，玻璃才有东西可折射 */
+        background:
+          radial-gradient(72% 42% at 8% 0%, rgba(74,144,255,.10), transparent 72%),
+          radial-gradient(62% 38% at 92% 100%, rgba(148,108,255,.09), transparent 72%),
+          var(--bg-grad);
       }
       .col {
         flex: 1;
@@ -2216,12 +2234,9 @@
       .banner { position: absolute; z-index: 19; left: 12px; right: 12px; top: calc(var(--top-h) + 4px); border-radius: 14px; box-shadow: var(--shadow); }
       .page { padding: 0 calc(12px + env(safe-area-inset-right)) var(--dock-space) calc(12px + env(safe-area-inset-left)); overscroll-behavior: contain; }
       .page::before { content: ""; display: block; height: var(--top-h); }
-      /* 内容滚到 dock 下方时逐渐淡进页面底色：不只是好看——真机不渲染 backdrop-filter 时，
-         半透明 dock 背后直接透出正文，读得出字就是「脏」。有这层淡出，最坏也只是一层干净的玻璃板 */
-      .col::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; z-index: 5; pointer-events: none;
-        height: calc(var(--dock-h) + var(--dock-b) + 28px);
-        /* 停靠点用长度而不是百分比：dock 区域必须全实色，否则正文正好从 dock 顶上透出来 */
-        background: linear-gradient(to top, var(--bg) calc(var(--dock-h) + var(--dock-b) + 4px), transparent); }
+      /* 这里曾有 .col::after 的不透明底部渐隐，本意是兜底，实际夹在正文和 dock 之间，
+         backdrop-filter 采样到的只有页面底色，dock 永远是块白板——玻璃被自己人挡死了。
+         现在正文直接滚过 dock 背后，渲染不出模糊的机器靠 .noblur 切实色 */
       #pg-rules { padding-bottom: calc(var(--dock-space) + 76px); }
       .lt { font-size: 32px; line-height: 1.2; font-weight: 700; padding: 6px 16px 14px; }
       .h2 { color: var(--h2c); }
@@ -2265,12 +2280,15 @@
       .fab { width: 60px; height: 60px; right: calc(16px + env(safe-area-inset-right)); bottom: calc(var(--dock-b) + var(--dock-h) + 16px); box-shadow: var(--shadow); }
       /* floating liquid-glass dock: blur + saturate, bevelled rim, springy lens indicator.
          Only transforms animate; backdrop-filter covers just the 440x64 pill. */
-      .tabbar { position: fixed; z-index: 30; left: 50%; bottom: var(--dock-b); width: min(calc(100% - 24px), 440px); height: var(--dock-h);
-        padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px; transform: translateX(-50%);
-        background: var(--glass); -webkit-backdrop-filter: blur(20px) saturate(1.6); backdrop-filter: blur(20px) saturate(1.6);
+      /* 居中不用 transform：部分 WebView 在带 transform 的元素上会退化 backdrop-filter，
+         采样为空时玻璃就变成一块死白板。left/right + margin:auto 同样居中，零副作用 */
+      .tabbar { position: fixed; z-index: 30; left: 0; right: 0; margin: 0 auto; bottom: var(--dock-b);
+        width: min(calc(100% - 24px), 440px); height: var(--dock-h);
+        padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px;
+        background: var(--glass); -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter);
         box-shadow: var(--glass-shadow); overflow: hidden; }
       .tabbar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
-        background: linear-gradient(180deg, var(--glass-sheen), transparent 55%);
+        background: linear-gradient(180deg, var(--glass-sheen), transparent 46%);
         box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1.5px 1px -0.5px var(--glass-hi), inset 0 -1.5px 1px -0.5px var(--glass-lo); }
       .tab-ind { position: absolute; z-index: 0; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 5);
         transform: translateX(calc(var(--i, 0) * 100%)); pointer-events: none; }
@@ -5912,7 +5930,12 @@
         try {
           const c = document.createElement("canvas");
           const gl = c.getContext("webgl") || c.getContext("experimental-webgl");
-          if (!gl) return;
+          /* 拿不到 WebGL 基本等于没有 GPU 合成，这种机器 backdrop-filter 也不会有像素；
+             以前这里直接 return，等于把「渲染不出模糊」的机器当成支持，玻璃全变半透明白板 */
+          if (!gl) {
+            document.documentElement.classList.add("noblur");
+            return;
+          }
           const ext = gl.getExtension("WEBGL_debug_renderer_info");
           const r = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
           if (/swiftshader|llvmpipe|softwarerasterizer/i.test(r))

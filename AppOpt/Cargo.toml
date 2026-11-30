@@ -1,6 +1,6 @@
 [package]
 name = "AppOpt"
-version = "2.7.0-beta45"
+version = "2.7.0-beta46"
 edition = "2024"
 
 [[bin]]
