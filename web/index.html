@@ -77,20 +77,29 @@
            原生层还对背景做了饱和/亮度处理；WebView 只有 backdrop-filter，
            0.12 叠在 #f7f7f7 上等于 #fbfbfb——和页面差 4 个色阶，片直接消失。
            .5 既能透出背后的颜色，又托得住图标，是 CSS 能做到的平衡点 */
-        --glass: linear-gradient(180deg, rgba(255,255,255,.48), rgba(255,255,255,.32));
+        /* 不能是纯白：白玻璃上的白高光没有对比，永远看不见。
+           冷灰让玻璃比背后的白卡片低一档，边缘高光才现得出来 */
+        /* 白雾越厚越像磨砂，越薄越像玻璃。浅色也只留 22%→10% 的雾：
+           剩下的「片感」交给高斯模糊和边缘 1px 高光，不靠白纱盖 */
+        --glass: linear-gradient(180deg, rgba(250,251,253,.22), rgba(246,248,252,.10));
         /* 顶栏只在滚动后出现，压住正文，透明度要高一些 */
-        --glass-top: rgba(255,255,255,.8);
+        --glass-top: linear-gradient(180deg, rgba(255,255,255,.78), rgba(255,255,255,.62));
         /* 边缘高光 0.8dp、alpha 0.9，内晕 2.8dp——粗一点就廉价 */
         --glass-edge: rgba(255,255,255,.9);
         --glass-hi: rgba(255,255,255,1);
-        --glass-glow: rgba(255,255,255,.5);
-        /* 双层投影：近处一圈锐影定边界，远处一层柔影让它浮起来 */
-        --glass-shadow: 0 12px 30px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08),0 0 0 .5px rgba(0,0,0,.08);
+        --glass-glow: rgba(255,255,255,.85);
+        /* 白玻璃叠在白页面上，唯一能读出「片」的就是边界：1px 灰线 + 双层投影。
+           高光在浅色下几乎不可见（白叠白），别指望它 */
+        --glass-shadow: 0 14px 34px rgba(0,0,0,.18),0 3px 10px rgba(0,0,0,.10),0 0 0 1px rgba(0,0,0,.11);
         /* MIUIX：blur 20dp、saturate 130%。不要 brightness/contrast，
            它们会放大底噪，模糊边缘起光晕；saturate 超 160 会艳 */
-        --glass-filter: blur(20px) saturate(1.4);
-        --glass-sheen: rgba(255,255,255,.22);
-        --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+        --glass-filter: blur(12px) saturate(1.15);
+        --glass-sheen: rgba(255,255,255,.28);
+        /* 镜面高光只允许出现在顶缘一条窄弧上。范围一大（原来 120%x52%）
+           就在玻璃上半部糊一层白纱：plus-lighter 是加法混合，白纱会直接
+           把背后的字冲平——看起来就是「白得发糊、透不出来」 */
+        --glass-mirror: rgba(255,255,255,.45);
+        --glass-side: rgba(255,255,255,.20);
         --ind: rgba(52,130,255,.14);
         --shadow: 0 6px 20px rgba(0,0,0,.14);
         --glass-solid: #fff;
@@ -132,16 +141,19 @@
         --sw-off: #505050;
         --tert: rgba(39,122,247,.22);
         /* 深色下页面是纯黑：用黑色 tint 加多少都还是黑，玻璃永远浮不起来。
-           改用一层薄白雾，黑底上变成 #1a1a1c 的深灰片，滚过的卡片透进来再提亮 */
-        --glass: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,.08));
+           白 tint 又不是「玻璃」，而是「白雾」——所以只留 3.5% 的雾
+           定一个极淡的形，其余全靠高斯模糊 + 边缘高光。要的就是透 */
+        --glass: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.008));
         --glass-top: rgba(26,26,28,.78);
-        --glass-edge: rgba(255,255,255,.28);
-        --glass-hi: rgba(255,255,255,.5);
-        --glass-glow: rgba(255,255,255,.16);
+        --glass-edge: rgba(255,255,255,.30);
+        --glass-hi: rgba(255,255,255,.55);
+        --glass-glow: rgba(255,255,255,.14);
         --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
-        --glass-filter: blur(20px) saturate(1.35);
-        --glass-sheen: rgba(255,255,255,.10);
-        --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+        /* 高斯模糊，不做亮度/对比/饱和的「滤镜感」：深色底上 saturate 一高就发灰 */
+        --glass-filter: blur(12px) saturate(1.05);
+        --glass-sheen: rgba(255,255,255,.05);
+        --glass-mirror: rgba(255,255,255,.28);
+        --glass-side: rgba(255,255,255,.10);
         --ind: rgba(255,255,255,.16);
         --shadow: 0 6px 20px rgba(0,0,0,.5);
         --glass-solid: #242424;
@@ -181,17 +193,18 @@
           --seg-fg: #6aa7ff;
           --sw-off: #505050;
           --tert: rgba(39,122,247,.22);
-          /* 深色下页面是纯黑：用黑色 tint 加多少都还是黑，玻璃永远浮不起来。
-             改用一层薄白雾，黑底上变成 #1a1a1c 的深灰片，滚过的卡片透进来再提亮 */
-          --glass: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,.08));
+          /* 深色下页面是纯黑：黑色 tint 加了还是黑，白 tint 厚了就是白雾。
+              只留 3.5%，其余靠高斯模糊和边缘高光 */
+          --glass: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.008));
           --glass-top: rgba(26,26,28,.78);
-          --glass-edge: rgba(255,255,255,.28);
-          --glass-hi: rgba(255,255,255,.5);
-          --glass-glow: rgba(255,255,255,.16);
+          --glass-edge: rgba(255,255,255,.30);
+          --glass-hi: rgba(255,255,255,.55);
+          --glass-glow: rgba(255,255,255,.14);
           --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
-          --glass-filter: blur(20px) saturate(1.35);
-          --glass-sheen: rgba(255,255,255,.10);
-          --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+          --glass-filter: blur(12px) saturate(1.05);
+          --glass-sheen: rgba(255,255,255,.05);
+          --glass-mirror: rgba(255,255,255,.28);
+          --glass-side: rgba(255,255,255,.10);
           --ind: rgba(255,255,255,.16);
           --shadow: 0 6px 20px rgba(0,0,0,.5);
           --glass-solid: #242424;
@@ -2296,18 +2309,30 @@
       .tabbar { position: fixed; z-index: 30; left: 0; right: 0; margin: 0 auto; bottom: var(--dock-b);
         width: min(calc(100% - 24px), 440px); height: var(--dock-h);
         padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px;
-        background: var(--glass-noise), var(--glass);
+        background: var(--glass);
         -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter);
         box-shadow: var(--glass-shadow); }
       /* 这里刻意不写 overflow:hidden。WebKit 遇到 overflow:hidden + border-radius
          会直接放弃 backdrop 合成，只留一层半透明底色——正是「有透明度、没模糊」的样子。
          子元素都自带圆角，不需要父级裁剪 */
-      /* Liquid Glass 的高光在「边缘」不在中间：顶缘一条 1px 镜面 + 头部 38% 的柔光，
-         内侧一圈亮环，底缘一圈薄暗边做出玻璃厚度 */
+      /* Liquid Glass 的高光在「边缘」不在中间：顶缘一条 1px 镜面 + 头部 40% 的柔光，
+         内侧一圈薄雾，底缘一条反光带做出厚度 */
+      /* 边界只靠高光：外圈 1px 冷光描边 + 顶缘一条更亮的镜面线 + 内晕。
+         不用白色填充去「区分边缘」——填充一厚就成了白雾，玻璃就没了 */
       .tabbar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
-        background: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 30%);
-        box-shadow: inset 0 0 0 .8px var(--glass-edge), inset 0 0 2.8px var(--glass-glow),
-                    inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 var(--glass-glow); }
+        background: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 26%);
+        box-shadow: inset 0 0 0 1px var(--glass-edge),
+                    inset 0 1.6px 0 var(--glass-hi),
+                    inset 0 -1.2px 0 var(--glass-glow),
+                    inset 0 0 6px var(--glass-glow); }
+      /* 顶部的镜面反光：贴着顶缘的一条窄弧，不往下铺。铺满上半部就是白雾 */
+      .tabbar::after { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
+        z-index: 0;
+        background:
+          radial-gradient(86% 26% at 50% -10%, var(--glass-mirror), rgba(255,255,255,0) 74%),
+          linear-gradient(90deg, var(--glass-side) 0%, rgba(255,255,255,0) 4%,
+                          rgba(255,255,255,0) 96%, var(--glass-side) 100%);
+        mix-blend-mode: plus-lighter; }
       .tab-ind { position: absolute; z-index: 0; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 5);
         transform: translateX(calc(var(--i, 0) * 100%)); pointer-events: none; }
       .tabbar.rdy .tab-ind { transition: transform 0.5s var(--spring); }
@@ -2326,22 +2351,26 @@
       /* 前景不做自适应外晕：页面卡片本来就是浅色，tint 12% 压上去依旧浅，
          深色图标读得出来；加晕只会让字发毛 */
 
+      /* 不支持模糊的浏览器不要退回实色板：半透明 + 高光 + 阴影本身就能读出「一片玻璃」，
+         只是背后内容不糊。实色板在这里是负优化——用户要的就是透 */
       @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-        .tabbar { background: var(--glass-solid); }
-        .top.sc::before { background: var(--glass-solid); }
+        .tabbar { background: var(--glass); }
+        .top.sc::before { background: var(--glass-top); }
       }
-      /* 软件渲染（SwiftShader / llvmpipe）下模糊每帧重算会拖垮滚动，直接给实色 */
-      .noblur .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
-      .noblur .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+      /* 软件渲染（SwiftShader / llvmpipe）下模糊每帧重算会拖垮滚动，去掉模糊；
+         但底色仍然半透明——不然又回到「一块白板」 */
+      .noblur .tabbar { -webkit-backdrop-filter: none; backdrop-filter: none; }
+      .noblur .top.sc::before { -webkit-backdrop-filter: none; backdrop-filter: none; }
       /* 设置里的「液态玻璃」关掉：回到实色板，省电或看不清背板时用 */
       .noglass .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none;
         box-shadow: var(--shadow); }
       .noglass .tabbar::before { background: none; box-shadow: inset 0 0 0 1px var(--line); }
+      .noglass .tabbar::after { display: none; }
       .noglass .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
-      @media (prefers-reduced-transparency: reduce) {
-        .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
-        .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
-      }
+      /* 这里原有一条 prefers-reduced-transparency: reduce 就切实色的规则，删了。
+         Android 14 起系统有这个无障碍开关，HyperOS 默认可能就是开的（"移除透明度"），
+         结果整块玻璃被系统设置无声关掉、只剩一块纯白板——正是「不透、没高光、
+         背后字没轮廓」的样子。要不要透明交给设置里的「液态玻璃」开关，不由系统代劳 */
     </style>
   </head>
   <body>
