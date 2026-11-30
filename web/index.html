@@ -73,18 +73,24 @@
         --tert: rgba(52,130,255,.12);
         /* toast 是深底，文字必须显式给白：--fg 在浅色下是黑的 */
         --toast-fg: #fff;
-        /* dock 的玻璃必须真的半透明：.78 叠在 #f7f7f7 上等于纯白，模糊了也看不出来。
-           上缘厚、下缘薄，既托得住图标，下缘又能透出滚过内容的颜色 */
-        --glass: linear-gradient(180deg, rgba(255,255,255,.76), rgba(255,255,255,.62));
+        /* tint 是「玻璃片的厚度」。MIUIX 原生的 0.08~0.12 之所以够，是因为它在
+           原生层还对背景做了饱和/亮度处理；WebView 只有 backdrop-filter，
+           0.12 叠在 #f7f7f7 上等于 #fbfbfb——和页面差 4 个色阶，片直接消失。
+           .5 既能透出背后的颜色，又托得住图标，是 CSS 能做到的平衡点 */
+        --glass: linear-gradient(180deg, rgba(255,255,255,.48), rgba(255,255,255,.32));
         /* 顶栏只在滚动后出现，压住正文，透明度要高一些 */
         --glass-top: rgba(255,255,255,.8);
-        --glass-edge: rgba(255,255,255,.85);
+        /* 边缘高光 0.8dp、alpha 0.9，内晕 2.8dp——粗一点就廉价 */
+        --glass-edge: rgba(255,255,255,.9);
         --glass-hi: rgba(255,255,255,1);
-        --glass-lo: rgba(0,0,0,.05);
-        --glass-sheen: rgba(255,255,255,.9);
-        --glass-shadow: 0 0 0 .5px rgba(0,0,0,.12),0 14px 34px rgba(0,0,0,.16),0 3px 8px rgba(0,0,0,.06);
-        /* 浅色底本来就亮，再提一点亮度玻璃才不像一块灰板 */
-        --glass-filter: blur(24px) saturate(1.75) brightness(1.06);
+        --glass-glow: rgba(255,255,255,.5);
+        /* 双层投影：近处一圈锐影定边界，远处一层柔影让它浮起来 */
+        --glass-shadow: 0 12px 30px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08),0 0 0 .5px rgba(0,0,0,.08);
+        /* MIUIX：blur 20dp、saturate 130%。不要 brightness/contrast，
+           它们会放大底噪，模糊边缘起光晕；saturate 超 160 会艳 */
+        --glass-filter: blur(20px) saturate(1.4);
+        --glass-sheen: rgba(255,255,255,.22);
+        --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
         --ind: rgba(52,130,255,.14);
         --shadow: 0 6px 20px rgba(0,0,0,.14);
         --glass-solid: #fff;
@@ -125,14 +131,17 @@
         --seg-fg: #6aa7ff;
         --sw-off: #505050;
         --tert: rgba(39,122,247,.22);
-        --glass: linear-gradient(180deg, rgba(52,52,56,.74), rgba(28,28,31,.64));
+        /* 深色下页面是纯黑：用黑色 tint 加多少都还是黑，玻璃永远浮不起来。
+           改用一层薄白雾，黑底上变成 #1a1a1c 的深灰片，滚过的卡片透进来再提亮 */
+        --glass: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,.08));
         --glass-top: rgba(26,26,28,.78);
-        --glass-edge: rgba(255,255,255,.16);
-        --glass-hi: rgba(255,255,255,.34);
-        --glass-lo: rgba(255,255,255,.10);
+        --glass-edge: rgba(255,255,255,.28);
+        --glass-hi: rgba(255,255,255,.5);
+        --glass-glow: rgba(255,255,255,.16);
+        --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
+        --glass-filter: blur(20px) saturate(1.35);
         --glass-sheen: rgba(255,255,255,.10);
-        --glass-shadow: 0 0 0 .5px rgba(255,255,255,.12),0 14px 34px rgba(0,0,0,.7);
-        --glass-filter: blur(24px) saturate(1.6) brightness(.94);
+        --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
         --ind: rgba(255,255,255,.16);
         --shadow: 0 6px 20px rgba(0,0,0,.5);
         --glass-solid: #242424;
@@ -172,14 +181,17 @@
           --seg-fg: #6aa7ff;
           --sw-off: #505050;
           --tert: rgba(39,122,247,.22);
-          --glass: linear-gradient(180deg, rgba(52,52,56,.74), rgba(28,28,31,.64));
+          /* 深色下页面是纯黑：用黑色 tint 加多少都还是黑，玻璃永远浮不起来。
+             改用一层薄白雾，黑底上变成 #1a1a1c 的深灰片，滚过的卡片透进来再提亮 */
+          --glass: linear-gradient(180deg, rgba(255,255,255,.16), rgba(255,255,255,.08));
           --glass-top: rgba(26,26,28,.78);
-          --glass-edge: rgba(255,255,255,.16);
-          --glass-hi: rgba(255,255,255,.34);
-          --glass-lo: rgba(255,255,255,.10);
+          --glass-edge: rgba(255,255,255,.28);
+          --glass-hi: rgba(255,255,255,.5);
+          --glass-glow: rgba(255,255,255,.16);
+          --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
+          --glass-filter: blur(20px) saturate(1.35);
           --glass-sheen: rgba(255,255,255,.10);
-          --glass-shadow: 0 0 0 .5px rgba(255,255,255,.12),0 14px 34px rgba(0,0,0,.7);
-          --glass-filter: blur(24px) saturate(1.6) brightness(.94);
+          --glass-noise: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='120' height='120' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
           --ind: rgba(255,255,255,.16);
           --shadow: 0 6px 20px rgba(0,0,0,.5);
           --glass-solid: #242424;
@@ -307,7 +319,6 @@
         display: none;
         height: 100%;
         overflow: auto;
-        -webkit-overflow-scrolling: touch;
         padding: 12px calc(14px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom))
           calc(14px + env(safe-area-inset-left));
       }
@@ -2215,7 +2226,7 @@
       /* 玻璃层不能是负 z-index：负层在部分 WebView 里采不到背后内容，模糊恒为空。
          改成 z-index:0 的普通层，文字抬到 1 层；也不要给模糊层做 opacity 过渡——
          opacity<1 会让它成为 backdrop root，动画期间采样自身，iOS 上还可能永久失效 */
-      .top { position: absolute; inset: 0 0 auto 0; z-index: 20; height: var(--top-h); background: none; border: 0;
+      .top { position: fixed; inset: 0 0 auto 0; z-index: 20; height: var(--top-h); background: none; border: 0;
         /* 28px = 页面 12px + 大标题 16px，顶栏标题与 .lt 左缘对齐 */
         padding: env(safe-area-inset-top) calc(28px + env(safe-area-inset-right)) 0 calc(28px + env(safe-area-inset-left)); }
       .top > * { position: relative; z-index: 1; }
@@ -2285,16 +2296,23 @@
       .tabbar { position: fixed; z-index: 30; left: 0; right: 0; margin: 0 auto; bottom: var(--dock-b);
         width: min(calc(100% - 24px), 440px); height: var(--dock-h);
         padding: 4px; display: grid; grid-template-columns: repeat(5, 1fr); border-radius: 999px;
-        background: var(--glass); -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter);
-        box-shadow: var(--glass-shadow); overflow: hidden; }
+        background: var(--glass-noise), var(--glass);
+        -webkit-backdrop-filter: var(--glass-filter); backdrop-filter: var(--glass-filter);
+        box-shadow: var(--glass-shadow); }
+      /* 这里刻意不写 overflow:hidden。WebKit 遇到 overflow:hidden + border-radius
+         会直接放弃 backdrop 合成，只留一层半透明底色——正是「有透明度、没模糊」的样子。
+         子元素都自带圆角，不需要父级裁剪 */
+      /* Liquid Glass 的高光在「边缘」不在中间：顶缘一条 1px 镜面 + 头部 38% 的柔光，
+         内侧一圈亮环，底缘一圈薄暗边做出玻璃厚度 */
       .tabbar::before { content: ""; position: absolute; inset: 0; border-radius: inherit; pointer-events: none;
-        background: linear-gradient(180deg, var(--glass-sheen), transparent 46%);
-        box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1.5px 1px -0.5px var(--glass-hi), inset 0 -1.5px 1px -0.5px var(--glass-lo); }
+        background: linear-gradient(180deg, var(--glass-sheen) 0%, transparent 30%);
+        box-shadow: inset 0 0 0 .8px var(--glass-edge), inset 0 0 2.8px var(--glass-glow),
+                    inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 var(--glass-glow); }
       .tab-ind { position: absolute; z-index: 0; top: 4px; bottom: 4px; left: 4px; width: calc((100% - 8px) / 5);
         transform: translateX(calc(var(--i, 0) * 100%)); pointer-events: none; }
       .tabbar.rdy .tab-ind { transition: transform 0.5s var(--spring); }
       .tab-ind i { position: absolute; inset: 0; border-radius: 999px; background: var(--ind);
-        box-shadow: inset 0 0 0 1px var(--glass-edge), inset 0 1px 1px var(--glass-hi), 0 2px 8px rgba(0, 0, 0, 0.08);
+        box-shadow: inset 0 0 0 1px rgba(255,255,255,.45), inset 0 1px 1px rgba(255,255,255,.6), 0 2px 8px rgba(0, 0, 0, 0.08);
         transition: transform 0.25s var(--spring); }
       .tabbar.press .tab-ind i { transform: scale(1.1); }
       .tabbar.mv .tab-ind i { animation: squish 0.45s var(--spring); }
@@ -2305,6 +2323,9 @@
         transition: transform 0.35s var(--spring); }
       .tab.on { color: var(--accent-ink); font-weight: 600; }
       .tab.on svg { transform: scale(1.08); }
+      /* 前景不做自适应外晕：页面卡片本来就是浅色，tint 12% 压上去依旧浅，
+         深色图标读得出来；加晕只会让字发毛 */
+
       @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
         .tabbar { background: var(--glass-solid); }
         .top.sc::before { background: var(--glass-solid); }
@@ -2312,6 +2333,11 @@
       /* 软件渲染（SwiftShader / llvmpipe）下模糊每帧重算会拖垮滚动，直接给实色 */
       .noblur .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
       .noblur .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
+      /* 设置里的「液态玻璃」关掉：回到实色板，省电或看不清背板时用 */
+      .noglass .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none;
+        box-shadow: var(--shadow); }
+      .noglass .tabbar::before { background: none; box-shadow: inset 0 0 0 1px var(--line); }
+      .noglass .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
       @media (prefers-reduced-transparency: reduce) {
         .tabbar { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
         .top.sc::before { background: var(--glass-solid); -webkit-backdrop-filter: none; backdrop-filter: none; }
@@ -2686,6 +2712,19 @@
                     </div>
                   </div>
                 </div>
+                <div class="gi">
+                  <div class="lb">液态玻璃<small>底栏与顶栏的模糊透光；关掉改用实色底板</small></div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        id="sw-glass"
+                        aria-checked="true"
+                        aria-label="液态玻璃"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
               </div>
               <div class="h2">省电与观察</div>
               <div class="gl">
@@ -2793,38 +2832,6 @@
           </section>
         </main>
       </div>
-      <nav class="tabbar" id="tabbar" role="tablist" aria-label="主导航">
-        <span class="tab-ind" aria-hidden="true"><i></i></span>
-        <button class="tab on" id="tb-over" data-tab="over" aria-controls="pg-over" role="tab" aria-selected="true">
-          <svg viewBox="0 0 24 24">
-            <path d="M4 15a8 8 0 0 1 16 0" />
-            <path d="M12 15l4-4" />
-            <circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none" />
-            <path d="M5 19h14" /></svg
-          >概览</button
-        ><button class="tab" id="tb-rules" data-tab="rules" aria-controls="pg-rules" role="tab" tabindex="-1" aria-selected="false">
-          <svg viewBox="0 0 24 24">
-            <path d="M8 6h13M8 12h13M8 18h13" />
-            <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
-            <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
-            <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" /></svg
-          >规则</button
-        ><button class="tab" id="tb-sched" data-tab="sched" aria-controls="pg-sched" role="tab" tabindex="-1" aria-selected="false">
-          <svg viewBox="0 0 24 24">
-            <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h8M16 17h4" />
-            <circle cx="16" cy="7" r="2" />
-            <circle cx="10" cy="12" r="2" />
-            <circle cx="14" cy="17" r="2" /></svg
-          >调度</button
-        ><button class="tab" id="tb-diag" data-tab="diag" aria-controls="pg-diag" role="tab" tabindex="-1" aria-selected="false">
-          <svg viewBox="0 0 24 24"><path d="M3 12h4l2-6 3 12 2.5-6H21" /></svg>诊断</button
-        ><button class="tab" id="tb-set" data-tab="set" aria-controls="pg-set" role="tab" tabindex="-1" aria-selected="false">
-          <svg viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="3" />
-            <path d="M12 3v2M12 19v2M4.2 7.5l1.8 1M18 15.5l1.8 1M4.2 16.5l1.8-1M18 8.5l1.8-1" /></svg
-          >设置
-        </button>
-      </nav>
       <button class="fab" id="r-add" aria-label="添加规则">
         <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
       </button>
@@ -2932,6 +2939,38 @@
         <div class="sf" id="sh-f"></div>
       </div>
     </div>
+      <nav class="tabbar" id="tabbar" role="tablist" aria-label="主导航">
+        <span class="tab-ind" aria-hidden="true"><i></i></span>
+        <button class="tab on" id="tb-over" data-tab="over" aria-controls="pg-over" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 15a8 8 0 0 1 16 0" />
+            <path d="M12 15l4-4" />
+            <circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none" />
+            <path d="M5 19h14" /></svg
+          >概览</button
+        ><button class="tab" id="tb-rules" data-tab="rules" aria-controls="pg-rules" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <path d="M8 6h13M8 12h13M8 18h13" />
+            <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+            <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" /></svg
+          >规则</button
+        ><button class="tab" id="tb-sched" data-tab="sched" aria-controls="pg-sched" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h8M16 17h4" />
+            <circle cx="16" cy="7" r="2" />
+            <circle cx="10" cy="12" r="2" />
+            <circle cx="14" cy="17" r="2" /></svg
+          >调度</button
+        ><button class="tab" id="tb-diag" data-tab="diag" aria-controls="pg-diag" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24"><path d="M3 12h4l2-6 3 12 2.5-6H21" /></svg>诊断</button
+        ><button class="tab" id="tb-set" data-tab="set" aria-controls="pg-set" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v2M12 19v2M4.2 7.5l1.8 1M18 15.5l1.8 1M4.2 16.5l1.8-1M18 8.5l1.8-1" /></svg
+          >设置
+        </button>
+      </nav>
     <div class="mask cf" id="cmask" hidden>
       <div class="sheet sm" role="dialog" aria-modal="true" aria-labelledby="cm-t">
         <div class="sh spt"><h3 id="cm-t"></h3></div>
@@ -4059,6 +4098,24 @@
           .querySelectorAll("#seg-theme button")
           .forEach((b) => b.classList.toggle("on", b.dataset.th === S.theme));
       }
+      /* 液态玻璃开关：关掉就把底栏/顶栏切成实色，窗口背景仍然保留 */
+      function applyGlass() {
+        const on = S.glass !== false;
+        document.documentElement.classList.toggle("noglass", !on);
+        const b = $("sw-glass");
+        if (b) {
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-checked", String(on));
+        }
+      }
+      $("sw-glass").addEventListener("click", () => {
+        S.glass = S.glass === false;
+        ls.set("appopt_glass", S.glass ? "1" : "0");
+        applyGlass();
+        toast(S.glass ? "已开启液态玻璃" : "已改为实色底板");
+      });
+      S.glass = ls.get("appopt_glass", "1") !== "0";
+      applyGlass();
       if (window.matchMedia) {
         const mq = matchMedia("(prefers-color-scheme:dark)");
         const fn = () => {
@@ -5930,12 +5987,10 @@
         try {
           const c = document.createElement("canvas");
           const gl = c.getContext("webgl") || c.getContext("experimental-webgl");
-          /* 拿不到 WebGL 基本等于没有 GPU 合成，这种机器 backdrop-filter 也不会有像素；
-             以前这里直接 return，等于把「渲染不出模糊」的机器当成支持，玻璃全变半透明白板 */
-          if (!gl) {
-            document.documentElement.classList.add("noblur");
-            return;
-          }
+          /* 拿不到 WebGL 不等于没有合成器：KernelSU 的 WebView 里 getContext('webgl')
+             经常返回 null，而 backdrop-filter 照样能渲染。按这个条件降级会把好机器
+             也切成实色，所以这里只认明确的软件光栅 renderer */
+          if (!gl) return;
           const ext = gl.getExtension("WEBGL_debug_renderer_info");
           const r = ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || "") : "";
           if (/swiftshader|llvmpipe|softwarerasterizer/i.test(r))
