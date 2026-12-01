@@ -1181,6 +1181,30 @@ fn core_class(cpus: &CpuSet, topo: &CpuTopology) -> &'static str {
     "跨簇"
 }
 
+/// 规则没加进去时把两种原因分开。目标核当前全离线不是「写法错了」，
+/// 按格式无效报出去，用户会去改一条本来就正确的规则
+///
+/// 真机上这条路径对应「开机早期大簇被 core_ctl/thermal 下电」：规则
+/// `AndroidMain=4-7` 在解析阶段与在线集求交得到空集，整行被丢
+fn note_rule_fail(
+    fails: &mut Fails,
+    offline: &mut usize,
+    samples: &mut Vec<String>,
+    topo: &CpuTopology,
+    spec: &str,
+    no: usize,
+    line: &str,
+) {
+    if spec_like(spec) && parse_cpu_spec(spec, topo).count() == 0 {
+        *offline += 1;
+        if samples.len() < 3 {
+            samples.push(format!("第 {no} 行 `{}`", clip_line(line)));
+        }
+    } else {
+        fails.hit(no, line);
+    }
+}
+
 fn report_offline_rules(rules: &[AffinityRule], topo: &CpuTopology) {
     // 优先现读：热重载时 topo 是启动快照，中间可能发生过热插拔
     let online = crate::cpuset::online_cpus().unwrap_or(topo.present_cpus);
@@ -1251,6 +1275,9 @@ fn load_config_with(
 
     let mut rules: Vec<AffinityRule> = Vec::new();
     let mut fails = Fails::default();
+    // 目标核全离线被跳过的规则：与「格式无效」分开统计，两者的下一步不同
+    let mut offline = 0usize;
+    let mut offline_samples: Vec<String> = Vec::new();
     let mut cur_pkg = String::new();
     let mut pending_pkg = String::new();
     let mut in_block = false;
@@ -1397,7 +1424,15 @@ fn load_config_with(
             match split_rule_line(p) {
                 Some((thread, cpus, closed)) => {
                     if !add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
-                        fails.hit(no, line);
+                        note_rule_fail(
+                            &mut fails,
+                            &mut offline,
+                            &mut offline_samples,
+                            topo,
+                            cpus,
+                            no,
+                            line,
+                        );
                     }
                     if closed {
                         in_block = false;
@@ -1427,7 +1462,15 @@ fn load_config_with(
                 }
                 pending_pkg.clear();
                 if !add_rule(&mut rules, topo, pkg, thread, cpus) {
-                    fails.hit(no, line);
+                    note_rule_fail(
+                        &mut fails,
+                        &mut offline,
+                        &mut offline_samples,
+                        topo,
+                        cpus,
+                        no,
+                        line,
+                    );
                 }
                 if open {
                     cur_pkg = pkg.to_string();
@@ -1439,7 +1482,15 @@ fn load_config_with(
                     fails.hit(no, line);
                 }
                 if !add_rule(&mut rules, topo, pkg, "", cpus) {
-                    fails.hit(no, line);
+                    note_rule_fail(
+                        &mut fails,
+                        &mut offline,
+                        &mut offline_samples,
+                        topo,
+                        cpus,
+                        no,
+                        line,
+                    );
                 }
                 if open {
                     cur_pkg = pkg.to_string();
@@ -1632,6 +1683,19 @@ fn load_config_with(
         Some(old) => report_reload(config_file, old, &rules, pkgs.len()),
     }
     report_offline_rules(&rules, topo);
+    if offline > 0 {
+        let online = crate::cpuset::online_cpus().unwrap_or(topo.present_cpus);
+        crate::diag::tag(
+            "警告",
+            &format!(
+                "{} 条规则的目标核当前都不在线（在线 {}），已跳过：{} ｜ 常见于开机早期大簇被 \
+                 core_ctl 下电；簇上电后需重新加载配置（改一下配置或重启模块）才生效",
+                offline,
+                online.to_range_string(),
+                offline_samples.join("；")
+            ),
+        );
+    }
     if fails.n > 0 && fail_changed {
         // 指令写错也走这条路（`@screen=dim` 之类），只说「规则」会让人回头
         // 去翻规则行，实际该看的是指令拼写。必须给出具体行：只说「1 行被
@@ -2441,6 +2505,41 @@ mod tests {
         // 通配符可以吃空串，长 pattern 仍允许
         let glob = cfg_of("thr_glob", "com.a{VeryLongThreadNam*=4-5\n");
         assert_eq!(glob.rules.len(), 1);
+    }
+
+    /// 目标核全离线被跳过的规则不能算「格式无效」：用户会去改一条本来就
+    /// 写对的规则，而真正的原因是大簇被下电
+    #[test]
+    fn offline_only_rule_is_not_a_format_error() {
+        let topo = topo_of(&[0, 1, 2, 3], &[], &[]);
+        let mut fails = Fails::default();
+        let mut offline = 0usize;
+        let mut samples = Vec::new();
+
+        note_rule_fail(
+            &mut fails,
+            &mut offline,
+            &mut samples,
+            &topo,
+            "4-7",
+            3,
+            "com.a=4-7",
+        );
+        assert_eq!(offline, 1, "4-7 全离线应单独计数");
+        assert_eq!(fails.n, 0, "这不是格式错误");
+
+        // 语法坏掉的仍然走格式错误
+        note_rule_fail(
+            &mut fails,
+            &mut offline,
+            &mut samples,
+            &topo,
+            "abc",
+            4,
+            "com.a=abc",
+        );
+        assert_eq!(fails.n, 1);
+        assert_eq!(offline, 1);
     }
 
     /// λmod 的三档范围与分应用名单
