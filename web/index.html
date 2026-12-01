@@ -973,9 +973,9 @@
       #lm-body .row .k { font-size: 13px; }
       .trow .sum { display: flex; align-items: center; gap: 8px; cursor: pointer; }
       .trow .sum .strip { flex: 1; }
-      /* 展开箭头：用边框画，跟折叠说明同一个形状；点一下转 180°，
-         不是「⌄」那种打字出来的字符——字符不会转，看着像装饰 */
-      .trow .sum .chev {
+      /* 展开箭头：用边框画，跟折叠说明同一个形状；展开时转 180°。
+         不用「⌄」那种打字出来的字符——字符不会转，看着像装饰 */
+      .chev {
         flex: none;
         width: 7px;
         height: 7px;
@@ -985,7 +985,8 @@
         transform: rotate(45deg);
         transition: transform 0.15s;
       }
-      .trow.open .sum .chev { margin-bottom: 0; margin-top: 3px; transform: rotate(-135deg); }
+      .trow.open .chev,
+      .rtrow[aria-expanded="true"] .chev { margin: 3px 2px 0 0; transform: rotate(-135deg); }
       .rtbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 2px 0 6px; font-size: 12.5px; }
       .rtbar .rtauto { display: flex; align-items: center; gap: 6px; margin-left: auto; min-height: 32px; font-size: 12.5px; color: var(--sub); }
       .rtbar .rtauto input { width: 18px; height: 18px; margin: 0; accent-color: var(--rt); }
@@ -3161,7 +3162,15 @@
         /* RT 与规则写在同一张表里，打开前必须拿到当前 RT 配置，
            否则线程行的 RT 徽章会全部显示成「未开启」 */
         await loadRt(true).catch(() => {});
-        const g = pkg ? ((S.rules && S.rules.rules) || []).find((x) => x.pkg === pkg) : null;
+        /* 从调度页「去规则页配置」直接跳过来时，规则可能还没加载完
+           （切页的 loadRules 是异步的），此时按包名找不到就直接返回，
+           弹层会停在空壳上。缺这一条就补一次，找不到才真返回 */
+        const find = () => (pkg ? ((S.rules && S.rules.rules) || []).find((x) => x.pkg === pkg) : null);
+        let g = find();
+        if (pkg && !g) {
+          await loadRules().catch(() => {});
+          g = find();
+        }
         if (pkg && !g) return;
         const pkgIt = g ? g.items.find((it) => !it.thread) : null;
         const rta = pkg ? rtApp(pkg) : null;
@@ -3884,7 +3893,7 @@
           .map((a) => {
             const open = RTX.has(a.pkg);
             /* 这一页只做状态：开没开、什么模式、上限多少。参数全在规则页的
-               应用编辑里改，这里点「RT」只是关掉，避免两处数字打架 */
+               应用编辑里改，行本身就是展开入口，右侧箭头跟着它转 */
             return (
               '<div class="rtrow" data-rtp="' +
               esc(a.pkg) +
@@ -3894,14 +3903,12 @@
               '<div class="m"><span class="pk mono">' +
               esc(a.pkg) +
               "</span>" +
+              /* 这一页只做状态：列出来的就是已经开了 RT 的应用，
+                 行里再放一个「RT」开关等于自己跟自己重复，点关了还得回
+                 规则页重新配。开/关统一在规则页的应用弹层里做 */
               '<span class="chip">' +
               (a.mode === "auto" ? "自动" : "点名 " + (a.patterns || []).length) +
-              "</span>" +
-              '<button class="rtc on" aria-pressed="true" aria-label="' +
-              esc(a.pkg) +
-              ' 实时优先级已开启，点击关闭" data-rton="' +
-              esc(a.pkg) +
-              '">RT</button></div>' +
+              '</span><span class="chev" aria-hidden="true"></span></div>' +
               (open
                 ? '<div class="sub2 gap6"><span class="sub">上限</span><span class="mono">' +
                   num(a.max) +
@@ -3920,47 +3927,15 @@
           .join("");
         mount($("rt-apps"), html, html);
       }
-      /* quiet：静默写入（连点、后台纠偏），只在失败时报错 */
-      async function putRt(pkg, patch, quiet) {
-        /* 关闭后的条目会被后端收回，面板不再列出它；再想打开时从默认值重建，
-           不能因为「当前列表里找不到」就把这次点击吞掉 */
-        const a = rtApp(pkg) || { enabled: false, mode: "auto", patterns: [], max: 2 };
-        const body = {
-          pkg: pkg,
-          enabled: a.enabled,
-          mode: a.mode,
-          patterns: a.patterns || [],
-          max: a.max,
-          ...patch,
-        };
-        try {
-          await api("/api/rt/app", body);
-          if (!quiet) toast("已更新");
-          await loadRt(true);
-          await loadCfg(true);
-          kick("rules");
-        } catch (e) {
-          toast(e.message, { type: "err" });
-          /* 失败要把界面拉回服务端现状，别让乐观更新停在错误状态 */
-          await loadRt(true).catch(() => {});
-        }
-      }
       $("rt-apps").addEventListener("click", (e) => {
-        const on = e.target.closest("[data-rton]"),
-          go = e.target.closest("[data-rtgo]");
-        if (on) {
-          const pkg = on.dataset.rton;
-          on.classList.remove("on");
-          on.setAttribute("aria-pressed", "false");
-          return putRt(pkg, { enabled: false });
-        }
+        const go = e.target.closest("[data-rtgo]");
         /* 上限、点名、自动都在规则页的应用编辑里，这一步只是跳过去 */
         if (go) {
           switchTab("rules");
           return openApp(go.dataset.rtgo);
         }
-        /* 点行本身展开/收起参数；点在行内的开关、删除上时不响应 */
-        if (e.target.closest("button, input, select")) return;
+        /* 点行本身展开/收起参数；行内已没有开关，剩下「去规则页配置」这一个按钮 */
+        if (e.target.closest("button")) return;
         const row = e.target.closest("[data-rtp]");
         if (!row) return;
         const p = row.dataset.rtp;
