@@ -679,11 +679,13 @@ fn status_json() -> String {
         "rules": s.rules,
         "pkgs": s.pkgs,
         "parse_fail": PARSE_FAILS.load(Ordering::Relaxed),
-        // 只给前三条：状态页是一行横幅，再多也读不完，完整信息在诊断面板
+        // 只给前三条：状态页是一行横幅，再多也读不完，完整信息在诊断面板。
+        // `why` 必须一起给：横幅上只写「3 行格式无效」，用户点进规则页
+        // 也看不出这三行错在哪
         "parse_fail_lines": parse_fail_lines()
             .into_iter()
             .take(3)
-            .map(|(no, text)| json!({ "line": no, "text": text }))
+            .map(|(no, text, why)| json!({ "line": no, "text": text, "why": why }))
             .collect::<Vec<_>>(),
         "hit_pkgs": s.hit_pkgs,
         "threads": s.threads,

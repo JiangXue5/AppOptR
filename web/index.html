@@ -748,6 +748,10 @@
       .att button + button { border-top: 1px solid var(--line2); }
       .att .n { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; flex-shrink: 0; border-radius: 50%; background: var(--warn-bg); color: var(--warn-t); font-size: 13px; font-weight: 700; }
       .att .a { margin-left: auto; flex-shrink: 0; color: var(--sub); font-size: 18px; }
+      /* 每条提示两行：一行是什么，一行为什么。挤在一行里后半句会被截掉 */
+      .att .tx { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; text-align: left; }
+      .att .tx .tt { font-size: 14.5px; line-height: 1.35; }
+      .att .tx .rs { font-size: 12.5px; line-height: 1.5; color: var(--sub); overflow-wrap: anywhere; }
       .cbody { padding: 4px var(--in) 12px; }
       .leg { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 6px var(--in); font-size: 14px; }
       .leg .d { width: 10px; height: 10px; flex-shrink: 0; border-radius: 3px; }
@@ -857,6 +861,13 @@
       .fid, .fgo { flex-shrink: 0; font-size: 12px; color: var(--sub); }
       .ftag { margin-left: auto; flex-shrink: 0; padding: 0 8px; border-radius: 999px; background: var(--warn-bg); color: var(--warn-t); font-size: 12px; line-height: 1.7; }
       .fwhy, .fage { margin-top: 4px; font-size: 12px; line-height: 1.55; color: var(--sub); word-break: break-word; }
+      /* 格式无效的行：行号 + 原文 + 为什么。只写「3 行无效」等于把活推回给用户 */
+      .rbad { display: grid; gap: 8px; }
+      .rbad .brow { padding: 10px 12px; border-radius: 12px; background: var(--field); }
+      .rbad .hd { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+      .rbad .no { flex-shrink: 0; font-size: 12px; color: var(--sub); }
+      .rbad .code { min-width: 0; font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
+      .rbad .why { margin-top: 5px; font-size: 12.5px; line-height: 1.55; color: var(--warn-t); overflow-wrap: anywhere; }
       .cline { padding: 0 var(--in) 10px; word-break: break-all; }
       .cfoot { padding: 4px var(--in) 14px; line-height: 1.6; }
       .cfoot.err { color: var(--err-t); }
@@ -1160,6 +1171,7 @@
                   ><button class="fchip" data-f="pkg">仅包级</button>
                 </div>
               </div>
+              <div id="r-bad"></div>
               <div id="r-cand"></div>
               <div class="rlist" id="r-list"></div>
             </div>
@@ -2707,20 +2719,56 @@
         if (S.tab === "rules") renderRules();
         if (S.tab === "sched") renderLambda(st.lambda);
       }
+      /* 「需注意」里每一条都必须说清楚是什么、为什么。
+         只写「3 行格式无效」「绑核异常 5 项」等于让用户自己复盘：
+         哪三行、错在哪、哪一类异常，都得在这里给出，点进去才是明细 */
       function issues() {
         const st = S.status || {},
           cf = S.cfg || {},
           dg = S.diag || {},
           af = dg.affinity || {};
         const out = [];
-        if (num(st.parse_fail) > 0) out.push({ t: num(st.parse_fail) + " 行规则格式无效被跳过", go: "rules" });
-        if (num(st.dropped) > 0)
-          out.push({ t: "eBPF 事件丢弃 " + num(st.dropped) + " 条，已自动对账", go: "diag" });
-        const bad =
-          num(af.failed) + num(af.ineffective) + num(af.unreachable) + num(af.cpuset_fail) + num(af.stuck);
-        if (bad > 0) out.push({ t: "绑核异常 " + bad + " 项（失败 / 被裁剪 / 不可达）", go: "diag" });
+        const pf = num(st.parse_fail);
+        if (pf > 0) {
+          const rows = st.parse_fail_lines || [];
+          const first = rows[0];
+          const where = first
+            ? (first.line ? "第 " + first.line + " 行" : "配置结尾") +
+              " `" + (first.text || "") + "`：" + (first.why || "格式无效")
+            : "具体行号见规则页";
+          out.push({
+            t: pf + " 行规则格式无效被跳过",
+            r: where + (pf > 1 ? "（共 " + pf + " 行，其余在规则页）" : ""),
+            go: "rules",
+          });
+        }
+        const dropped = num(st.dropped);
+        if (dropped > 0)
+          out.push({
+            t: "eBPF 事件丢弃 " + dropped + " 条",
+            r: "事件缓冲区（RingBuf 256 KB）写满，产生速度快于读取；已自动全量对账重扫一次，调度结果不受影响。持续增长说明线程创建/改名过于频繁",
+            go: "diag",
+          });
+        const cut = num(af.ineffective),
+          unreach = num(af.unreachable),
+          fail = num(af.failed),
+          stuck = num(af.stuck);
+        const bad = fail + cut + unreach + num(af.cpuset_fail) + stuck;
+        if (bad > 0) {
+          const why = [];
+          if (fail) why.push("写入失败 " + fail + "（内核拒绝，errno 见诊断页）");
+          if (cut + stuck) why.push("被内核裁小 " + (cut + stuck) + "（目标核不在该组可用范围）");
+          if (unreach) why.push("无交集 " + unreach + "（规则目标与该组完全不重叠）");
+          if (num(af.cpuset_fail)) why.push("cpuset 目录写入失败 " + num(af.cpuset_fail));
+          out.push({ t: "绑核异常 " + bad + " 项", r: why.join("；"), go: "diag" });
+        }
         if (num(cf.sched_mode) > 0 && num(cf.cluster_levels) < 2)
-          out.push({ t: "动态分配已开启，但核心层不足 2，不会生效", go: "sched" });
+          out.push({
+            t: "动态分配已开启，但不会生效",
+            r:
+              "本机只识别到 " + num(cf.cluster_levels) + " 个核心层，S7 换簇至少要两层（大小核）",
+            go: "sched",
+          });
         return out;
       }
       function renderOver() {
@@ -2776,12 +2824,14 @@
               (x) =>
                 '<button data-go="' +
                 x.go +
-                '"><span class="n">!</span><span>' +
+                '"><span class="n">!</span><span class="tx"><span class="tt">' +
                 esc(x.t) +
-                '</span><span class="a">›</span></button>',
+                '</span><span class="rs">' +
+                esc(x.r || "") +
+                '</span></span><span class="a">›</span></button>',
             )
             .join(""),
-          iss.map((x) => x.t).join("|"),
+          iss.map((x) => x.t + "|" + (x.r || "")).join("|"),
         );
         const vis = semanticVisible();
         /* 2 秒一次的状态轮询不必重建这排色块：签名没变就跳过，省一次 DOM 替换 */
@@ -3051,7 +3101,43 @@
           return true;
         });
       }
+      /* 格式无效的行要能让用户当场看到「哪一行、错在哪」。
+         后端只给前 3 条样本（横幅一行放不下），其余只报总数 */
+      function renderBadRules() {
+        const st = S.status || {};
+        const n = num(st.parse_fail);
+        const box = $("r-bad");
+        if (!(n > 0)) {
+          box.hidden = true;
+          mount(box, "", "0");
+          return;
+        }
+        box.hidden = false;
+        const rows = st.parse_fail_lines || [];
+        const rest = n - rows.length;
+        const head =
+          '<div class="card pad mb10"><div class="h2 mt0">' +
+          esc(n + " 行没有生效") +
+          '</div><div class="sub">下面这些行没被解析成规则或指令，改好或删掉后保存即会重新加载。' +
+          esc(rest > 0 ? "只列前 " + rows.length + " 行，其余 " + rest + " 行按同样方式检查。" : "") +
+          '</div><div class="rbad mt10">' +
+          rows
+            .map(
+              (x) =>
+                '<div class="brow"><div class="hd"><span class="no">' +
+                esc(x.line ? "第 " + x.line + " 行" : "配置结尾") +
+                '</span><span class="code">' +
+                esc(x.text || "") +
+                '</span></div><div class="why">' +
+                esc(x.why || "格式无效（原因未记录）") +
+                "</div></div>",
+            )
+            .join("") +
+          "</div></div>";
+        mount(box, head, n + "|" + rows.map((x) => x.line + x.text + x.why).join("|"));
+      }
       function renderRules() {
+        renderBadRules();
         const all = (S.rules && S.rules.rules) || [];
         const gs = filteredGroups();
         $("rq").placeholder = F.q
@@ -3824,7 +3910,7 @@
             d.timeslice_applied != null &&
             d.timeslice_current !== d.timeslice_applied
           )
-            txt += " · 内核值与配置不一致";
+            txt += " · 内核值与配置不一致（可能被别的模块改回，重新选一次模式即会重写）";
           if (d.gate_open === false) txt += " · 闸门关闭";
           if (num(d.demoted) > 0) txt += " · 已降级 " + num(d.demoted);
           $("rt-state").textContent = txt;
@@ -4493,8 +4579,8 @@
                     (t.bg ? '<span class="chip">后台</span>' : "") +
                     (!t.ok
                       ? t.bg
-                        ? '<span class="chip warn">受限</span>'
-                        : '<span class="chip warn">不符规则</span>'
+                        ? '<span class="chip warn" title="线程在后台组：该组可用核与规则目标没有交集，write 必被拒绝。切前台后自动恢复；要强制接管写 @sysgroup=takeover">受限</span>'
+                        : '<span class="chip warn" title="实际亲和性与规则要求不一致：写入被内核拒绝、或刚被外部组件改写。日志里对应「失败 / 改写」行，下一轮会重试">不符规则</span>'
                       : "") +
                     "</div></div>"
                   );

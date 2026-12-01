@@ -59,13 +59,27 @@ struct ProcEvent {
 }
 
 const MAP_CAPACITY: u32 = 16 << 5;
-const APPLIED_CAPACITY: u32 = 8192;
+const APPLIED_CAPACITY: u32 = 16384;
 
 /// 白名单键为包名前 15 字节或末 15 字节，与 comm 截断上限一致
 #[map]
 static TARGET_COMM_MAP: HashMap<[u8; 15], u32> = HashMap::with_max_entries(MAP_CAPACITY, 0);
 
-/// 已应用亲和性表 tid 到 CPU mask，LruHashMap 配合 ESRCH 兜底
+/// `APPLIED_MAP` 的「已接管，但没有期望掩码」占位值。
+///
+/// 有些包只配了线程规则（`com.foo { RenderThread=4-7 }`），非 RenderThread
+/// 的线程一条规则都命中不了，用户态不会给它们写期望掩码。但它们仍需被
+/// 记为「本模块管理」：否则这些线程 fork 出的子线程不占位、改名成
+/// RenderThread 时的 RENAME 事件会被闸门拦掉，规则要等下一次全量重扫
+/// 才生效。掩码位图里第 63 位在手机上永远用不到，拿全 1 当哨兵，
+/// setaffinity 探针看到它就跳过比较（没有期望，就谈不上「被别人改了」）
+const NO_EXPECT: u64 = u64::MAX;
+
+/// 已应用亲和性表 tid 到 CPU mask，LruHashMap 配合 ESRCH 兜底。
+///
+/// 容量按「受管线程 + 只配线程规则的包的全部线程」估：真机上 176 个包、
+/// 千余线程，只留 8192 会在长跑后把真条目挤掉，挤掉一条就少一次
+/// 外部改写检测
 #[map]
 static APPLIED_MAP: LruHashMap<u32, u64> = LruHashMap::with_max_entries(APPLIED_CAPACITY, 0);
 
@@ -111,16 +125,19 @@ fn applied_lookup(key: u32) -> bool {
     unsafe { APPLIED_MAP.get(key) }.is_some()
 }
 
-/// 在 comm 16 字节上以 15 字节窗口滑动匹配白名单
+/// 取 comm 前 15 字节查白名单。
+///
+/// 原来还多查了一格 `comm[1..16]`：`comm[15]` 恒为 0，那一格拼出来的键
+/// 必然以 0 字节结尾，而包名里不可能有 0 字节——永远命中不了，只是每次
+/// 事件多一次 map 查找。
+///
+/// 注意白名单表里同时存了「包名前 15 字节」和「包名末 15 字节」两种键：
+/// 后者对应把线程名写成包名尾段的场景（`cent.tmgp.sgame`），那种 comm
+/// 用本函数的前缀窗口正好整段命中，不是废键
 #[inline(always)]
 fn whitelist_matched(comm: &[u8; 16]) -> bool {
-    for pos in 0..=1usize {
-        let key: [u8; 15] = comm[pos..pos + 15].try_into().unwrap_or([0u8; 15]);
-        if unsafe { TARGET_COMM_MAP.get(key) }.is_some() {
-            return true;
-        }
-    }
-    false
+    let key: [u8; 15] = comm[..15].try_into().unwrap_or([0u8; 15]);
+    unsafe { TARGET_COMM_MAP.get(key) }.is_some()
 }
 
 #[inline(always)]
@@ -170,7 +187,7 @@ fn exec_parse() -> EventMeta {
 }
 
 /// FORK 不提交事件：子线程创建时继承父线程的 affinity 与 cpuset 归属，用户态没有可做的事。
-/// 这里只在内核侧占位 APPLIED_MAP[child_tid]=0，保留两点原有语义：
+/// 这里只在内核侧占位 APPLIED_MAP[child_tid]=NO_EXPECT，保留两点原有语义：
 /// 1) RENAME 时该 tid 视为已管理，不依赖新线程名命中白名单；
 /// 2) EXIT 时该 tid 能被上报，用户态缓存得以清理。
 #[inline(always)]
@@ -183,7 +200,7 @@ fn fork_track(ctx: &TracePointContext) -> u32 {
     if !is_tracked && !whitelist_matched(&meta.comm) {
         return 0;
     }
-    let _ = APPLIED_MAP.insert(meta.tid as u32, 0, 0);
+    let _ = APPLIED_MAP.insert(meta.tid as u32, NO_EXPECT, 0);
     0
 }
 
@@ -335,6 +352,11 @@ fn setaffinity(ctx: ProbeContext) -> u32 {
     let Some(want) = (unsafe { APPLIED_MAP.get(tid) }).copied() else {
         return 0;
     };
+    // 占位：这个 tid 归本模块管，但还没有规则给它定下期望掩码。
+    // 没有期望就没有「被改坏」，比较下去只会把线程自己的绑核当成入侵
+    if want == NO_EXPECT {
+        return 0;
+    }
     // 用户缓冲区至少 cpumask_size（64 位上是 8 字节），手机核数远小于 64，
     // 读一个 u64 足够；长度参数小于 8 时可能读到相邻栈数据，最多多报一次，
     // 用户态发现掩码已一致就短路了

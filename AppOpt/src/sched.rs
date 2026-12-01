@@ -65,8 +65,45 @@ const MIN_TARGET_CORES: usize = 1;
 const REVERSE_COOLDOWN: Duration = Duration::from_secs(90);
 /// 单线程迁移预算窗口
 const MOVE_WINDOW: Duration = Duration::from_secs(180);
-/// 窗口内允许的迁移次数，超过即冻结该线程直到它退出
-const MAX_MOVES_WINDOW: u8 = 3;
+
+/// 按角色分级的防抖参数。
+///
+/// 同一套时间门槛套在所有线程上是「宁可少动」的懒办法：Worker 的活是
+/// 「哪里空去哪里」，等 10 秒它的活已经干完了；Background 的活能拖，
+/// 多等一会儿反而少搬一次。分级只调这三项——三轮确认与 90 秒反悔冷却
+/// 是所有角色共用的事实（负载会飘、单核簇会被一个线程打满），不跟着变
+#[derive(Clone, Copy)]
+struct Jitter {
+    /// 进入候选池后的最小观察时间
+    dwell: Duration,
+    /// 两次迁移之间的冷却
+    cooldown: Duration,
+    /// 窗口内允许的迁移次数，超过即冻结
+    budget: u8,
+}
+
+/// Worker：保持既有节奏。这是唯一有真机数据支撑的一组，不要随手改
+const WORKER_JITTER: Jitter = Jitter {
+    dwell: MIN_DWELL,
+    cooldown: COOLDOWN,
+    budget: 3,
+};
+
+/// Background：更难被搬动。它多跑一会儿小核没有代价，但每搬一次都要
+/// 丢一次缓存，还要和前台线程抢一次 P 核
+const BACKGROUND_JITTER: Jitter = Jitter {
+    dwell: Duration::from_secs(10),
+    cooldown: Duration::from_secs(15),
+    budget: 2,
+};
+
+fn jitter_of(role: Role) -> Jitter {
+    match role {
+        Role::Background => BACKGROUND_JITTER,
+        // 只有 Worker/Background 会走到判定，其余按 Worker 兜底不影响结果
+        _ => WORKER_JITTER,
+    }
+}
 
 /// 跳过原因下标，供 Web 与摘要读取
 pub const SKIP_ALLOW: usize = 0;
@@ -132,6 +169,8 @@ struct ThreadState {
     /// 迁移预算窗口起点与窗口内次数
     window: Instant,
     window_moves: u8,
+    /// 当前角色的窗口预算。角色随线程改名可能变，每次判定都刷新
+    budget: u8,
     /// 抖动过多被冻结：不再迁移，直到线程退出或规则重扫
     frozen: bool,
 }
@@ -149,6 +188,7 @@ impl ThreadState {
             last_from: None,
             window: now,
             window_moves: 0,
+            budget: WORKER_JITTER.budget,
             frozen: false,
         }
     }
@@ -169,6 +209,7 @@ impl ThreadState {
         self.last_from = None;
         self.window = Instant::now();
         self.window_moves = 0;
+        self.budget = WORKER_JITTER.budget;
         self.frozen = false;
     }
 
@@ -189,7 +230,7 @@ impl ThreadState {
             self.window_moves = 0;
         }
         self.window_moves = self.window_moves.saturating_add(1);
-        let froze = self.window_moves >= MAX_MOVES_WINDOW && !self.frozen;
+        let froze = self.window_moves >= self.budget && !self.frozen;
         if froze {
             self.frozen = true;
         }
@@ -255,7 +296,12 @@ fn judge(
     placed: &[u16; 3],
     mode: SchedMode,
     group_eff: Option<&CpuSet>,
+    role: Role,
 ) -> Action {
+    let j = jitter_of(role);
+    // 预算随角色走：线程改名后从 Worker 变 Background 时，下一次提交就该
+    // 按更紧的预算算，否则改名不能收敛抖动
+    st.budget = j.budget;
     if base < 0 {
         return Action::Skip(SKIP_SAMPLE);
     }
@@ -277,12 +323,12 @@ fn judge(
         st.clear_streak();
         return Action::Skip(SKIP_LOAD);
     }
-    if st.first_seen.elapsed() < MIN_DWELL {
+    if st.first_seen.elapsed() < j.dwell {
         return Action::Skip(SKIP_DWELL);
     }
     if st
         .last_move
-        .is_some_and(|t| now.duration_since(t) < COOLDOWN)
+        .is_some_and(|t| now.duration_since(t) < j.cooldown)
     {
         return Action::Skip(SKIP_COOLDOWN);
     }
@@ -673,12 +719,15 @@ impl SchedState {
                 diag::note_sched(line);
                 if freeze {
                     self.frozen += 1;
+                    // 预算按角色给，日志也要按角色说：写死 3 次会让后台线程
+                    // 在「2 次就冻结」时看到一句对不上的话
+                    let budget = self.threads.get(&m.tid).map_or(0, |st| st.budget);
                     let f = format!(
                         "S7: {}({}) {} 秒内迁移 {} 次，已冻结（继续换簇只会放大抖动）",
                         m.comm,
                         m.tid,
                         MOVE_WINDOW.as_secs(),
-                        MAX_MOVES_WINDOW
+                        budget
                     );
                     diag::tag("事件", &f);
                     self.push_ring(f.clone());
@@ -874,6 +923,7 @@ impl SchedState {
                         &placed,
                         mode,
                         entry.group_eff.as_ref(),
+                        role,
                     )
                 }
             };
@@ -911,12 +961,13 @@ impl SchedState {
                     diag::note_sched(line);
                     if froze {
                         self.frozen += 1;
+                        let budget = self.threads.get(&tid).map_or(0, |st| st.budget);
                         let f = format!(
                             "S7(影子): {}({}) {} 秒内本会迁移 {} 次，已达上限（真开 S7 后该线程会被冻结）",
                             entry.comm,
                             tid,
                             MOVE_WINDOW.as_secs(),
-                            MAX_MOVES_WINDOW
+                            budget
                         );
                         self.push_ring(f.clone());
                         diag::note_sched(f);
@@ -2006,7 +2057,8 @@ mod tests {
                 now,
                 &placed,
                 SchedMode::On,
-                None
+                None,
+                Role::Worker
             ),
             Action::Nothing
         ));
@@ -2024,12 +2076,76 @@ mod tests {
                 now,
                 &placed,
                 SchedMode::On,
-                None
+                None,
+                Role::Worker
             ),
             Action::Nothing
         ));
         assert_eq!(th.streak, 1, "目标变了不能继续累加");
         assert_eq!(th.streak_target, Some(1));
+    }
+
+    /// 后台线程要比 Worker 难搬：同样的负载轨迹，Worker 过了 5 秒就能走，
+    /// 后台必须等满 10 秒，窗口预算也从 3 降到 2。
+    ///
+    /// 只断言「参数表不同」没有意义——要证明 judge 真的按角色取了不同的表
+    #[test]
+    fn background_waits_longer_than_worker() {
+        let t = topo();
+        let mut allowed = CpuSet::new();
+        allowed.or(&t.p_core);
+        allowed.or(&t.hp_core);
+        let home = crate::rule_match::AffinityResult {
+            cpus: allowed,
+            cpuset_dir: String::new(),
+            is_thread_rule: true,
+            spec: crate::config::MatchSpecificity::Exact,
+            hits: 1,
+            hit_pattern: None,
+        };
+        let allow = [false, true, true];
+        let placed = [0u16; 3];
+        let now = Instant::now();
+        // 进池 7 秒：Worker 已过 5 秒驻留，后台还差 3 秒
+        let mut worker = ThreadState::new(now - Duration::from_secs(7));
+        let mut back = ThreadState::new(now - Duration::from_secs(7));
+
+        let w = judge(
+            &mut worker,
+            &home,
+            &allow,
+            [-1, 600, 100],
+            600,
+            &t,
+            now,
+            &placed,
+            SchedMode::On,
+            None,
+            Role::Worker,
+        );
+        assert!(
+            matches!(w, Action::Nothing),
+            "Worker 过驻留就该进入确认计数"
+        );
+
+        let b = judge(
+            &mut back,
+            &home,
+            &allow,
+            [-1, 600, 100],
+            600,
+            &t,
+            now,
+            &placed,
+            SchedMode::On,
+            None,
+            Role::Background,
+        );
+        assert!(
+            matches!(b, Action::Skip(SKIP_DWELL)),
+            "后台线程 7 秒还不够，应报驻留不足"
+        );
+        assert_eq!(back.budget, BACKGROUND_JITTER.budget, "预算要按角色刷新");
     }
 
     /// 采样不可用（`/proc/stat` 读不出）也要计入空转降频：

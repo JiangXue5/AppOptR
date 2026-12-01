@@ -177,7 +177,7 @@ fn target_scan(lines: &[String], pkg: &str) -> Target {
             OuterLine::Pending { .. } => {
                 pending = Some(i);
             }
-            OuterLine::Junk => {
+            OuterLine::Junk(_) => {
                 pending = None;
             }
         }

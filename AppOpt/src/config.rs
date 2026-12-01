@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
@@ -637,12 +638,14 @@ pub static CURRENT_CONFIG: Mutex<Option<Arc<AppConfig>>> = Mutex::new(None);
 
 pub static PARSE_FAILS: AtomicUsize = AtomicUsize::new(0);
 
-/// 最近一次解析里被判为格式无效的行（行号 + 原文，最多 5 条）。
+/// 最近一次解析里被判为格式无效的行（行号 + 原文 + 原因，最多 5 条）。
 ///
 /// 只报「1 行被跳过」等于让用户自己去四十多行配置里找，实际没人会找。
+/// 只给行号不给原因同样要命：`com.a{UnityMain}=p-core` 到底是核名写错、
+/// 线程名太长还是少了个括号，用户只能靠猜。原因必须跟着行走。
 /// 原文要截断：一行写错可能带上整段规则，塞进日志会把别的行挤掉
 #[derive(Clone, Default)]
-pub struct FailLines(pub Vec<(usize, String)>);
+pub struct FailLines(pub Vec<(usize, String, Cow<'static, str>)>);
 
 static PARSE_FAIL_LINES: Mutex<FailLines> = Mutex::new(FailLines(Vec::new()));
 
@@ -650,7 +653,7 @@ static PARSE_FAIL_LINES: Mutex<FailLines> = Mutex::new(FailLines(Vec::new()));
 static FAIL_SIG: AtomicU64 = AtomicU64::new(0);
 
 /// 取最近一次解析的失败行样本，Web 状态页用
-pub fn parse_fail_lines() -> Vec<(usize, String)> {
+pub fn parse_fail_lines() -> Vec<(usize, String, Cow<'static, str>)> {
     lock_ignore_poison(&PARSE_FAIL_LINES).0.clone()
 }
 
@@ -663,14 +666,16 @@ const MAX_FAIL_LINE_BYTES: usize = 60;
 #[derive(Default)]
 struct Fails {
     n: usize,
-    lines: Vec<(usize, String)>,
+    lines: Vec<(usize, String, Cow<'static, str>)>,
 }
 
 impl Fails {
-    fn hit(&mut self, no: usize, raw: &str) {
+    /// `why` 必须是「用户看了能改」的原因，不能是内部术语：
+    /// 「add_rule 返回 false」这类说法等于没说
+    fn hit(&mut self, no: usize, raw: &str, why: impl Into<Cow<'static, str>>) {
         self.n += 1;
         if self.lines.len() < MAX_FAIL_SAMPLES {
-            self.lines.push((no, clip_line(raw)));
+            self.lines.push((no, clip_line(raw), why.into()));
         }
     }
 }
@@ -787,7 +792,8 @@ pub enum OuterLine<'a> {
         cpus: &'a str,
         open: bool,
     },
-    Junk,
+    /// 这一行不构成任何规则。带着原因走：只给行号，用户改不动
+    Junk(&'static str),
 }
 
 pub fn parse_outer(p: &str) -> OuterLine<'_> {
@@ -798,7 +804,7 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
     // 单行规则 `pkg{thread=0-3}` 也以 `}` 结尾，但 `}` 前面不是 `{`，不会误判
     if let Some(head) = p.trim_end().strip_suffix('}') {
         if head.trim_end().ends_with('{') {
-            return OuterLine::Junk;
+            return OuterLine::Junk("空块 `{}`：块里至少要写一条 `线程=核集合`");
         }
     }
     let (open, body) = match p.strip_suffix('{') {
@@ -814,7 +820,7 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
         };
     }
     if !open && close_like(body) {
-        return OuterLine::Junk;
+        return OuterLine::Junk("多余的 `}`：上一个块已经闭合");
     }
     match body.rfind('=') {
         Some(eq) => {
@@ -838,40 +844,71 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
     }
 }
 
+/// 规则被丢掉的原因。写成两种是因为下一步完全不同：写法错了要去改那一行，
+/// 核不在线只能等它上电——把后者也说成「格式无效」，用户会去改一条本来
+/// 正确的规则
+enum RuleReject {
+    /// 写法本身有问题，`why` 直接给用户看
+    Bad(&'static str),
+    /// 写法没问题，但这些核此刻一个都用不上
+    Unavailable(&'static str),
+}
+
 fn add_rule(
     rules: &mut Vec<AffinityRule>,
     topo: &CpuTopology,
     pkg: &str,
     thread: &str,
     cpus_spec: &str,
-) -> bool {
-    if pkg.is_empty() || pkg.len() >= MAX_PKG_LEN || thread.len() >= MAX_THREAD_LEN {
-        return false;
+) -> Result<(), RuleReject> {
+    if pkg.is_empty() {
+        return Err(RuleReject::Bad("缺包名：`=` 左边只有一个线程名"));
+    }
+    if pkg.len() >= MAX_PKG_LEN {
+        return Err(RuleReject::Bad("包名超过 127 字节"));
+    }
+    if thread.len() >= MAX_THREAD_LEN {
+        return Err(RuleReject::Bad("线程名超过 31 字节"));
     }
     // `{` / `}` 只属于块语法。走到这里还带着它们，说明是一行没闭合或者
     // 写坏的单行块：`com.a{UnityMain=0-3` 会变成包名 `com.a{UnityMain`，
     // 永远匹配不到任何进程。明确判错好过留下一条垃圾规则
+    if pkg.ends_with("{}") {
+        // `pkg{}=cpus`：花括号里是空的。用户多半想写「整个应用的规则」，
+        // 却照块语法多打了一对空括号
+        return Err(RuleReject::Bad(
+            "`{}` 里是空的：整个应用写 `包名=核集合`，单线程写 `包名{线程名}=核集合`",
+        ));
+    }
     if pkg.bytes().any(|b| b == b'{' || b == b'}') {
-        return false;
+        return Err(RuleReject::Bad(
+            "包名里混进了 { 或 }：多半是块没闭合，或块内规则漏写了线程名",
+        ));
     }
     // 内核 comm 最长 15 字节（TASK_COMM_LEN - 1），更长的字面量永远匹配不到。
     // 带通配符的除外：`*` 可以吃空串，长 pattern 仍可能命中短线程名
     if thread.len() > 15 && !thread.contains(['*', '?']) {
-        return false;
+        return Err(RuleReject::Bad(
+            "线程名超过 15 字节（内核 comm 上限），永远匹配不到；改成前 15 字节或加 `*`（如 `UnityGfxDeviceW*`）",
+        ));
     }
     if pkg
         .bytes()
         .chain(thread.bytes())
         .any(|b| b < 0x20 || b == 0x7f)
     {
-        return false;
+        return Err(RuleReject::Bad("含控制字符或制表符，多半是从别处粘进来的"));
     }
     if !spec_like(cpus_spec) {
-        return false;
+        return Err(RuleReject::Bad(
+            "核集合写法无法识别（应为 0-3、4-6,7、p-core、e-core、all 这类）",
+        ));
     }
     let set = parse_cpu_spec(cpus_spec, topo);
     if set.count() == 0 {
-        return false;
+        return Err(RuleReject::Unavailable(
+            "目标核一个都用不上：本机没有这个编号的核，或该核心层此刻不在线（开机早期大簇常被 core_ctl 下电）",
+        ));
     }
     let cpuset_dir = if thread.is_empty() {
         let dir_name = set.to_range_string();
@@ -896,7 +933,7 @@ fn add_rule(
         cpuset_dir,
         cpus: set,
     });
-    true
+    Ok(())
 }
 
 /// 逗号或空白分隔的名字列表，供 `@rt`、`@rt.app`、`@blacklist`、`@exempt` 共用。
@@ -1190,18 +1227,18 @@ fn note_rule_fail(
     fails: &mut Fails,
     offline: &mut usize,
     samples: &mut Vec<String>,
-    topo: &CpuTopology,
-    spec: &str,
     no: usize,
     line: &str,
+    why: RuleReject,
 ) {
-    if spec_like(spec) && parse_cpu_spec(spec, topo).count() == 0 {
-        *offline += 1;
-        if samples.len() < 3 {
-            samples.push(format!("第 {no} 行 `{}`", clip_line(line)));
+    match why {
+        RuleReject::Unavailable(w) => {
+            *offline += 1;
+            if samples.len() < 3 {
+                samples.push(format!("第 {no} 行 `{}`（{w}）", clip_line(line)));
+            }
         }
-    } else {
-        fails.hit(no, line);
+        RuleReject::Bad(w) => fails.hit(no, line, w),
     }
 }
 
@@ -1216,16 +1253,22 @@ fn report_offline_rules(rules: &[AffinityRule], topo: &CpuTopology) {
             continue;
         }
         let want = r.cpus.to_range_string();
-        if reported.contains(&want) {
+        // 报的是「哪几条规则受影响」，不是「哪个集合缺核」：只说 4-6 里缺 5，
+        // 用户还得自己去配置里找哪条规则写了 4-6
+        let who = if r.thread.is_empty() {
+            r.pkg.clone()
+        } else {
+            format!("{}:{}", r.pkg, r.thread)
+        };
+        if reported.iter().any(|x| x == &who) {
             continue;
         }
-        reported.push(want.clone());
+        reported.push(who.clone());
         crate::diag::tag(
             "警告",
             &format!(
-                "规则要的 {} 里 CPU {} 当前不在线（在线 {}）；这些核会被内核静默扣掉、回读变小，\
-             日志随后记成「裁剪」。核上线后下一轮自动恢复，不是规则写错",
-                want,
+                "规则 {who} 要的 {want} 里 CPU {} 当前不在线（在线 {}）；这些核会被内核静默扣掉、\
+                 回读变小，日志随后记成「裁剪」。核上线后下一轮自动恢复，不是规则写错",
                 off.to_range_string(),
                 online.to_range_string()
             ),
@@ -1329,7 +1372,7 @@ fn load_config_with(
         // 指令行：@unmatched=keep|all，与规则行互不影响
         if let Some(rest) = p.strip_prefix('@') {
             if in_block {
-                fails.hit(no, line);
+                fails.hit(no, line, "`@` 指令不能写在块内：先补上块的 `}`");
                 continue;
             }
             let (key, val) = match rest.split_once('=') {
@@ -1368,7 +1411,7 @@ fn load_config_with(
                 // 名单先写好再切模式，避免切过去的一瞬间全部包都被放开
                 ("lambda.app", v) if !v.is_empty() => match split_names(v, MAX_PKG_LEN) {
                     Some(names) => lambda_apps.extend(names),
-                    None => fails.hit(no, line),
+                    None => fails.hit(no, line, "`@lambda.app` 后面要跟至少一个包名（逗号或空格分隔）"),
                 },
                 // 名单可写多行、逗号或空格分隔；空值不算错误，等价于本行无效
                 ("blacklist", v) | ("exempt", v) if v.is_empty() => {}
@@ -1383,7 +1426,11 @@ fn load_config_with(
                             dest.insert(n);
                         }
                     }
-                    None => fails.hit(no, line),
+                    None => fails.hit(
+                        no,
+                        line,
+                        "名单里的包名为空或超过 127 字节：逗号分隔，别带引号",
+                    ),
                 },
                 ("rt", "off") => rt.scope = RtScope::Off,
                 ("rt", "global") => rt.scope = RtScope::Global,
@@ -1395,11 +1442,21 @@ fn load_config_with(
                 }
                 ("rt.max", v) => match v.parse::<u8>() {
                     Ok(n) if (1..=RT_MAX_LIMIT).contains(&n) => rt.max_per_app = n,
-                    _ => fails.hit(no, line),
+                    _ => fails.hit(
+                        no,
+                        line,
+                        format!("`@rt.max` 只接受 1-{RT_MAX_LIMIT} 的整数（当前写的是 `{v}`）"),
+                    ),
                 },
                 ("rt.timeslice", v) => match v.parse::<u32>() {
                     Ok(n) if (1..=RT_TIMESLICE_LIMIT).contains(&n) => rt.timeslice_ms = n,
-                    _ => fails.hit(no, line),
+                    _ => fails.hit(
+                        no,
+                        line,
+                        format!(
+                            "`@rt.timeslice` 只接受 1-{RT_TIMESLICE_LIMIT} 的毫秒数（当前写的是 `{v}`）"
+                        ),
+                    ),
                 },
                 // 分应用条目：@rt.app=com.x auto 2 / names:RenderThread,RHI* / off
                 ("rt.app", v) if !v.is_empty() => rt_apps.push(v.to_string()),
@@ -1408,9 +1465,13 @@ fn load_config_with(
                         rt.scope = RtScope::Global;
                         rt.global = RtMatch::Names(names);
                     }
-                    None => fails.hit(no, line),
+                    None => fails.hit(no, line, "`@rt=` 后面是空列表，或线程名超过 31 字节"),
                 },
-                _ => fails.hit(no, line),
+                _ => fails.hit(
+                    no,
+                    line,
+                    "不认识的 `@` 指令，或取值不在允许范围内（可用取值见 README 的指令表）",
+                ),
             }
             continue;
         }
@@ -1423,15 +1484,14 @@ fn load_config_with(
             }
             match split_rule_line(p) {
                 Some((thread, cpus, closed)) => {
-                    if !add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
+                    if let Err(why) = add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
                         note_rule_fail(
                             &mut fails,
                             &mut offline,
                             &mut offline_samples,
-                            topo,
-                            cpus,
                             no,
                             line,
+                            why,
                         );
                     }
                     if closed {
@@ -1440,7 +1500,11 @@ fn load_config_with(
                     }
                 }
                 None => {
-                    fails.hit(no, line);
+                    fails.hit(
+                        no,
+                        line,
+                        "块内每一行都要写成 `线程名=核集合`，这一行既没有 `=` 也无法识别",
+                    );
                     if p.contains('}') {
                         in_block = false;
                         cur_pkg.clear();
@@ -1458,18 +1522,24 @@ fn load_config_with(
                 open,
             } => {
                 if !pending_pkg.is_empty() {
-                    fails.hit(no, line);
+                    fails.hit(
+                        no,
+                        line,
+                        format!(
+                            "上一行 `{}` 只写了包名没写核集合，这一行又开了新规则",
+                            pending_pkg
+                        ),
+                    );
                 }
                 pending_pkg.clear();
-                if !add_rule(&mut rules, topo, pkg, thread, cpus) {
+                if let Err(why) = add_rule(&mut rules, topo, pkg, thread, cpus) {
                     note_rule_fail(
                         &mut fails,
                         &mut offline,
                         &mut offline_samples,
-                        topo,
-                        cpus,
                         no,
                         line,
+                        why,
                     );
                 }
                 if open {
@@ -1479,17 +1549,23 @@ fn load_config_with(
             }
             OuterLine::Rule { pkg, cpus, open } => {
                 if !pending_pkg.is_empty() {
-                    fails.hit(no, line);
+                    fails.hit(
+                        no,
+                        line,
+                        format!(
+                            "上一行 `{}` 只写了包名没写核集合，这一行又开了新规则",
+                            pending_pkg
+                        ),
+                    );
                 }
-                if !add_rule(&mut rules, topo, pkg, "", cpus) {
+                if let Err(why) = add_rule(&mut rules, topo, pkg, "", cpus) {
                     note_rule_fail(
                         &mut fails,
                         &mut offline,
                         &mut offline_samples,
-                        topo,
-                        cpus,
                         no,
                         line,
+                        why,
                     );
                 }
                 if open {
@@ -1501,14 +1577,21 @@ fn load_config_with(
             OuterLine::BareOpen { pkg } => {
                 let owner = if !pkg.is_empty() {
                     if !pending_pkg.is_empty() {
-                        fails.hit(no, line);
+                        fails.hit(
+                            no,
+                            line,
+                            format!(
+                                "上一行 `{}` 只写了包名没写核集合，这一行又开了新块",
+                                pending_pkg
+                            ),
+                        );
                     }
                     pkg.to_string()
                 } else {
                     pending_pkg.clone()
                 };
                 if owner.is_empty() {
-                    fails.hit(no, line);
+                    fails.hit(no, line, "块前没有包名：写成 `com.a{` 或在上一行单独写包名");
                     continue;
                 }
                 cur_pkg = owner;
@@ -1517,19 +1600,28 @@ fn load_config_with(
             }
             OuterLine::Pending { pkg } => {
                 if !pending_pkg.is_empty() {
-                    fails.hit(no, line);
+                    fails.hit(
+                        no,
+                        line,
+                        format!("`{pkg}` 前面那个包名 `{}` 没有跟着核集合", pending_pkg),
+                    );
                 }
                 pending_pkg = pkg.to_string();
             }
-            OuterLine::Junk => {
-                fails.hit(no, line);
+            OuterLine::Junk(why) => {
+                fails.hit(no, line, why);
                 pending_pkg.clear();
             }
         }
     }
 
     if in_block || !pending_pkg.is_empty() {
-        fails.hit(0, "配置结尾有未闭合的规则块（缺少 }）");
+        let why = if in_block {
+            Cow::Borrowed("配置文件结尾的块没有闭合：补上 `}`")
+        } else {
+            Cow::Owned(format!("配置文件结尾的包名 `{pending_pkg}` 没写核集合"))
+        };
+        fails.hit(0, "配置结尾有未闭合的规则块", why);
     }
 
     // 分应用条目此时构造：@rt.max 已解析完，缺省上限与书写顺序无关
@@ -1538,7 +1630,11 @@ fn load_config_with(
             Some((pkg, app)) => {
                 rt.apps.insert(pkg, app);
             }
-            None => fails.hit(0, arg),
+            None => fails.hit(
+                0,
+                arg,
+                "`@rt.app` 的写法是「包名 [on|off] [auto|names:名字] [上限]」，这里多了一项或取值越界",
+            ),
         }
     }
 
@@ -1548,9 +1644,10 @@ fn load_config_with(
     // 就把同一条拼写错误再打一遍，等于每次保存都提醒一次已经知道的事
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     fails.n.hash(&mut hasher);
-    for (no, text) in &fails.lines {
+    for (no, text, why) in &fails.lines {
         no.hash(&mut hasher);
         text.hash(&mut hasher);
+        why.hash(&mut hasher);
     }
     let sig = hasher.finish();
     let fail_changed = fails.n == 0 || FAIL_SIG.swap(sig, Ordering::Relaxed) != sig;
@@ -1627,7 +1724,11 @@ fn load_config_with(
             }
             (
                 k.as_str(),
-                format!("{} → 并集 {}", sets.join(" + "), union.to_range_string()),
+                format!(
+                    "{k}（{} → 并集 {}）",
+                    sets.join(" + "),
+                    union.to_range_string()
+                ),
             )
         })
         .collect();
@@ -1648,7 +1749,8 @@ fn load_config_with(
         crate::diag::tag(
             "警告",
             &format!(
-                "{} 个应用存在多条包级规则，CPU 集合按并集生效（与书写顺序无关）：{}{}",
+                "{} 个应用存在多条包级规则，CPU 集合按并集生效（与书写顺序无关，后写的不会覆盖前面的；\
+                 要改就删掉多余的那几条）：{}{}",
                 multi.len(),
                 sample,
                 if multi.len() > 3 { " 等" } else { "" }
@@ -1700,15 +1802,16 @@ fn load_config_with(
         // 指令写错也走这条路（`@screen=dim` 之类），只说「规则」会让人回头
         // 去翻规则行，实际该看的是指令拼写。必须给出具体行：只说「1 行被
         // 跳过」，用户面对四十多行配置根本无从找起
+        // 三要素一起给：第几行、原文、为什么。少任何一项用户都得回到
+        // 四十多行配置里对照着猜——「格式无效」四个字本身不构成提示
         let samples: Vec<String> = fails
             .lines
             .iter()
-            .take(3)
-            .map(|(no, text)| {
+            .map(|(no, text, why)| {
                 if *no == 0 {
-                    format!("`{text}`")
+                    format!("`{text}`（{why}）")
                 } else {
-                    format!("第 {no} 行 `{text}`")
+                    format!("第 {no} 行 `{text}`（{why}）")
                 }
             })
             .collect();
@@ -2302,11 +2405,13 @@ mod tests {
     #[test]
     fn fail_samples_keep_line_numbers_and_cap_at_five() {
         let mut f = Fails::default();
-        f.hit(3, "com.a 4-5");
+        f.hit(3, "com.a 4-5", "核集合写法无法识别");
         assert_eq!(f.n, 1);
-        assert_eq!(f.lines[0], (3, "com.a 4-5".to_string()));
+        assert_eq!(f.lines[0].0, 3);
+        assert_eq!(f.lines[0].1, "com.a 4-5");
+        assert_eq!(f.lines[0].2, "核集合写法无法识别");
         for no in 4..=20 {
-            f.hit(no, "x");
+            f.hit(no, "x", "别的原因");
         }
         assert_eq!(f.n, 18);
         assert_eq!(f.lines.len(), MAX_FAIL_SAMPLES);
@@ -2515,31 +2620,66 @@ mod tests {
         let mut fails = Fails::default();
         let mut offline = 0usize;
         let mut samples = Vec::new();
+        let mut rules = Vec::new();
 
-        note_rule_fail(
-            &mut fails,
-            &mut offline,
-            &mut samples,
-            &topo,
-            "4-7",
-            3,
-            "com.a=4-7",
-        );
+        match add_rule(&mut rules, &topo, "com.a", "", "4-7") {
+            Err(why) => note_rule_fail(&mut fails, &mut offline, &mut samples, 3, "com.a=4-7", why),
+            Ok(()) => panic!("4-7 全不在线，不该加进去"),
+        }
         assert_eq!(offline, 1, "4-7 全离线应单独计数");
         assert_eq!(fails.n, 0, "这不是格式错误");
+        assert!(samples[0].contains("4-7"), "离线样本要能指到具体那一行");
 
-        // 语法坏掉的仍然走格式错误
-        note_rule_fail(
-            &mut fails,
-            &mut offline,
-            &mut samples,
-            &topo,
-            "abc",
-            4,
-            "com.a=abc",
-        );
+        // 语法坏掉的仍然走格式错误，而且原因要写清楚是核集合写法
+        match add_rule(&mut rules, &topo, "com.a", "", "abc") {
+            Err(why) => note_rule_fail(&mut fails, &mut offline, &mut samples, 4, "com.a=abc", why),
+            Ok(()) => panic!("abc 不是核集合"),
+        }
         assert_eq!(fails.n, 1);
         assert_eq!(offline, 1);
+        assert!(
+            fails.lines[0].2.contains("核集合"),
+            "原因要能告诉用户改哪里：{:?}",
+            fails.lines[0].2
+        );
+    }
+
+    /// 每条格式错误都要带一句能照着改的原因。只给行号 + 原文时，
+    /// 真机日志里那条 `pkg{}=e-core` 用户根本看不出是「花括号里空了」。
+    ///
+    /// 直接调 `add_rule` 而不走整份解析：`PARSE_FAIL_LINES` 是全局，
+    /// 并行跑的其它解析用例会把样本覆盖掉
+    #[test]
+    fn every_rule_rejection_carries_a_reason() {
+        let topo = topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3], &[4, 5, 6]);
+        let cases = [
+            ("com.a", "", "abc", "核集合"),
+            ("com.a", "VeryLongThreadName16", "4-5", "15 字节"),
+            ("com.a{}", "", "4-5", "里是空的"),
+            (&"c".repeat(128), "", "4-5", "127"),
+        ];
+        for (pkg, thread, spec, want) in cases {
+            let mut rules = Vec::new();
+            let err = match add_rule(&mut rules, &topo, pkg, thread, spec) {
+                Ok(()) => panic!("`{pkg}` 应被拒"),
+                Err(e) => e,
+            };
+            let why = match err {
+                RuleReject::Bad(w) | RuleReject::Unavailable(w) => w,
+            };
+            assert!(why.contains(want), "`{pkg}` 的原因没说到「{want}」：{why}");
+            assert!(rules.is_empty());
+        }
+
+        // 空块与多余 `}` 由 parse_outer 判，原因同样要跟着行返回
+        assert!(matches!(
+            parse_outer("com.a{}"),
+            OuterLine::Junk(w) if w.contains("空块")
+        ));
+        assert!(matches!(
+            parse_outer("}"),
+            OuterLine::Junk(w) if w.contains("多余")
+        ));
     }
 
     /// λmod 的三档范围与分应用名单

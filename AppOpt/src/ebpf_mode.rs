@@ -651,6 +651,37 @@ fn applied_set(bpf: &mut Ebpf, tid: i32, cpus: &CpuSet) {
     }
 }
 
+/// `APPLIED_MAP` 的「已接管、但没有期望掩码」占位值，与内核侧 `NO_EXPECT` 一致。
+///
+/// 只配了线程规则的包，非目标线程一条规则都命中不了，用户态不会给它们写
+/// 期望掩码；不占位的话，它们 fork 出的线程不算「受管」，改名成
+/// `RenderThread` 时的 RENAME 事件会被内核闸门丢掉——规则要等下一次全量
+/// 重扫才生效，游戏里就是「这一局白配了」
+const NO_EXPECT: u64 = u64::MAX;
+
+/// 预占位：只登记「这个 tid 归我们管」，不声明期望掩码。
+/// 内核探针看到占位值会跳过掩码比较，不会把线程自己的绑核当成外部改写
+fn applied_seed(bpf: &mut Ebpf, tid: i32) {
+    let Some(mut applied) = applied_get(bpf) else {
+        return;
+    };
+    // 已经写过真实掩码的条目不能被占位覆盖
+    if applied
+        .get(&(tid as u32), 0)
+        .ok()
+        .is_some_and(|v| v != NO_EXPECT)
+    {
+        return;
+    }
+    if let Err(e) = applied.insert(tid as u32, NO_EXPECT, 0) {
+        crate::diag_warn!(
+            "eBPF APPLIED_MAP 占位失败 tid={} ({})，map 可能已满",
+            tid,
+            e
+        );
+    }
+}
+
 fn applied_del(bpf: &mut Ebpf, tid: i32) {
     let Some(mut applied) = applied_get(bpf) else {
         return;
@@ -772,11 +803,14 @@ pub fn event_dispatch(event: &EbpfProcEvent, cfg: &AppConfig, state: &mut EbpfSt
 
         EBPF_EVENT_AFFINITY => {
             // 内核侧已比较过掩码，这里只做节流：同一个线程被连续改写时，
-            // 100ms 内只重绑一次，剩下的由周期校验收尾
+            // 100ms 内只重绑一次，剩下的由周期校验收尾。
+            // 只有真的重绑过才记时刻：这条 tid 可能压根不在缓存里
+            // （占位线程、或刚退出），先记时刻等于把它也关进节流窗口，
+            // 之后真被改写时反而被压制
             let now = Instant::now();
-            if fix_allowed(state.last_fix.get(&tid).copied(), now) {
+            if fix_allowed(state.last_fix.get(&tid).copied(), now) && rebind_known(state, tid, cfg)
+            {
                 state.last_fix.insert(tid, now);
-                rebind_known(state, tid, cfg);
             }
         }
 
@@ -811,21 +845,21 @@ fn event_apply(
 ///
 /// 不能用 `event_apply`：那里的 comm 是改写方（HAL 线程）的名字，
 /// 拿它去查包名必然查不到，只能靠 `cache.tasks` 里记着的那条。
-fn rebind_known(state: &mut EbpfState, tid: i32, cfg: &AppConfig) {
+fn rebind_known(state: &mut EbpfState, tid: i32, cfg: &AppConfig) -> bool {
     let Some((pkg, comm, pid)) = state
         .cache
         .tasks
         .get(&tid)
         .map(|e| (e.pkg.clone(), e.comm.clone(), e.pid))
     else {
-        return;
+        return false;
     };
     let bpf = &mut state.bpf;
     state
         .cache
         .task_apply(tid, pid, &pkg, &comm, cfg, |t, c, d, r, v| {
             affinity_apply_task(t, c, d, cfg, bpf, &comm, r, v)
-        });
+        })
 }
 
 /// 定期纠正 affinity_sync 清死亡 tid
@@ -851,12 +885,18 @@ pub fn full_scan(cfg: &AppConfig, state: &mut EbpfState) {
             let Some(tids) = task_tids(pid) else { return };
             // 线程名按需读取：线程规则、S7 角色、RT 匹配任一需要才读
             let need_comm = cfg.needs_comm(pkg);
+            // 这个包只配了线程规则时，没被规则命中的线程也要先占位：
+            // 否则它们改名后靠 RENAME 事件重新匹配这条路走不通
+            let seed = cfg.has_thread_rules.contains(pkg);
             for tid in tids {
                 let t_name = if need_comm {
                     tid_comm(tid).unwrap_or_default()
                 } else {
                     String::new()
                 };
+                if seed {
+                    applied_seed(&mut state.bpf, tid);
+                }
                 let ok = state.cache.task_apply(
                     tid,
                     pid,
@@ -941,12 +981,18 @@ pub fn config_rescan(new: &AppConfig, state: &mut EbpfState) {
                 }
                 let Some(tids) = task_tids(pid) else { return };
                 let need_comm = new.needs_comm(pkg);
+                // 与全量扫描同一套占位规则，否则「改配置后新增线程规则」
+                // 这条路径上，改名触发仍然不通
+                let seed = new.has_thread_rules.contains(pkg);
                 for tid in tids {
                     let t_name = if need_comm {
                         tid_comm(tid).unwrap_or_default()
                     } else {
                         String::new()
                     };
+                    if seed {
+                        applied_seed(&mut state.bpf, tid);
+                    }
                     let ok = state.cache.task_apply(
                         tid,
                         pid,
