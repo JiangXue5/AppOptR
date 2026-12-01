@@ -954,6 +954,8 @@ fn apply_move(cache: &mut ProcCache, cfg: &AppConfig, m: &sched::Move) -> ApplyR
             cache.task_gone(m.tid);
             rep
         }
+        // 暂停期内没写：不记落点。记录等于宣称线程已经在新簇上
+        AffinityOutcome::Stuck => rep,
         AffinityOutcome::Failed(_) => rep,
     }
 }

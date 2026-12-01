@@ -464,6 +464,12 @@ pub enum AffinityOutcome {
     Set,
     /// ESRCH：线程已退出，调用方应清理缓存与调度状态
     Gone,
+    /// 上一轮已证明「写进去也会被裁」，本轮按暂停期没有发起写入。
+    ///
+    /// 必须与 `Set` 分开：此刻线程**不在**目标集合上。早先这条路径返回
+    /// `(Set, false)`，周期校验据此计进「当前一致」，总账里的「一致」
+    /// 于是比实际高——用户看到的是虚假的健康，而线程其实跑在别处
+    Stuck,
     /// 写入失败，附带分类。调用方按分类决定是退避、清缓存还是留给下一轮
     Failed(ApplyErrorKind),
 }
@@ -591,7 +597,8 @@ pub fn affinity_apply(
     // 反复迁移只会把线程在簇之间踢来踢去
     if reason == ApplyReason::Sync && stuck_hit(tid, cpus) {
         diag::note_stuck();
-        return (AffinityOutcome::Set, false);
+        // 不能报 Set：调用方会把它算成「此刻已经一致」，而线程实际在别处
+        return (AffinityOutcome::Stuck, false);
     }
     // sched_getaffinity 短路，已符合目标零开销返回。
     // 但「掩码对」不等于「接管成功」：线程可能仍在 top-app，系统下一次状态
@@ -909,5 +916,26 @@ mod tests {
         reset_stuck();
         assert_eq!(stuck_count(), 0);
         assert!(!stuck_hit(990_002, &a));
+    }
+
+    /// 暂停期内不能报「已一致」：线程此刻跑在别的核上。
+    /// 周期校验按 `Set` 给它记一次 ok，总账里的「一致」就比实际高，
+    /// 用户看到的是虚假的健康
+    #[test]
+    fn stuck_sync_is_not_reported_as_set() {
+        let _g = lock_ignore_poison(&STUCK_LOCK);
+        let topo = CpuTopology::empty();
+        let tid = self_tid();
+        // 目标必须与当前亲和不同，否则「已一致」本来就成立，断言没意义
+        let mut target = set("4-6");
+        if CpuSet::get_affinity(tid).is_some_and(|c| c == target) {
+            target = set("0-1");
+        }
+        stuck_mark(tid, &target);
+        let (outcome, wrote) =
+            affinity_apply(tid, &target, None, &topo, ApplyReason::Sync, "", false);
+        assert_eq!(outcome, AffinityOutcome::Stuck, "暂停期不能报 Set");
+        assert!(!wrote);
+        reset_stuck();
     }
 }

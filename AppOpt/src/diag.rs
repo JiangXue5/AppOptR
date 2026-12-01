@@ -405,6 +405,9 @@ pub fn note(reason: ApplyReason, outcome: &crate::apply_affinity::AffinityOutcom
             }
         }
         crate::apply_affinity::AffinityOutcome::Gone => s.stats.gone += 1,
+        // 暂停期内主动不写：既不是 noop（线程确实不在目标上），
+        // 也不是失败（根本没过 syscall）。它由 `note_stuck` 单独计数
+        crate::apply_affinity::AffinityOutcome::Stuck => {}
         crate::apply_affinity::AffinityOutcome::Failed(_) => {}
     }
 }
@@ -1141,13 +1144,21 @@ pub fn note_sysgroup_batch(n: u64, hint: Option<(SysGroup, String)>) {
 /// 「近 60 秒重绑 17 个」不能回答「现在绑上没有」——重绑成功、失败、被组
 /// 限制的线程混在一起，只能靠读的人自己去减。这一行把它摊开，
 /// 用户在 Scene 里看到的和日志给出的必须是同一件事
-pub fn note_sync_tally(total: usize, ok: usize, rebound: usize, failed: usize, blocked: usize) {
+pub fn note_sync_tally(
+    total: usize,
+    ok: usize,
+    rebound: usize,
+    failed: usize,
+    blocked: usize,
+    stuck: usize,
+) {
     let t = SyncTally {
         total,
         ok,
         rebound,
         failed,
         blocked,
+        stuck,
     };
     // 另存一份给 Web 与退出对照。周期摘要会 take 掉 sink 里那份，
     // 那份被取走后，问「受管多少」就只能得到 0——正是「账本/受管」
@@ -1155,7 +1166,10 @@ pub fn note_sync_tally(total: usize, ok: usize, rebound: usize, failed: usize, b
     *lock_ignore_poison(&LAST_TALLY) = Some(t);
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
-    if total > 0 {
+    // 「发现线程」不等于「绑上了」：线程全部被组挡住、或本轮写入全失败时，
+    // total 依然大于 0。用它置位会让首次摘要说「曾经接管过」，而实际
+    // 一个线程都没落在目标集合上。只有此刻确实一致（或刚写成功）才算数
+    if ok + rebound > 0 {
         s.ever_bound = true;
     }
     s.tally = Some(t);
@@ -2413,7 +2427,7 @@ mod tests {
     #[test]
     fn sync_tally_is_kept_for_summary() {
         let _guard = TALLY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        note_sync_tally(200, 12, 3, 1, 184);
+        note_sync_tally(200, 12, 3, 1, 184, 0);
         let t = sink()
             .as_ref()
             .and_then(|s| s.tally)
@@ -2435,7 +2449,7 @@ mod tests {
     #[test]
     fn managed_now_outlives_summary_consumption() {
         let _guard = TALLY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        note_sync_tally(431, 400, 20, 4, 7);
+        note_sync_tally(431, 400, 20, 4, 7, 0);
         assert_eq!(managed_now().map(|t| t.total), Some(431));
         {
             let mut g = sink();

@@ -537,6 +537,9 @@ impl ProcCache {
         let mut ok_now = 0usize;
         let mut rebind_now = 0usize;
         let mut fail_now = 0usize;
+        // 处于「写进去也会被裁」暂停期的线程。它们此刻**不**在目标集合上，
+        // 既不能算「一致」，也不是本轮写入失败——单列一档，账才平得起来
+        let mut stuck_now = 0usize;
         let can_migrate = topo.cpuset_enabled && !crate::apply_affinity::cpuset_paused();
         // 轮次只在周期同步里推进：事件驱动路径每来一个事件都推进的话，
         // 「每 32 轮复核一次」会退化成每秒复核
@@ -746,6 +749,8 @@ impl ProcCache {
                         ok_now += 1;
                     }
                 }
+                // 暂停期内没动手：线程此刻在别处，不能借「没写」混进一致
+                AffinityOutcome::Stuck => stuck_now += 1,
                 AffinityOutcome::Failed(_) => fail_now += 1,
                 // Gone 的线程本轮退出，不计入任何一档，总数里也已经被移除
                 AffinityOutcome::Gone => {}
@@ -767,7 +772,7 @@ impl ProcCache {
         if blocked_now > 0 {
             crate::diag::note_sysgroup_batch(blocked_now as u64, blocked_hint);
         }
-        crate::diag::note_sync_tally(total, ok_now, rebind_now, fail_now, blocked_now);
+        crate::diag::note_sync_tally(total, ok_now, rebind_now, fail_now, blocked_now, stuck_now);
         dead_tids
     }
 }

@@ -18,8 +18,11 @@ use crate::cpuset::{CpuSet, SysGroup};
 /// 改写明细里每种「期望→实际」最多列几行，其余合并成「另 N 种」
 const COMBO_SHOW: usize = 3;
 
-/// 一轮校验结束时的状态分布。`ok + rebound + failed + blocked` 加上本轮
-/// 退出的线程就是受管总数；四个数相加对不上总数，说明有线程在中途消失
+/// 一轮校验结束时的状态分布。`ok + rebound + failed + blocked + stuck`
+/// 加上本轮退出的线程就是受管总数；五个数相加对不上总数，说明有线程在中途消失。
+///
+/// `stuck` 是「上一轮写进去被裁、本轮按暂停期没再动」的那批。它们此刻不在
+/// 目标集合上，所以不能并进 `ok`
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SyncTally {
     pub total: usize,
@@ -27,6 +30,7 @@ pub(crate) struct SyncTally {
     pub rebound: usize,
     pub failed: usize,
     pub blocked: usize,
+    pub stuck: usize,
 }
 
 /// 一次「读回与期望不一致」的现场。期望/实际的组合能直接区分根因：
@@ -189,6 +193,14 @@ pub(crate) fn tally_line(
             None => String::new(),
         };
         parts.push(format!("被组限制 {}（确实没绑{}）", t.blocked, where_));
+    }
+    if t.stuck > 0 {
+        // 这一档既不是「一致」也不是「写失败」：写进去会被内核裁掉，所以停手了。
+        // 不说清楚的话，「受管 12 ｜ 一致 9」会让人去找那 3 个去哪了
+        parts.push(format!(
+            "被裁 {}（目标不在核的可用范围内，已暂停重写）",
+            t.stuck
+        ));
     }
     if rewrites > 0 {
         parts.push(format!("本周期改写 {}", rewrites));
@@ -394,6 +406,7 @@ mod tests {
             rebound: 0,
             failed: 0,
             blocked: 0,
+            stuck: 0,
         };
         let line = tally_line(t, None, 171, None);
         assert!(line.contains("受管 173"), "{}", line);
@@ -414,6 +427,7 @@ mod tests {
                 rebound: 1,
                 failed: 0,
                 blocked: 0,
+                stuck: 0,
             },
             None,
             1,
@@ -432,6 +446,7 @@ mod tests {
                 rebound: 0,
                 failed: 0,
                 blocked: 170,
+                stuck: 0,
             },
             None,
             0,

@@ -2742,10 +2742,18 @@
         const mgd = num(lg.managed),
           hit = num(lg.consistent);
         const th = $("o-th");
+        /* 被内核裁掉的那批（写进去也会被裁，已暂停重写）不在 consistent 里，
+           也不能算进分母以外就算完：不写清楚，用户会以为落位率无缘无故掉了 */
+        const cut = num(lg.stuck);
         if (lg.known && mgd > 0) {
           const pct = (hit / mgd) * 100;
           th.textContent = (pct >= 100 ? "100" : pct.toFixed(1)) + "%";
-          th.parentNode.title = hit + " / " + mgd + " 个受管线程的内核亲和性仍等于规则要求";
+          th.parentNode.title =
+            hit +
+            " / " +
+            mgd +
+            " 个受管线程的内核亲和性仍等于规则要求" +
+            (cut > 0 ? "；另有 " + cut + " 个被内核裁剪（目标不在可用核范围内）" : "");
           th.style.color = pct >= 100 ? "var(--ok-t)" : pct >= 90 ? "" : "var(--warn-t)";
         } else {
           th.textContent = "—";

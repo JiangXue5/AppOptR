@@ -1318,6 +1318,10 @@ fn diag_json() -> String {
             "managed": d.tally.map_or(0, |t| t.total),
             "consistent": d.tally.map_or(0, |t| t.ok + t.rebound),
             "blocked": d.tally.map_or(0, |t| t.blocked),
+            // 写进去会被内核裁掉、当前停在别的核上的线程。它们不属于
+            // 「一致」，也不会出现在「被组限制」里——不单列的话，
+            // 落位率的分子分母会莫名其妙差一截
+            "stuck": d.tally.map_or(0, |t| t.stuck),
             "known": d.tally.is_some(),
         },
         "jank": jank,

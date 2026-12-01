@@ -171,6 +171,36 @@ impl ThreadState {
         self.window_moves = 0;
         self.frozen = false;
     }
+
+    /// 提交一次「线程确实换了簇」。真实写入与 shadow 虚拟落点共用这一处。
+    ///
+    /// 早先 shadow 只更新 `cur` 与 `last_move`，漏了 `last_from` 与窗口预算：
+    /// 于是影子模式下反悔冷却永远不生效、线程永远不冻结，`would` 会把
+    /// p ↔ hp 的来回计成两次正常迁移。用户拿它判断「开 S7 会迁多少次」时
+    /// 得到的是偏高的数——这比不开 shadow 更容易误导。
+    fn commit_move(&mut self, target: u8, now: Instant) -> Committed {
+        let from = self.cur;
+        self.last_from = from;
+        self.cur = Some(target);
+        self.last_move = Some(now);
+        self.clear_streak();
+        if self.window.elapsed() > MOVE_WINDOW {
+            self.window = now;
+            self.window_moves = 0;
+        }
+        self.window_moves = self.window_moves.saturating_add(1);
+        let froze = self.window_moves >= MAX_MOVES_WINDOW && !self.frozen;
+        if froze {
+            self.frozen = true;
+        }
+        Committed { from, froze }
+    }
+}
+
+/// `commit_move` 的返回。`from` 仅供日志，`froze` 让调用方决定是否写冻结行
+struct Committed {
+    from: Option<u8>,
+    froze: bool,
 }
 
 /// 待提交的迁移。`tick` 只产出不执行，避免与缓存借用纠缠。
@@ -268,6 +298,24 @@ fn judge(
     if placed[target as usize] >= quota(target, topo) {
         return Action::Skip(SKIP_QUOTA);
     }
+    let Some(cpus) = target_cpus(target, &home.cpus, topo) else {
+        st.clear_streak();
+        return Action::Skip(SKIP_LOAD);
+    };
+    // 目标簇必须完整落在所属组的生效集合内。`entry.blocked` 是按「规则目标」
+    // 算的，S7 这里换成了另一个集合：/background(0-3) 的线程被选中 p-core(4-6)、
+    // 或 /top-app/other(0-6) 被选中 hp-core(7)，写下去都是 EINVAL。
+    // 只取交集不行——那等于把小簇改大/改小，回读会判 Stray 再算一次失败。
+    //
+    // 这一检查要放在「三次确认」之前：已经知道写进去会被拒，就不该让它先
+    // 攒满三轮再报组限制——那样每秒都在重复一次注定失败的判定，
+    // 日志里还会表现为「在等确认」而不是「被组挡住」
+    if let Some(ge) = group_eff
+        && !cpus.subset_of(ge)
+    {
+        st.clear_streak();
+        return Action::Skip(SKIP_GROUP);
+    }
 
     // 三次确认必须指向同一个簇。目标一变就重新计数：真机上 1 秒一轮，
     // 负载在 p 与 hp 之间来回飘时，旧实现照样累到 3 就迁，等于没有确认
@@ -278,20 +326,6 @@ fn judge(
     st.streak = st.streak.saturating_add(1);
     if st.streak < CONFIRM_TICKS {
         return Action::Nothing;
-    }
-    let Some(cpus) = target_cpus(target, &home.cpus, topo) else {
-        st.clear_streak();
-        return Action::Skip(SKIP_LOAD);
-    };
-    // 目标簇必须完整落在所属组的生效集合内。`entry.blocked` 是按「规则目标」
-    // 算的，S7 这里换成了另一个集合：/background(0-3) 的线程被选中 p-core(4-6)、
-    // 或 /top-app/other(0-6) 被选中 hp-core(7)，写下去都是 EINVAL。
-    // 只取交集不行——那等于把小簇改大/改小，回读会判 Stray 再算一次失败
-    if let Some(ge) = group_eff
-        && !cpus.subset_of(ge)
-    {
-        st.clear_streak();
-        return Action::Skip(SKIP_GROUP);
     }
     st.clear_streak();
     if mode == SchedMode::On {
@@ -583,29 +617,30 @@ impl SchedState {
     /// 时它比 `m.cpus` 小，必须按它记账：否则下一轮 `entry.cpus != st.applied`
     /// 会被当成「规则重扫」把状态清掉，线程在两个集合之间来回迁
     pub fn settle(&mut self, m: &Move, outcome: AffinityOutcome, applied: Option<CpuSet>) {
+        self.settle_at(m, outcome, applied, Instant::now());
+    }
+
+    /// 同上，时间由调用方给。测试要复现「同一条负载轨迹」时，
+    /// 提交时刻必须与判定时刻同源，否则冷却窗口会按真实时钟走动，
+    /// 两条路径的差异就成了测试夹具的噪声而不是被测逻辑
+    pub fn settle_at(
+        &mut self,
+        m: &Move,
+        outcome: AffinityOutcome,
+        applied: Option<CpuSet>,
+        now: Instant,
+    ) {
         match outcome {
             AffinityOutcome::Set => {
-                let now = Instant::now();
                 let actual = applied.unwrap_or(m.cpus);
                 let mut from = None;
                 let mut freeze = false;
                 if let Some(st) = self.threads.get_mut(&m.tid) {
-                    from = st.cur;
-                    st.last_from = st.cur;
-                    st.cur = Some(m.target);
+                    let c = st.commit_move(m.target, now);
+                    from = c.from;
+                    freeze = c.froze;
                     st.own = true;
                     st.applied = actual;
-                    st.last_move = Some(now);
-                    // 预算窗口按线程滚动；窗口内迁移超限后冻结，避免跨簇抖动
-                    if st.window.elapsed() > MOVE_WINDOW {
-                        st.window = now;
-                        st.window_moves = 0;
-                    }
-                    st.window_moves = st.window_moves.saturating_add(1);
-                    if st.window_moves >= MAX_MOVES_WINDOW {
-                        st.frozen = true;
-                        freeze = true;
-                    }
                 }
                 self.moved += 1;
                 // `from` 为 None = 这条线程此前跨簇、没有固定落点，不是采样失败。
@@ -654,10 +689,13 @@ impl SchedState {
                 // 线程已退出：连状态一起清掉，避免 tid 复用时继承旧落点
                 self.threads.remove(&m.tid);
             }
+            // S7 只走 `apply_and_verify` + `Sched`，暂停期只对 `Sync` 生效，
+            // 这里理论上到不了。真到了也不能提交落点：线程并不在目标上
+            AffinityOutcome::Stuck => {}
             AffinityOutcome::Failed(kind) => {
                 self.failed += 1;
                 if let Some(st) = self.threads.get_mut(&m.tid) {
-                    st.last_move = Some(Instant::now());
+                    st.last_move = Some(now);
                 }
                 let line = format!(
                     "S7: {}({}) 迁移到 {} 失败（{}），保持原亲和性（详见同一时刻的绑核失败行）",
@@ -855,16 +893,34 @@ impl SchedState {
                     target_load,
                 } => {
                     self.would += 1;
-                    if let Some(st) = self.threads.get_mut(&tid) {
-                        st.cur = Some(target);
-                        st.last_move = Some(now);
-                    }
+                    // 落点、反悔来源、窗口预算全走与真实迁移同一个函数：
+                    // 影子模式的意义是「开 S7 会怎样」，少了这几项就不是预言而是另一个人
+                    let froze = self
+                        .threads
+                        .get_mut(&tid)
+                        .map(|st| st.commit_move(target, now).froze)
+                        .unwrap_or(false);
+                    // 影子迁移同样占配额。真迁移会在下一轮的 `placed` 里体现，
+                    // 这里不占的话，同一轮里多个线程都会被判到同一簇
+                    placed[target as usize] = placed[target as usize].saturating_add(1);
                     let line = format!(
                         "S7(影子): {}({}) 允许集合 → {}（负载 {}‰ → {}‰）",
                         entry.comm, tid, CLUSTER_NAME[target as usize], base, target_load
                     );
                     self.push_ring(line.clone());
                     diag::note_sched(line);
+                    if froze {
+                        self.frozen += 1;
+                        let f = format!(
+                            "S7(影子): {}({}) {} 秒内本会迁移 {} 次，已达上限（真开 S7 后该线程会被冻结）",
+                            entry.comm,
+                            tid,
+                            MOVE_WINDOW.as_secs(),
+                            MAX_MOVES_WINDOW
+                        );
+                        self.push_ring(f.clone());
+                        diag::note_sched(f);
+                    }
                 }
                 Action::Move { target, cpus } => {
                     // shadow 只把候选记进 would / 环形缓冲，绝不产出 Move；
@@ -1821,6 +1877,99 @@ mod tests {
         let mv = st.tick_at(&cfg, &cache, [-1, 600, 100], now);
         assert!(mv.is_empty(), "反悔冷却内不得迁回");
         assert_eq!(st.bounced, 1);
+    }
+
+    /// shadow 必须与 on 在同一条负载轨迹上得出同一组结论。
+    ///
+    /// 早先 shadow 只更新 `cur` 与 `last_move`，`last_from` 与窗口预算都不记：
+    /// 反悔冷却在影子里形同不存在，p → hp → p 的来回会被数成两次正常迁移。
+    /// 用户拿 `would` 判断「开 S7 会迁几次」时，拿到的是偏高的数
+    #[test]
+    fn shadow_agrees_with_on_on_the_same_trace() {
+        // 两份独立的缓存：on 那边要把真实落点同步回去，混用会被 shadow 看见
+        let (cfg, mut cache_on) = span_cache("shadow_trace_on");
+        let (_, cache_sh) = span_cache("shadow_trace_sh");
+        let mut on = state_for(&cache_on, SchedMode::On);
+        let mut shadow = state_for(&cache_sh, SchedMode::Shadow);
+        // 两条路径从同一处境出发：先落在 hp，`last_from` 才有意义。
+        // 从「从未迁移」开始的话，第一次迁移的出发簇是空的，反悔路径走不到
+        for st in [&mut on, &mut shadow] {
+            let th = st.threads.get_mut(&1001).unwrap();
+            th.own = true;
+            th.cur = Some(2);
+            th.applied = cache_on.tasks[&1001].cpus;
+        }
+        let t0 = Instant::now();
+        // 前 60 秒 p 更空（迁下去），之后反转成 hp 更空（想迁回来 = 反悔方向）
+        for i in 0..240u64 {
+            let now = t0 + Duration::from_secs(i);
+            let load = if i < 60 {
+                [-1, 100, 600]
+            } else {
+                [-1, 600, 100]
+            };
+            if let Some(m) = on.tick_at(&cfg, &cache_on, load, now).first() {
+                on.settle_at(m, AffinityOutcome::Set, None, now);
+                // 与 main.rs 同口径：把内核接受的集合写回缓存，
+                // 否则下一轮会被判成「规则重扫」把状态清空，每秒都迁一次
+                if let Some(e) = cache_on.tasks.get_mut(&1001) {
+                    e.cpus = m.cpus;
+                }
+            }
+            shadow.tick_at(&cfg, &cache_sh, load, now);
+        }
+        assert!(on.moved >= 2, "轨迹本身要能迁两次，断言才有意义");
+        assert!(on.bounced >= 1, "反悔方向必须被拦过，否则没测到目标");
+        assert_eq!(shadow.would, on.moved, "影子候选数必须等于真实迁移数");
+        assert_eq!(shadow.bounced, on.bounced, "反悔拦截次数必须一致");
+        assert_eq!(shadow.frozen, on.frozen, "冻结判定必须一致");
+    }
+
+    /// 影子迁移也要占配额：不占的话同一轮里多个线程都会被判进同一簇，
+    /// 而真开 S7 时第二个线程会被 quota 挡住
+    #[test]
+    fn shadow_moves_consume_cluster_quota() {
+        let cfg = cfg_with("shadow_quota", "com.test.game=p-core,hp-core\n");
+        let t = topo();
+        let mut cpus = CpuSet::new();
+        cpus.or(&t.p_core);
+        cpus.or(&t.hp_core);
+        let mut cache = cache_with("com.test.game", "Thread-7", cpus);
+        cache.tasks.insert(
+            1002,
+            crate::cache::TaskEntry {
+                pid: 100,
+                pkg: "com.test.game".into(),
+                want: cpus,
+                cpus,
+                cpuset_dir: String::new(),
+                is_thread_rule: false,
+                comm: "Thread-8".into(),
+                applied: true,
+                group: crate::cpuset::SysGroup::Unknown,
+                group_eff: None,
+                blocked: false,
+                source: crate::policy::PolicySource::UserRule,
+            },
+        );
+        let mut st = state_for(&cache, SchedMode::Shadow);
+        let now = Instant::now();
+        for _ in 0..4 {
+            for th in st.threads.values_mut() {
+                th.first_seen = now - Duration::from_secs(5);
+            }
+            let _ = st.tick_at(&cfg, &cache, [-1, 600, 50], now);
+        }
+        // hp 只有 1 核：影子迁走一个之后，第二个必须退到 p，而不是也去 hp
+        let landed: Vec<Option<u8>> = (1001..=1002)
+            .map(|tid| st.threads.get(&tid).and_then(|t| t.cur))
+            .collect();
+        assert_eq!(
+            landed.iter().filter(|c| **c == Some(2)).count(),
+            1,
+            "hp 配额为 1，影子模式也不能挤进两个：{:?}",
+            landed
+        );
     }
 
     /// 三次确认必须指向同一个簇：负载在 p 与 hp 之间交替时，
