@@ -669,6 +669,37 @@
       details.more[open] summary::after { transform: rotate(-135deg); }
       details.more .mb { padding: 0 var(--in) 14px; font-size: 13px; line-height: 1.7; color: var(--sub); }
 
+      /* 开关下的状态区：摘要那行本身就是标题，收起后状态照样看得到，
+         不会因为折叠就不知道现在开没开、几个应用在跑 */
+      details.st { margin-top: 10px; border-top: 1px solid var(--line2); }
+      details.st > summary {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 10px 2px;
+        list-style: none;
+        cursor: pointer;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: var(--sub);
+      }
+      details.st > summary::-webkit-details-marker { display: none; }
+      details.st > summary .t { flex: 1; min-width: 0; }
+      details.st > summary::after {
+        content: "";
+        flex: none;
+        width: 6px;
+        height: 6px;
+        margin: 6px 2px 0 0;
+        border-right: 1.6px solid var(--sub);
+        border-bottom: 1.6px solid var(--sub);
+        transform: rotate(45deg);
+        transition: transform 0.15s;
+      }
+      details.st[open] > summary::after { transform: rotate(-135deg); }
+      /* 状态区里第一块内容自己带分隔线，收起时只看摘要那条 */
+      details.st > summary + * { margin-top: 2px; }
+
       /* 高级设置：一条整行入口，展开后内容仍是同样的卡片 */
       details.adv > summary {
         display: flex;
@@ -930,10 +961,31 @@
       .trow { display: flex; flex-direction: column; gap: 10px; margin-bottom: 10px; padding: 12px; border-radius: 16px; background: var(--bg); }
       .trow .th { display: flex; align-items: center; gap: 8px; }
       .trow input { flex: 1; background: var(--card); }
+      /* RT / λ 徽章：文字写在按钮里，用户一眼知道点的是什么；
+         列表行、调度页状态行、应用编辑的线程行共用一套外观 */
+      .rtc { flex: none; min-width: 40px; min-height: 32px; padding: 0 9px; border-radius: 10px; background: var(--field); color: var(--sub); font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; text-align: center; }
+      .rtc.on { background: var(--rt); color: #fff; }
+      .rtc.lm.on { background: var(--accent); color: #fff; }
       .trow .rtc { flex: none; min-width: 44px; min-height: 38px; padding: 0 10px; border-radius: 12px; background: var(--card); color: var(--sub); font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; text-align: center; }
       .trow .rtc.on { background: var(--rt); color: #fff; }
+      /* 模型详情挪进调度页的折叠区后，行不再有卡片内边距可借，单独补回 */
+      #lm-body .lhead { padding: 12px var(--in) 2px; }
+      #lm-body .row .k { font-size: 13px; }
       .trow .sum { display: flex; align-items: center; gap: 8px; cursor: pointer; }
       .trow .sum .strip { flex: 1; }
+      /* 展开箭头：用边框画，跟折叠说明同一个形状；点一下转 180°，
+         不是「⌄」那种打字出来的字符——字符不会转，看着像装饰 */
+      .trow .sum .chev {
+        flex: none;
+        width: 7px;
+        height: 7px;
+        margin: 0 2px 3px 0;
+        border-right: 1.6px solid var(--sub);
+        border-bottom: 1.6px solid var(--sub);
+        transform: rotate(45deg);
+        transition: transform 0.15s;
+      }
+      .trow.open .sum .chev { margin-bottom: 0; margin-top: 3px; transform: rotate(-135deg); }
       .rtbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 2px 0 6px; font-size: 12.5px; }
       .rtbar .rtauto { display: flex; align-items: center; gap: 6px; margin-left: auto; min-height: 32px; font-size: 12.5px; color: var(--sub); }
       .rtbar .rtauto input { width: 18px; height: 18px; margin: 0; accent-color: var(--rt); }
@@ -1120,16 +1172,19 @@
                   <button data-rt="off">关闭</button><button data-rt="global">全部应用</button
                   ><button data-rt="per_app">按规则开启</button>
                 </div>
-                <div class="seg-note" id="rt-state">—</div>
+                <details class="st" id="rt-st" open>
+                  <summary><span class="t" id="rt-state">—</span></summary>
+                  <div id="rt-apps"></div>
+                </details>
                 <details class="more">
                   <summary>ⓘ 说明</summary>
                   <div class="mb">
                     给画面、音频、主循环这类关键线程更高的调度优先级（RR）。数量过多会互相抢占，建议每个应用 2
                     个以内。
-                    全部应用模式下所有命中规则的进程都会提升，适合单一大核机型；按规则开启时每个应用单独决定。
+                    全部应用模式下所有命中规则的进程都会提升，适合单一大核机型；按规则开启时，到规则页打开应用，
+                    先在「实时优先级（RT）」里开启，再逐个线程点「RT」。
                   </div>
                 </details>
-                <div id="rt-apps"></div>
                 <details class="more" id="rt-th-box">
                   <summary>当前 RT 线程（<span id="rt-th-n">0</span>）</summary>
                   <div class="rtth" id="rt-th"></div>
@@ -1141,12 +1196,14 @@
                   <button data-s7="off">关闭</button><button data-s7="shadow">观察</button
                   ><button data-s7="on">开启</button>
                 </div>
-                <div class="seg-note" id="s7-mean">—</div>
                 <div class="seg-note wtag" id="s7-tip" hidden>该机型核心层不足，不会生效</div>
-                <div class="kv" id="s7-kv"></div>
-                <div class="bars" id="s7-bars"></div>
-                <div class="chips" id="s7-skip"></div>
-                <div class="sub pt8" id="s7-last"></div>
+                <details class="st" id="s7-st" open>
+                  <summary><span class="t" id="s7-mean">—</span></summary>
+                  <div class="kv" id="s7-kv"></div>
+                  <div class="bars" id="s7-bars"></div>
+                  <div class="chips" id="s7-skip"></div>
+                  <div class="sub pt8" id="s7-last"></div>
+                </details>
                 <details class="more">
                   <summary>ⓘ 说明</summary>
                   <div class="mb">
@@ -1156,30 +1213,42 @@
                   </div>
                 </details>
               </div>
+              <div class="card pad" id="c-lambda">
+                <div class="h2 mt0">缓存亲和分核（λmod）</div>
+                <div class="seg" id="seg-lm">
+                  <button data-lm="off">关闭</button><button data-lm="global">全部应用</button
+                  ><button data-lm="per_app">按应用开启</button>
+                </div>
+                <details class="st" id="lm-st" open>
+                  <summary><span class="t" id="lm-state">—</span></summary>
+                  <div id="lm-apps"></div>
+                </details>
+                <details class="more" id="lm-model" open>
+                  <summary>模型详情<span class="sub" id="lm-model-n"></span></summary>
+                  <div class="lmb" id="lm-body"></div>
+                  <div class="mb">
+                    影子价格 λ 越高，说明该层越挤。分配是近 8 个窗口的指数平滑值（不是单窗快照），容量是该层核数占比；两者对齐即收敛。
+                    收敛后还要连续稳 3 轮才会真的改绑核，避免抖一窗就动一次。
+                    样本不足（前台退到后台、只剩几十条系统线程）时冻结 λ：分配显示「—」，误差只说明此刻偏了多少。
+                  </div>
+                </details>
+                <details class="more">
+                  <summary>ⓘ 说明</summary>
+                  <div class="mb">
+                    「λmod」是模型名（拉格朗日乘子），做的事是按缓存亲和力分核：常 miss 大 L2
+                    的线程留在能装下它的层，不常 miss 的让到小核。关闭时模型照算，只是不按建议改绑核。
+                    收敛、越界、角色、RT 与后台降档都会先否决它，实际改绑的线程数写在日志的「λmod 否决」里。
+                    模式与 RT 同构：全部应用时不需要逐个选；按应用开启时，到规则页打开应用，在「缓存亲和分核」里打开开关。
+                  </div>
+                </details>
+              </div>
               <details class="adv" id="adv">
                 <summary>
-                  高级设置<span class="sub">缓存分核 · 系统分组 · RT 参数</span
+                  高级设置<span class="sub">系统分组 · RT 时间片</span
                   ><span class="dirty" id="adv-badge" hidden>未保存</span>
                 </summary>
                 <div class="adv-note">
                   平时不用动。下面的开关与档位点了即时生效；填数字的项改完会出现「保存」。
-                </div>
-                <div class="card pad" id="c-lambda">
-                  <div class="h2 mt0">缓存亲和分核（λmod）</div>
-                  <div class="seg" id="seg-lm">
-                    <button data-lm="off">关闭</button><button data-lm="global">全部应用</button
-                    ><button data-lm="per_app">按应用开启</button>
-                  </div>
-                  <div class="seg-note" id="lm-state">—</div>
-                  <div id="lm-apps"></div>
-                  <details class="more">
-                    <summary>ⓘ 说明</summary>
-                    <div class="mb">
-                      「λmod」是模型名（拉格朗日乘子），做的事是按缓存亲和力分核：常 miss 大 L2
-                      的线程留在能装下它的层，不常 miss 的让到小核。关闭时模型照算、诊断面板照显示，只是不按建议改绑核。
-                      收敛、越界、角色、RT 与后台降档都会先否决它，实际改绑的线程数写在日志的「λmod 否决」里。
-                    </div>
-                  </details>
                 </div>
                 <div class="card" id="c-sg">
                   <div class="h2 ch3">系统分组</div>
@@ -1215,9 +1284,10 @@
                       </div>
                     </div>
                   </div>
-                  <div class="gi gip">
+                  <div class="gi gip" id="adv-rtmax-row">
                     <div class="lb">
-                      每应用 RT 上限<span class="dirty" id="v-rtmax-d" hidden>未保存</span>
+                      每应用 RT 上限<small>全部应用模式用，按规则开启时在应用里配</small
+                      ><span class="dirty" id="v-rtmax-d" hidden>未保存</span>
                     </div>
                     <div class="rt2">
                       <span class="step"
@@ -1263,18 +1333,6 @@
                   <span class="k">卡顿信号</span><span class="v sub" id="d-press">—</span>
                 </div>
                 <div id="d-jank"></div>
-              </div>
-              <div class="card" id="card-lambda" hidden>
-                <div class="row pb2">
-                  <span class="k">缓存亲和分核模型（λmod）</span><span class="v sub" id="l-state">—</span>
-                </div>
-                <div id="l-body"></div>
-                <div class="sub cfoot">
-                  影子价格 λ 越高，说明该层越挤。分配是近 8 个窗口的指数平滑值（不是单窗快照），容量是该层核数占比；两者对齐即收敛。
-                  收敛后还要连续稳 3 轮才会真的改绑核，避免抖一窗就动一次。
-                  样本不足（前台退到后台、只剩几十条系统线程）时冻结 λ：分配显示「—」，误差只说明此刻偏了多少。
-                  是否按它改绑核，由调度页的 λmod 模式决定：按应用开启时，只对勾选的应用生效。
-                </div>
               </div>
               <div class="card">
                 <div class="h2 ch tight">线程绑定状态</div>
@@ -2646,6 +2704,7 @@
         $("top-sub").textContent = modeShort(st.mode) + " · v" + (st.version || "?");
         if (S.tab === "over") renderOver();
         if (S.tab === "rules") renderRules();
+        if (S.tab === "sched") renderLambda(st.lambda);
       }
       function issues() {
         const st = S.status || {},
@@ -3002,7 +3061,6 @@
           );
           return;
         }
-        const scope = S.rules.rt_scope === "global";
         const shown = gs.slice(0, F.limit);
         const html = shown
           .map((g) => {
@@ -3015,8 +3073,8 @@
               q && !String(g.pkg).toLowerCase().includes(q)
                 ? (g.items.find((it) => String(it.thread || "").toLowerCase().includes(q)) || {}).thread || ""
                 : "";
-            /* 行内还有 RT 开关，所以整行不用 <button>，用 role=button + 键盘事件，
-               否则按钮套按钮，读屏会把两个控件读成一个 */
+            /* 行内不再放开关：RT 与 λmod 都收进应用编辑里，列表只做浏览，
+               一行一个包名 + 范围条，扫起来更快，也不会误触 */
             return (
               '<div class="rrow" data-pkg="' +
               esc(g.pkg) +
@@ -3025,18 +3083,7 @@
               pkgHTML(g.pkg) +
               (g.bl ? ' <span class="chip">黑名单</span>' : "") +
               (g.ex ? ' <span class="chip">不接管</span>' : "") +
-              "</span>" +
-              '<span class="sw"><button role="switch" aria-checked="' +
-              (g.rt ? "true" : "false") +
-              '" aria-label="' +
-              esc(g.pkg) +
-              ' 实时调度" data-kind="rt" data-rt="' +
-              esc(g.pkg) +
-              '"' +
-              (scope ? ' aria-disabled="true" data-dis="1"' : "") +
-              ' class="' +
-              (g.rt ? "on rt" : "") +
-              '"></button></span></div>' +
+              "</span></div>" +
               '<div class="l2"><span class="strip">' +
               stripHTML(set) +
               "</span>" +
@@ -3089,35 +3136,12 @@
           renderRules();
           return;
         }
-        const rt = e.target.closest("[data-rt]");
-        if (rt) {
-          e.stopPropagation();
-          if ((S.rules && S.rules.rt_scope) === "global") {
-            toast("当前为「全部应用」模式，请到调度页切换", { type: "err" });
-            return;
-          }
-          const pkg = rt.dataset.rt;
-          const want = !rt.classList.contains("on");
-          /* 先动界面再发请求：点一下要立刻有反馈，失败再回滚 */
-          setSw(rt, want);
-          try {
-            await api("/api/rt/toggle", { pkg: pkg, enabled: want });
-            toast(want ? "已开启 RT" : "已关闭 RT");
-            await loadRules();
-            kick("sched");
-          } catch (err) {
-            setSw(rt, !want);
-            toast(err.message, { type: "err" });
-          }
-          return;
-        }
         const row = e.target.closest("[data-pkg]");
         if (row) openApp(row.dataset.pkg);
       });
       /* 行本身可聚焦：键盘用 Enter/空格 打开编辑面板 */
       $("r-list").addEventListener("keydown", (e) => {
         if (e.key !== "Enter" && e.key !== " ") return;
-        if (e.target.closest("[data-rt]")) return;
         const row = e.target.closest("[data-pkg]");
         if (!row) return;
         e.preventDefault();
@@ -3160,6 +3184,21 @@
           rtAuto: !!(rta && rta.mode === "auto"),
           rtMax: rta ? num(rta.max) : num((S.rt && S.rt.default_max) || 2),
           rtHad: !!(rta && rta.enabled),
+          /* 应用级 RT / λmod 开关只在对应模式为「按应用」时才有意义，
+             模式不对就整块不显示，避免改了半天的值根本不生效 */
+          rtShow: (S.rules && S.rules.rt_scope) === "per_app",
+          rtOn: (S.rules && S.rules.rt_scope) === "per_app" && !!(rta && rta.enabled),
+          lmShow: ((S.cfg && S.cfg.lambda && S.cfg.lambda.mode) || "off") === "per_app",
+          lmHad: !!(
+            S.cfg &&
+            S.cfg.lambda &&
+            (S.cfg.lambda.apps || []).some((a) => a.pkg === pkg && a.enabled)
+          ),
+          lmOn: !!(
+            S.cfg &&
+            S.cfg.lambda &&
+            (S.cfg.lambda.apps || []).some((a) => a.pkg === pkg && a.enabled)
+          ),
         };
         const body = document.createElement("div");
         body.innerHTML =
@@ -3167,14 +3206,26 @@
           '<div class="sg-wrap"><input class="pk-in mono" id="e-pkg" spellcheck="false" autocomplete="off" placeholder="com.example.app"></div>' +
           '<div class="h2">包级默认<small class="sub fw400"> · 可选，全部线程</small></div>' +
           '<div id="e-pkgpick"></div>' +
+          (edit.rtShow
+            ? '<div class="h2">实时优先级（RT）<small class="sub fw400"> · 按规则开启</small></div>' +
+              '<div class="gi gip bt0"><div class="lb">为这个应用提升关键线程' +
+              '<small>开启后可在线程行点「RT」。关掉会同时清掉该应用的 RT 配置。</small></div>' +
+              '<div class="rt2"><span class="sw"><button id="e-rton" role="switch" aria-checked="false" aria-label="为这个应用开启实时优先级"></button></span></div></div>'
+            : "") +
+          (edit.lmShow
+            ? '<div class="h2">缓存亲和分核（λmod）<small class="sub fw400"> · 按应用开启</small></div>' +
+              '<div class="gi gip bt0"><div class="lb">按模型建议改绑核' +
+              '<small>只影响这个应用。模型收敛且连续稳定后才动。</small></div>' +
+              '<div class="rt2"><span class="sw"><button id="e-lmon" role="switch" aria-checked="false" aria-label="为这个应用开启 λmod"></button></span></div></div>'
+            : "") +
           '<div class="h2">线程规则<span class="sub fw400" id="e-nt"></span></div>' +
-          '<div class="rtbar">' +
+          '<div class="rtbar" id="e-rtbar">' +
           '<span class="sub">RT 上限</span>' +
           '<span class="step"><button type="button" data-rtadj="-1" aria-label="减少 RT 上限">−</button>' +
           '<input class="w36" id="e-rtmax" inputmode="numeric" aria-label="RT 上限"><button type="button" data-rtadj="1" aria-label="增加 RT 上限">＋</button></span>' +
           '<label class="rtauto"><input type="checkbox" id="e-rtauto">自动选择关键线程</label>' +
           "</div>" +
-          '<div class="sub rtnote">点线程右侧的「RT」即可提升到实时优先级，保存后生效；勾选「自动」则交给模块挑关键线程。</div>' +
+          '<div class="sub rtnote" id="e-rtnote">点线程右侧的「RT」即可提升到实时优先级，保存后生效；勾选「自动」则交给模块挑关键线程。</div>' +
           '<div class="col8" id="e-rows"></div>' +
           '<div class="sp8"></div>' +
           '<button class="addline" id="e-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>添加线程规则</button>';
@@ -3207,19 +3258,29 @@
               sheetDirty = true;
             });
             $("e-pkgpick").appendChild(edit.pkgPicker.el);
-            /* RT 的两个应用级参数也在这张表里配完，调度页只做状态展示 */
+            /* RT 的应用级参数也在这张表里配完，调度页只做状态展示 */
             const mx = $("e-rtmax");
             mx.value = String(Math.max(1, Math.min(8, num(edit.rtMax) || 2)));
-            mx.oninput = () => {
-              edit.rtMax = Math.max(1, Math.min(8, num(mx.value) || 2));
+            /* 上限决定能点几个线程：调低时把超出的取消掉，否则界面上亮着
+               4 个而配置只允许 2 个，保存后必然对不上 */
+            const applyMax = (v) => {
+              edit.rtMax = v;
               sheetDirty = true;
+              const on = edit.rows.filter((r) => r.rt);
+              if (on.length > v) {
+                on.slice(v).forEach((r) => {
+                  r.rt = false;
+                });
+                renderEditRows();
+                toast("RT 上限为 " + v + "，已取消多出的 " + (on.length - v) + " 个线程", { ms: 4e3 });
+              }
             };
+            mx.oninput = () => applyMax(Math.max(1, Math.min(8, num(mx.value) || 2)));
             body.querySelectorAll("[data-rtadj]").forEach((b) => {
               b.onclick = () => {
                 const v = Math.max(1, Math.min(8, (num(mx.value) || 2) + +b.dataset.rtadj));
                 mx.value = String(v);
-                edit.rtMax = v;
-                sheetDirty = true;
+                applyMax(v);
               };
             });
             const auto = $("e-rtauto");
@@ -3236,6 +3297,40 @@
               }
               sheetDirty = true;
             };
+            /* 应用级 RT 开关：没开时线程行不出现「RT」，先开再选，
+               路径只有一条，也不会出现「勾了线程但应用 RT 是关的」这种半成品 */
+            const rton = $("e-rton");
+            const syncRt = () => {
+              if (rton) {
+                rton.classList.toggle("on", !!edit.rtOn);
+                rton.setAttribute("aria-checked", edit.rtOn ? "true" : "false");
+              }
+              const bar = $("e-rtbar"),
+                note = $("e-rtnote");
+              if (bar) bar.hidden = !edit.rtShow || !edit.rtOn;
+              if (note) note.hidden = !edit.rtShow || !edit.rtOn;
+            };
+            if (rton)
+              rton.onclick = () => {
+                edit.rtOn = !edit.rtOn;
+                sheetDirty = true;
+                syncRt();
+                renderEditRows();
+              };
+            syncRt();
+            const lmon = $("e-lmon");
+            if (lmon) {
+              const syncLm = () => {
+                lmon.classList.toggle("on", !!edit.lmOn);
+                lmon.setAttribute("aria-checked", edit.lmOn ? "true" : "false");
+              };
+              lmon.onclick = () => {
+                edit.lmOn = !edit.lmOn;
+                sheetDirty = true;
+                syncLm();
+              };
+              syncLm();
+            }
             renderEditRows();
             $("e-add").onclick = () => {
               edit.rows.push({ thread: "", spec: "", picker: null, open: true, rt: false });
@@ -3264,7 +3359,9 @@
             (r.rt ? "true" : "false") +
             '" aria-label="' +
             esc(r.thread || "该线程") +
-            ' 实时优先级" title="提升到实时优先级">RT</button><button class="icon danger" aria-label="删除">' +
+            ' 实时优先级" title="提升到实时优先级"' +
+            (edit.rtOn ? "" : " hidden") +
+            ">RT</button><button class=\"icon danger\" aria-label=\"删除\">" +
             ICO_DEL +
             "</button></div>" +
             '<div class="sum" role="button" tabindex="0"><span class="strip">' +
@@ -3272,7 +3369,7 @@
             "</span>" +
             '<span class="sub mono">' +
             (r.spec ? esc(r.spec) : "未设置") +
-            '</span><span class="sub">⌄</span></div>' +
+            '</span><span class="chev" aria-hidden="true"></span></div>' +
             '<div class="pkbox"></div>';
           const inp = el.querySelector("input");
           const boxEl = el.querySelector(".pkbox");
@@ -3292,6 +3389,7 @@
             boxEl.appendChild(r.picker.el);
           }
           boxEl.hidden = !r.open;
+          el.classList.toggle("open", !!r.open);
           inp.addEventListener("input", () => {
             r.thread = inp.value;
             inp.classList.remove("bad");
@@ -3312,11 +3410,25 @@
             }
             r.open = boxEl.hidden;
             boxEl.hidden = !r.open;
+            el.classList.toggle("open", r.open);
           };
-          el.querySelector(".sum").onclick = toggle;
+          /* 摘要行是 role=button，键盘也该能展开——只有 onclick 的话读屏用户点不开 */
+          const sumEl = el.querySelector(".sum");
+          sumEl.onclick = toggle;
+          sumEl.onkeydown = (e) => {
+            if (e.key !== "Enter" && e.key !== " ") return;
+            e.preventDefault();
+            toggle();
+          };
           const rtc = el.querySelector(".rtc");
           if (rtc)
             rtc.onclick = () => {
+              /* 上限是硬约束：点第 N+1 个直接拒绝，别让保存时才发现超了 */
+              if (!r.rt) {
+                const n = edit.rows.filter((x) => x.rt).length;
+                if (n >= edit.rtMax)
+                  return toast("RT 上限是 " + edit.rtMax + "，先调高上限或取消其它线程", { type: "err" });
+              }
               r.rt = !r.rt;
               rtc.classList.toggle("on", r.rt);
               rtc.setAttribute("aria-checked", r.rt ? "true" : "false");
@@ -3399,21 +3511,29 @@
             if (edit.hadPkg && !cur.has("")) await api("/api/rule/del", { pkg: pkg, thread: "" });
           }
           /* 规则写完后同步 RT：勾了线程就按名点名，勾了「自动」就交给模块，
-             两者都没有则把该应用的 RT 关掉。失败不回滚规则——规则已经写进
-             去了，回滚只会让用户重填一遍 */
-          const rtNames = [
-            ...new Set(
-              edit.rows
-                .filter((r) => r.rt)
-                .map((r) => String(r.thread || "").trim())
-                .filter(Boolean),
-            ),
-          ];
-          const prevRt = rtApp(pkg);
+             应用级开关关着则把该应用的 RT 配置清掉。失败不回滚规则——规则已经
+             写进去了，回滚只会让用户重填一遍 */
+          const rtNames = edit.rtOn
+            ? [
+                ...new Set(
+                  edit.rows
+                    .filter((r) => r.rt)
+                    .map((r) => String(r.thread || "").trim())
+                    .filter(Boolean),
+                ),
+              ]
+            : [];
           let rtBody = null;
-          if (edit.rtAuto) rtBody = { enabled: true, mode: "auto", patterns: [] };
-          else if (rtNames.length) rtBody = { enabled: true, mode: "names", patterns: rtNames };
-          else if (prevRt) rtBody = { enabled: false, mode: prevRt.mode, patterns: prevRt.patterns || [] };
+          if (edit.rtShow) {
+            if (edit.rtOn) {
+              rtBody =
+                edit.rtAuto || !rtNames.length
+                  ? { enabled: true, mode: "auto", patterns: [] }
+                  : { enabled: true, mode: "names", patterns: rtNames };
+            } else if (edit.rtHad) {
+              rtBody = { enabled: false, mode: "auto", patterns: [] };
+            }
+          }
           if (rtBody) {
             try {
               await api("/api/rt/app", {
@@ -3424,6 +3544,16 @@
               await loadRt(true).catch(() => {});
             } catch (e) {
               toast("规则已保存，RT 配置未生效：" + e.message, { type: "err", ms: 6e3 });
+            }
+          }
+          /* λmod 只有「按应用开启」模式才有名单可写；模式不对时后端会 409，
+             所以这里先按模式挡一道 */
+          if (edit.lmShow && edit.lmOn !== edit.lmHad) {
+            try {
+              await api("/api/lambda/app", { pkg: pkg, enabled: edit.lmOn });
+              await loadCfg(true).catch(() => {});
+            } catch (e) {
+              toast("规则已保存，λmod 未生效：" + e.message, { type: "err", ms: 6e3 });
             }
           }
           sheetDirty = false;
@@ -3592,13 +3722,6 @@
       async function loadRt(quiet) {
         try {
           S.rt = await api("/api/rt");
-          /* 草稿只在「确实改过」时保留：规则页刚改完 RT、或服务端被别处
-             写过，旧草稿会让调度页一直显示「未保存」。正在输入的那条是脏的，
-             不会被这里抹掉 */
-          for (const k of Object.keys(RTD)) {
-            const a = ((S.rt && S.rt.apps) || []).find((x) => x.pkg === k);
-            if (!a || !rtDirty(a)) delete RTD[k];
-          }
           if (S.tab === "sched") renderSched();
           return S.rt;
         } catch (e) {
@@ -3610,12 +3733,14 @@
         renderRt();
         renderS7();
         renderLambdaApps();
+        /* 模型详情跟 status 同源，切过来先用手上这份渲染，下一轮轮询补新的 */
+        renderLambda(S.status && S.status.lambda);
         renderSg();
       }
 
       /* λmod 与 RT 同构（off / global / per_app），但没有匹配方式与上限：
-         用户只需要决定「这个包允许按建议改绑核吗」。
-         名单在 off 模式下也允许先配好，切到按应用时立即生效 */
+         用户只需要决定「这个包允许按建议改绑核吗」。名单由规则页的「λ」按钮维护，
+         这一页只列已经开着的，点一下即可关掉 */
       function renderLambdaApps() {
         const c = S.cfg;
         if (!c) return;
@@ -3623,22 +3748,21 @@
         document
           .querySelectorAll("#seg-lm button")
           .forEach((b) => b.classList.toggle("on", b.dataset.lm === L.mode));
-        const on = (L.apps || []).filter((a) => a.enabled).length;
+        const list = (L.apps || []).filter((a) => a.enabled);
         $("lm-state").textContent =
           {
             off: "关闭：只计算建议，不改绑核",
             global: "全部应用：所有受管应用都按建议改绑核",
-            per_app: on ? "按应用开启：" + on + " 个应用生效" : "按应用开启：还没有应用勾选",
+            per_app: list.length ? "按应用开启：" + list.length + " 个应用生效" : "按应用开启：还没有应用开启",
           }[L.mode] || "—";
         if (L.mode !== "per_app") {
           mount($("lm-apps"), "", "hidden");
           return;
         }
-        const list = L.apps || [];
         if (!list.length) {
           mount(
             $("lm-apps"),
-            '<div class="sub ph">还没有受管应用。先在规则页添加应用，再回来勾选。</div>',
+            '<div class="sub ph">还没有应用开启 λmod。到规则页打开应用，在「缓存亲和分核」里开启。</div>',
             "0",
           );
           return;
@@ -3650,15 +3774,12 @@
               esc(a.pkg) +
               '"><div class="m"><span class="pk mono">' +
               esc(a.pkg) +
-              '</span><span class="sw"><button role="switch" aria-checked="' +
-              (a.enabled ? "true" : "false") +
-              '" aria-label="' +
+              '</span><span class="chip">已开启</span>' +
+              '<button class="rtc on" aria-pressed="true" aria-label="' +
               esc(a.pkg) +
-              ' λmod" data-lmon="' +
+              ' λmod 已开启，点击关闭" data-lmon="' +
               esc(a.pkg) +
-              '" class="' +
-              (a.enabled ? "on" : "") +
-              '"></button></span></div></div>',
+              '">λ</button></div></div>',
           )
           .join("");
         mount($("lm-apps"), html, html);
@@ -3725,39 +3846,36 @@
           document
             .querySelectorAll("#seg-unm button")
             .forEach((b) => b.classList.toggle("on", b.dataset.u === c.unmatched));
+          /* 上限只在「全部应用」下有意义：按规则开启时每个应用各自一份，
+             这个全局值改了不起作用，藏起来免得两处数字打架 */
+          $("adv-rtmax-row").hidden = !(d && d.mode === "global");
           setVal($("v-rtmax"), c.rt_max);
           setVal($("v-rtts"), c.rt_timeslice);
           syncAdv();
         }
       }
-      /* RT 行的参数（上限 / 匹配方式 / 线程名）当小表单处理：改动只落在本地草稿，
-         点「保存」才写配置。展开、刷新、失败回滚都会整体重绘，所以草稿单独存一份 */
-      const RTD = {};
-      function parseNames(v) {
-        return v.trim() ? v.trim().split(/[,，\s]+/).filter(Boolean) : [];
-      }
+      /* 应用级 RT 参数一律在规则页的应用编辑里改，调度页只读；
+         这里只留一个按包名取当前配置的小工具 */
       function rtApp(pkg) {
         return ((S.rt && S.rt.apps) || []).find((x) => x.pkg === pkg);
       }
-      function rtDraft(a) {
-        if (!RTD[a.pkg])
-          RTD[a.pkg] = { max: num(a.max), mode: a.mode || "auto", names: (a.patterns || []).join(",") };
-        return RTD[a.pkg];
-      }
-      function rtDirty(a) {
-        const d = rtDraft(a);
-        return (
-          num(d.max) !== num(a.max) ||
-          (d.mode || "auto") !== (a.mode || "auto") ||
-          parseNames(d.names).join("\n") !== (a.patterns || []).join("\n")
-        );
-      }
       function renderRtApps(d) {
-        const list = d.apps || [];
+        const mode = d.mode || "off";
+        if (mode !== "per_app") {
+          mount(
+            $("rt-apps"),
+            mode === "global"
+              ? '<div class="sub ph">全部应用：命中规则的关键线程都会提升，不用逐个应用设置。</div>'
+              : "",
+            mode,
+          );
+          return;
+        }
+        const list = (d.apps || []).filter((a) => a.enabled);
         if (!list.length) {
           mount(
             $("rt-apps"),
-            '<div class="sub ph">还没有应用启用 RT。到规则页打开某个应用，在要提升的线程右侧点「RT」。</div>',
+            '<div class="sub ph">还没有应用开启 RT。到规则页打开应用，在「实时优先级」里开启。</div>',
             "0",
           );
           return;
@@ -3765,8 +3883,8 @@
         const html = list
           .map((a) => {
             const open = RTX.has(a.pkg);
-            /* 展开区只放状态：默认一行一个应用，5 个应用就会把首屏占满，
-               后面的动态调度要滚两屏才看得到 */
+            /* 这一页只做状态：开没开、什么模式、上限多少。参数全在规则页的
+               应用编辑里改，这里点「RT」只是关掉，避免两处数字打架 */
             return (
               '<div class="rtrow" data-rtp="' +
               esc(a.pkg) +
@@ -3779,22 +3897,11 @@
               '<span class="chip">' +
               (a.mode === "auto" ? "自动" : "点名 " + (a.patterns || []).length) +
               "</span>" +
-              '<span class="sw"><button role="switch" aria-checked="' +
-              (a.enabled ? "true" : "false") +
-              '" aria-label="' +
+              '<button class="rtc on" aria-pressed="true" aria-label="' +
               esc(a.pkg) +
-              ' 实时调度" data-kind="rt" data-rton="' +
+              ' 实时优先级已开启，点击关闭" data-rton="' +
               esc(a.pkg) +
-              '" class="' +
-              (a.enabled ? "on rt" : "") +
-              '"></button></span>' +
-              '<button class="icon danger" data-rtd="' +
-              esc(a.pkg) +
-              '" aria-label="删除">' +
-              ICO_DEL +
-              "</button></div>" +
-              /* 这一页只看状态：上限、点名、自动都在规则页的应用编辑里配，
-                 两处都能改迟早出现「这页显示 2、那页写着 3」 */
+              '">RT</button></div>' +
               (open
                 ? '<div class="sub2 gap6"><span class="sub">上限</span><span class="mono">' +
                   num(a.max) +
@@ -3815,14 +3922,15 @@
       }
       /* quiet：静默写入（连点、后台纠偏），只在失败时报错 */
       async function putRt(pkg, patch, quiet) {
-        const a = ((S.rt && S.rt.apps) || []).find((x) => x.pkg === pkg);
-        if (!a && !patch.delete) return;
+        /* 关闭后的条目会被后端收回，面板不再列出它；再想打开时从默认值重建，
+           不能因为「当前列表里找不到」就把这次点击吞掉 */
+        const a = rtApp(pkg) || { enabled: false, mode: "auto", patterns: [], max: 2 };
         const body = {
           pkg: pkg,
-          enabled: a ? a.enabled : false,
-          mode: a ? a.mode : "auto",
-          patterns: (a && a.patterns) || [],
-          max: a ? a.max : 2,
+          enabled: a.enabled,
+          mode: a.mode,
+          patterns: a.patterns || [],
+          max: a.max,
           ...patch,
         };
         try {
@@ -3839,15 +3947,13 @@
       }
       $("rt-apps").addEventListener("click", (e) => {
         const on = e.target.closest("[data-rton]"),
-          del = e.target.closest("[data-rtd]"),
           go = e.target.closest("[data-rtgo]");
         if (on) {
           const pkg = on.dataset.rton;
-          const want = !on.classList.contains("on");
-          setSw(on, want);
-          return putRt(pkg, { enabled: want });
+          on.classList.remove("on");
+          on.setAttribute("aria-pressed", "false");
+          return putRt(pkg, { enabled: false });
         }
-        if (del) return putRt(del.dataset.rtd, { delete: true });
         /* 上限、点名、自动都在规则页的应用编辑里，这一步只是跳过去 */
         if (go) {
           switchTab("rules");
@@ -3881,12 +3987,11 @@
         const b = e.target.closest("[data-lmon]");
         if (!b) return;
         const pkg = b.dataset.lmon;
-        // 先算意图再改 class：setSw 会把 on 翻过去，之后读 class 得到的
-        // 恰好是相反值，两个包连着点时就会一个开一个关
-        const want = !b.classList.contains("on");
-        setSw(b, want);
+        /* 列表只列开着的行，点一下就是关；先落界面再发请求，失败回滚 */
+        b.classList.remove("on");
+        b.setAttribute("aria-pressed", "false");
         try {
-          await api("/api/lambda/app", { pkg: pkg, enabled: want });
+          await api("/api/lambda/app", { pkg: pkg, enabled: false });
           await loadCfg(true);
           renderLambdaApps();
         } catch (err) {
@@ -4126,6 +4231,8 @@
         await getDiag(true);
         renderDiag();
       });
+      /* 调度页的 λmod 模型详情跟着 status 走（2 秒一次，见 refreshStatus），
+         不必为了它单独拉一次完整诊断 */
       /* 失败明细的时间：相对时间比绝对时间更容易判断「是不是刚才那次」 */
       const agoTxt = (s) =>
         s < 5
@@ -4259,7 +4366,6 @@
             : '<div class="sub pj">没有渲染线程就绪等待超过 4 ms</div>',
           JSON.stringify(jank),
         );
-        renderLambda(d.pmu && d.pmu.lambda);
         renderThreads();
         const ev = d.events || [];
         const box = $("d-ev");
@@ -4268,14 +4374,30 @@
         if (box.textContent !== evTxt) box.textContent = evTxt;
         if ($("d-autosc").checked) box.scrollTop = box.scrollHeight;
       }
-      /* λmod 面板：模型有输出（至少两层、有活跃线程）时才显示 */
+      /* λmod 模型详情：从诊断页挪到调度页的 λmod 卡里，和开关放在一起。
+         面板常驻——按「有没有数据」整块显示/隐藏，用户看到的就是一块时有时无的
+         区域，分不清是没配好还是没采样。没数据时把卡在哪一步写出来。
+         数据来自 /api/status 的 lambda 字段（2 秒一次），不再为这一块拉完整诊断 */
       function renderLambda(l) {
-        const card = $("card-lambda");
-        if (!card) return;
-        const ok = l && Array.isArray(l.tiers) && l.tiers.length > 1;
-        card.hidden = !ok;
-        if (!ok) return;
-        $("l-state").textContent = (l.state || "—") + (num(l.threads) ? " · " + num(l.threads) + " 线程" : "");
+        const box = $("lm-model");
+        if (!box) return;
+        box.hidden = false;
+        const tiers = l && Array.isArray(l.tiers) ? l.tiers : [];
+        if (!tiers.length) {
+          $("lm-model-n").textContent = l && l.state ? " · " + l.state : "";
+          mount(
+            $("lm-body"),
+            '<div class="sub ph">' +
+              (l
+                ? "模型这一窗口没有分层结果（" + esc(l.state || "未知") + "）。前台有受管线程在跑时会自动出现。"
+                : "还没有模型快照：模块刚启动，或这一窗口没采样到线程。") +
+              "</div>",
+            JSON.stringify(l || null),
+          );
+          return;
+        }
+        $("lm-model-n").textContent =
+          " · " + (l.state || "—") + (num(l.threads) ? " · " + num(l.threads) + " 线程" : "");
         const pct = (v) => Math.round(num(v));
         const small = l.state === "样本不足";
         const rows = l.tiers
@@ -4286,33 +4408,42 @@
               '</span><span class="v sub mono">λ ' +
               num((l.lambda || [])[i]).toFixed(2) +
               " · 分配 " +
-              (small ? "—" : pct((l.share || [])[i]) + "%") +
+              (small || tiers.length < 2 ? "—" : pct((l.share || [])[i]) + "%") +
               " → 容量 " +
               pct(t.rho) +
               "%</span></div>",
           )
           .join("");
-        const tail = small
-          ? '<div class="row"><span class="k">本轮</span><span class="v sub">样本太少，模型未更新（误差 ' +
-            num(l.err).toFixed(1) +
-            "%）· 前台回来会自动恢复</span></div>"
-          : l.state === "已收敛"
-            ? '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
-              num(l.err).toFixed(1) +
-              "%（采纳线 8%）· 连续稳定 " +
-              num(l.stable) +
-              " 轮，已可被采纳 · 已迭代 " +
-              num(l.rounds) +
-              " 轮</span></div>"
-            : '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
-              num(l.err).toFixed(1) +
-              "% · " +
-              (num(l.err) <= 8
-                ? "已进采纳线，连续稳定 " + num(l.stable) + "/3 轮后才改绑核"
-                : "高于采纳线 8%，本轮不改绑核") +
-              " · 已迭代 " +
-              num(l.rounds) +
-              " 轮</span></div>";
+        /* 只有一层核心时谈不上层间分配：别拿 0% 份额和「已进采纳线」糊过去，
+           那是「没得算」，不是「算得很好」 */
+        const tail =
+          tiers.length < 2
+            ? '<div class="row"><span class="k">本轮</span><span class="v sub">' +
+              (l.state === "层数不足"
+                ? "核心只分成一层，没有层间可分配；换成多簇机型才会出结果"
+                : esc(l.state || "模型未就绪") + "：这一轮没有可分配的分层") +
+              "</span></div>"
+            : small
+              ? '<div class="row"><span class="k">本轮</span><span class="v sub">样本太少，模型未更新（误差 ' +
+                num(l.err).toFixed(1) +
+                "%）· 前台回来会自动恢复</span></div>"
+              : l.state === "已收敛"
+                ? '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
+                  num(l.err).toFixed(1) +
+                  "%（采纳线 8%）· 连续稳定 " +
+                  num(l.stable) +
+                  " 轮，已可被采纳 · 已迭代 " +
+                  num(l.rounds) +
+                  " 轮</span></div>"
+                : '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
+                  num(l.err).toFixed(1) +
+                  "% · " +
+                  (num(l.err) <= 8
+                    ? "已进采纳线，连续稳定 " + num(l.stable) + "/3 轮后才改绑核"
+                    : "高于采纳线 8%，本轮不改绑核") +
+                  " · 已迭代 " +
+                  num(l.rounds) +
+                  " 轮</span></div>";
         const picks = (l.picks || [])
           .slice(0, 5)
           .map(
@@ -4327,7 +4458,7 @@
           )
           .join("");
         mount(
-          $("l-body"),
+          $("lm-body"),
           rows +
             tail +
             // 冻结窗口的 picks 与分配同源，一样不可信；后端已经清空，这里再挡一次

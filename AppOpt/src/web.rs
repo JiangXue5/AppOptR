@@ -26,7 +26,7 @@ use crate::ebpf_mode::ebpf_probe;
 use crate::rt;
 use crate::rule_edit::{
     BehaviorKey, RuleEdit, adv_configure, behavior_set, lambda_app_set, lambda_set, rt_app_set,
-    rt_configure, rt_toggle, rule_delete, rule_delete_pkg, rule_rename, rule_upsert, sched_set,
+    rt_configure, rule_delete, rule_delete_pkg, rule_rename, rule_upsert, sched_set,
 };
 use crate::sched::SCHED_SNAPSHOT;
 use crate::{EBPF_GAVE_UP, MAX_PKG_LEN, MAX_THREAD_LEN, lock_ignore_poison};
@@ -571,7 +571,6 @@ fn dispatch(out: &mut TcpStream, req: &Request) {
         ("POST", "/api/config") => config_set_api(req),
         ("POST", "/api/rt") => rt_api(req),
         ("POST", "/api/rt/app") => rt_app_api(req),
-        ("POST", "/api/rt/toggle") => rt_toggle_api(req),
         ("POST", "/api/lambda") => lambda_api(req),
         ("POST", "/api/lambda/app") => lambda_app_api(req),
         ("POST", "/api/sched") => sched_api(req),
@@ -629,6 +628,36 @@ fn spec_name(cpus: &CpuSet, topo: &CpuTopology) -> String {
     cpus.to_range_string()
 }
 
+/// λmod 快照。调度页的模型详情每 2 秒取一次（挂在 status 上，见 `status_json`），
+/// 副本报告也用它，两处必须是同一份字段，所以抽一个函数。
+fn lambda_json() -> serde_json::Value {
+    let Some(l) = crate::pmu_lambda::snapshot() else {
+        return serde_json::Value::Null;
+    };
+    json!({
+        "state": l.state,
+        "tiers": l.tiers.iter().map(|t| json!({
+            "cpus": t.cpus.to_range_string(),
+            "rho": (t.rho * 1000.0).round() / 10.0,
+            "l2_kb": t.l2_kb.round(),
+        })).collect::<Vec<_>>(),
+        "lambda": l.lambda.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>(),
+        "share": l.share.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>(),
+        "cap_share": l.cap_share.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>(),
+        "err": (l.err * 1000.0).round() / 10.0,
+        "rounds": l.rounds,
+        "stable": l.stable,
+        "threads": l.threads,
+        "picks": l.picks.iter().map(|(comm, tid, tier, p)| json!({
+            "comm": comm,
+            "tid": tid,
+            "tier": tier,
+            "p": (p * 1000.0).round() / 10.0,
+        })).collect::<Vec<_>>(),
+        "line": l.log_text(),
+    })
+}
+
 fn status_json() -> String {
     let stats = lock_ignore_poison(&WEB_STATS).clone();
     let cfg = current_cfg();
@@ -671,6 +700,8 @@ fn status_json() -> String {
         "topo_degraded": topo.is_some_and(|t| t.topo_degraded),
         // 三簇实时占用，前端拿它画核带；-1 表示还没测出来
         "load": s.load,
+        // λmod 模型详情：挂在 status 上，调度页不用为了它单独拉一次完整诊断
+        "lambda": lambda_json(),
     })
     .to_string()
 }
@@ -1333,28 +1364,7 @@ fn diag_json() -> String {
             })),
             // λmod：每层的影子价格与落层建议。同样只算不执行，
             // `share` 与 `rho` 都按「线程数占比」计，`cap_share` 才是算力加权
-            "lambda": crate::pmu_lambda::snapshot().map(|l| json!({
-                "state": l.state,
-                "tiers": l.tiers.iter().map(|t| json!({
-                    "cpus": t.cpus.to_range_string(),
-                    "rho": (t.rho * 1000.0).round() / 10.0,
-                    "l2_kb": t.l2_kb.round(),
-                })).collect::<Vec<_>>(),
-                "lambda": l.lambda.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>(),
-                "share": l.share.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>(),
-                "cap_share": l.cap_share.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>(),
-                "err": (l.err * 1000.0).round() / 10.0,
-                "rounds": l.rounds,
-                "stable": l.stable,
-                "threads": l.threads,
-                "picks": l.picks.iter().map(|(comm, tid, tier, p)| json!({
-                    "comm": comm,
-                    "tid": tid,
-                    "tier": tier,
-                    "p": (p * 1000.0).round() / 10.0,
-                })).collect::<Vec<_>>(),
-                "line": l.log_text(),
-            })),
+            "lambda": lambda_json(),
         },
         "events": d.events,
     })
@@ -1394,6 +1404,12 @@ fn rt_json() -> String {
         pkgs.sort();
         for p in pkgs {
             let a = &c.rt.apps[p];
+            // 关掉的条目不再列出：面板上「关掉」就该消失，而不是留一行灰开关
+            // 等用户自己去调度页删。配置文件里的 `off` 行仍然保留，
+            // 重新打开时能恢复原来的模式与上限
+            if !a.enabled {
+                continue;
+            }
             let (m, pat) = rt_match_parts(&a.mode);
             apps.push(json!({
                 "pkg": p,
@@ -1585,43 +1601,6 @@ fn lambda_app_api(req: &Request) -> (u16, String) {
         RuleEdit::Ok => {
             config_reload_now();
             (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
-}
-
-/// 规则页的「一键 RT」：只传包名与开关，参数取缺省（auto / 2 线程 / 3 ms）。
-/// 设置页不再暴露细项，需要手工调参时直接改配置文件
-fn rt_toggle_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
-    };
-    let Some(pkg) = v["pkg"].as_str().map(str::trim) else {
-        return err_json(400, "缺少 pkg 字段");
-    };
-    if !token_ok(pkg, MAX_PKG_LEN) || pkg.chars().any(char::is_whitespace) {
-        return err_json(400, "包名含有非法字符");
-    }
-    let enabled = v["enabled"].as_bool().unwrap_or(true);
-
-    // global 模式下所有应用都在 RT，单个包的开关没有意义，
-    // 直接改写成 per_app 会静默改变其它应用的行为，因此要求先显式切模式
-    if current_cfg().is_some_and(|c| c.rt.scope == RtScope::Global) {
-        return err_json(
-            409,
-            "当前为「全部应用」模式，请先在设置中切到「按规则开启」",
-        );
-    }
-
-    let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match rt_toggle(&file, pkg, enabled) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (
-                200,
-                json!({ "ok": true, "pkg": pkg, "enabled": enabled }).to_string(),
-            )
         }
         RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
         _ => err_json(500, "配置文件写入失败"),
