@@ -88,7 +88,11 @@ impl RtState {
             return;
         }
         let mut drop: Vec<i32> = Vec::new();
-        let mut quota: HashMap<(i32, String), Vec<i32>> = HashMap::new();
+        // 同应用同名只留一条（与 `note` 同口径）。保留 tid 最小的：进程创建
+        // 的第一个线程才是主循环，fork 出来的副本 tid 一定更大。先做这层
+        // 去重再做配额，免得两个同名线程把两个名额都吃满
+        let mut name_keep: HashMap<(i32, String, String), &RtRecord> = HashMap::new();
+        let mut kept: Vec<&RtRecord> = Vec::new();
         for r in &recs {
             let Some((mode, _)) = cfg.rt.policy(&r.pkg) else {
                 drop.push(r.tid);
@@ -98,6 +102,23 @@ impl RtState {
                 drop.push(r.tid);
                 continue;
             }
+            let key = (r.identity.tgid, r.pkg.clone(), r.comm.clone());
+            match name_keep.get(&key).copied() {
+                Some(prev) if prev.tid < r.tid => drop.push(r.tid),
+                Some(prev) => {
+                    drop.push(prev.tid);
+                    kept.retain(|k| k.tid != prev.tid);
+                    name_keep.insert(key, r);
+                    kept.push(r);
+                }
+                None => {
+                    name_keep.insert(key, r);
+                    kept.push(r);
+                }
+            }
+        }
+        let mut quota: HashMap<(i32, String), Vec<i32>> = HashMap::new();
+        for r in kept {
             quota
                 .entry((r.identity.tgid, r.pkg.clone()))
                 .or_default()
@@ -178,7 +199,11 @@ impl RtState {
 
         let qualified = eligible(mode, comm, allowed);
         let used = rt_count(pid);
-        match action(owned, qualified, realtime && !owned, used, max) {
+        // 同应用同名只留一条。判断放在 `action` 之前而不是写进 `eligible`：
+        // 已接管的记录仍要按配额收敛（`owned` 分支），重复只在「新提升」时拦
+        let dup =
+            qualified && !owned && crate::lifecycle::rt_named_by_other(pkg, comm, tid, pid);
+        match action(owned, qualified, realtime && !owned, used, max, dup) {
             Action::Keep => {
                 // 线程名会因 rename 变化，规则集合也会随配置变化，记录跟着
                 // 更新，prune 才不会按旧名字旧集合误判。`note_rt` 同时清掉
@@ -207,7 +232,29 @@ impl RtState {
         }
         let mut demote: Vec<i32> = Vec::new();
         let mut forget: Vec<i32> = Vec::new();
+        // 同应用同名只留一条：`note` 已经不会新提第二个，但旧版本留下的
+        // 账（以及 eBPF 事件与全量扫描并发时的竞态）可能已经两条都在跑。
+        // 这里按 tid 最小保留，剩下的放回 CFS——只清账不够，它们还是 RR
+        let mut name_keep: HashMap<(i32, String, String), i32> = HashMap::new();
+        let mut dup: Vec<i32> = Vec::new();
         for r in &recs {
+            let key = (r.identity.tgid, r.pkg.clone(), r.comm.clone());
+            match name_keep.get(&key).copied() {
+                Some(prev) if prev < r.tid => dup.push(r.tid),
+                Some(prev) => {
+                    dup.push(prev);
+                    name_keep.insert(key, r.tid);
+                }
+                None => {
+                    name_keep.insert(key, r.tid);
+                }
+            }
+        }
+        for r in &recs {
+            if dup.contains(&r.tid) {
+                demote.push(r.tid);
+                continue;
+            }
             // 每条自有记录一次 stat：只有几十条，换掉「TID 复用无法识别」
             // 这个缺口是值得的。读不到 = 线程已退出
             let now = identity_of(r.tid);
@@ -422,8 +469,9 @@ enum Action {
     Skip,
 }
 
-/// `owned` 表示记录在本模块表里，`foreign` 表示内核里已经是 RR/FIFO 但不是本模块设的
-fn action(owned: bool, eligible: bool, foreign: bool, used: usize, max: u8) -> Action {
+/// `owned` 表示记录在本模块表里，`foreign` 表示内核里已经是 RR/FIFO 但不是本模块设的；
+/// `dup` 表示同应用里已有另一个同名线程占着 RT 名额
+fn action(owned: bool, eligible: bool, foreign: bool, used: usize, max: u8, dup: bool) -> Action {
     if owned {
         // 配额同理：上限下调后由 prune 收敛，这里只防止记录与配置长期不一致
         return if eligible && used <= max as usize {
@@ -434,6 +482,12 @@ fn action(owned: bool, eligible: bool, foreign: bool, used: usize, max: u8) -> A
     }
     if foreign {
         return Action::Foreign;
+    }
+    // 同名重复不占第二个名额：Unity 的 fork 子进程会继承 `UnityMain`，
+    // SDK 也会复制主的线程名。它们没有独立的渲染循环，提上去只会和
+    // 真正的主线程抢同一份时间片
+    if dup {
+        return Action::Skip;
     }
     if eligible && used < max as usize {
         Action::Adopt
@@ -677,7 +731,9 @@ pub fn shutdown() {
 /// Web 展示用的快照：当前有多少线程、属于哪个应用、时间片是否被改写
 pub struct RtSnapshot {
     pub enabled: bool,
-    pub threads: Vec<(String, i32, String)>,
+    /// (包名, TID, TGID, 线程名)。带上 TGID：同应用多进程时，两个同名线程
+    /// 靠 PID 才能看出它们不是同一条被认了两遍
+    pub threads: Vec<(String, i32, i32, String)>,
     pub timeslice_applied: Option<u32>,
     pub timeslice_current: Option<u32>,
     pub demoted: u64,
@@ -694,7 +750,7 @@ pub fn snapshot() -> RtSnapshot {
             // 与 `note` 一致，反向获取会死锁
             threads: rt_records()
                 .iter()
-                .map(|r| (r.pkg.clone(), r.tid, r.comm.clone()))
+                .map(|r| (r.pkg.clone(), r.tid, r.identity.tgid, r.comm.clone()))
                 .collect(),
             timeslice_applied: s.applied_ms,
             timeslice_current: current,
@@ -1059,26 +1115,105 @@ mod tests {
     /// 外部已有的 RR/FIFO 一律 Foreign：不接管、不入账、不降级
     #[test]
     fn foreign_threads_are_never_adopted() {
-        assert_eq!(action(false, true, true, 0, 2), Action::Foreign);
+        assert_eq!(action(false, true, true, 0, 2, false), Action::Foreign);
         // 配额已满、或者不符合策略时，外部线程同样不能被改写
-        assert_eq!(action(false, false, true, 2, 2), Action::Foreign);
+        assert_eq!(action(false, false, true, 2, 2, false), Action::Foreign);
     }
 
     #[test]
     fn adoption_respects_quota_and_policy() {
-        assert_eq!(action(false, true, false, 0, 2), Action::Adopt);
-        assert_eq!(action(false, true, false, 1, 2), Action::Adopt);
-        assert_eq!(action(false, true, false, 2, 2), Action::Skip);
-        assert_eq!(action(false, false, false, 0, 2), Action::Skip);
+        assert_eq!(action(false, true, false, 0, 2, false), Action::Adopt);
+        assert_eq!(action(false, true, false, 1, 2, false), Action::Adopt);
+        assert_eq!(action(false, true, false, 2, 2, false), Action::Skip);
+        assert_eq!(action(false, false, false, 0, 2, false), Action::Skip);
+    }
+
+    /// 同应用同名的第二个线程不占名额：Unity 的 fork 子进程会继承
+    /// `UnityMain`，两条 RR 线程只会互相轮转，把一份时间片劈成两半
+    #[test]
+    fn duplicate_name_takes_no_slot() {
+        assert_eq!(action(false, true, false, 0, 2, true), Action::Skip);
+        // 已经提过的那条不受影响，收敛交给 prune，避免在事件里来回抖
+        assert_eq!(action(true, true, false, 1, 2, true), Action::Keep);
+    }
+
+    /// 账本查询只按「同包 + 同名 + 另一个 tid」，改名或换包立即放开
+    #[test]
+    fn duplicate_name_lookup_is_scoped() {
+        let _g = guard();
+        assert!(!crate::lifecycle::rt_named_by_other(
+            "com.a",
+            "UnityMain",
+            20,
+            100
+        ));
+        adopt(20, 100, "com.a", "UnityMain", cpus(2));
+        assert!(crate::lifecycle::rt_named_by_other(
+            "com.a",
+            "UnityMain",
+            21,
+            100
+        ));
+        // 自己不算重复；别的名字、别的包也不算
+        assert!(!crate::lifecycle::rt_named_by_other(
+            "com.a",
+            "UnityMain",
+            20,
+            100
+        ));
+        assert!(!crate::lifecycle::rt_named_by_other(
+            "com.a",
+            "RenderThread",
+            21,
+            100
+        ));
+        assert!(!crate::lifecycle::rt_named_by_other(
+            "com.b",
+            "UnityMain",
+            21,
+            100
+        ));
+        // 跨进程同名不是重复：配置里每个进程各有一条主循环
+        assert!(!crate::lifecycle::rt_named_by_other(
+            "com.a",
+            "UnityMain",
+            21,
+            900
+        ));
+        crate::lifecycle::forget(20);
+    }
+
+    /// 旧版本已经提了两条同名线程：prune 收回 tid 大的那条
+    #[test]
+    fn prune_collapses_duplicate_names() {
+        let _g = guard();
+        let cfg = cfg_of(
+            RtConfig {
+                scope: RtScope::Global,
+                global: names(&["UnityMain"]),
+                ..RtConfig::default()
+            },
+            &["com.a"],
+        );
+        adopt(11, 100, "com.a", "UnityMain", cpus(2));
+        adopt(10, 100, "com.a", "UnityMain", cpus(2));
+
+        let mut s = state();
+        s.prune(&cfg);
+        // 主循环先创建，tid 更小
+        assert!(rt_owned_raw(10).is_some());
+        assert!(rt_owned_raw(11).is_none());
+        assert_eq!(rt_count(100), 1);
+        crate::lifecycle::forget(10);
     }
 
     #[test]
     fn owned_threads_are_kept_or_dropped_by_policy() {
-        assert_eq!(action(true, true, false, 1, 2), Action::Keep);
+        assert_eq!(action(true, true, false, 1, 2, false), Action::Keep);
         // 模式改成 names 后名字不再命中：立刻撤销自己设的 RT
-        assert_eq!(action(true, false, false, 1, 2), Action::Drop);
+        assert_eq!(action(true, false, false, 1, 2, false), Action::Drop);
         // 上限下调到低于当前数量
-        assert_eq!(action(true, true, false, 3, 2), Action::Drop);
+        assert_eq!(action(true, true, false, 3, 2, false), Action::Drop);
     }
 
     /// 提升失败不能留下任何所有权记录

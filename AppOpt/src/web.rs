@@ -1408,7 +1408,7 @@ fn rt_json() -> String {
     let threads: Vec<Value> = snap
         .threads
         .iter()
-        .map(|(pkg, tid, comm)| json!({ "pkg": pkg, "tid": tid, "comm": comm }))
+        .map(|(pkg, tid, pid, comm)| json!({ "pkg": pkg, "tid": tid, "pid": pid, "comm": comm }))
         .collect();
 
     json!({

@@ -442,6 +442,29 @@ pub fn rt_count(tgid: i32) -> usize {
     })
 }
 
+/// 同一应用里是否已有**另一个**线程用同名占着 RT。
+///
+/// Unity 的 fork 子进程会原样继承父进程的 pthread 名，部分 SDK 也会复制
+/// `UnityMain`：这些线程在 /proc 里就是同名、不同 tid。它们不是第二个
+/// 渲染主循环，两条同优先级的 RR 线程只会互相轮转，把一份时间片劈成两半。
+/// 判定只比 `owner_pkg` 与 `comm`——两者都在 `note_rt` 里跟着线程更新，
+/// 改名后会立即失效，不会挡住真正的新线程。
+///
+/// 限定在同一个 TGID 内：配额本来就是按进程算的（`rt_count`），
+/// 每个进程可以有自己的主循环。跨进程同名是另一回事——`:sandbox` 这类
+/// 子进程也有自己的 `RenderThread`，按应用去重会把真实线程误降级
+pub fn rt_named_by_other(pkg: &str, comm: &str, tid: i32, tgid: i32) -> bool {
+    with_ledger(|l| {
+        l.values().any(|m| {
+            m.identity.tid != tid
+                && m.identity.tgid == tgid
+                && m.owner_pkg == pkg
+                && m.comm == comm
+                && m.rt.is_some_and(|r| !r.pending_demote)
+        })
+    })
+}
+
 /// 线程退出或缓存清理时删记录。这里只删账，不动内核——线程都没了，无组可还
 pub fn forget(tid: i32) {
     with_ledger(|l| {

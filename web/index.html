@@ -1257,6 +1257,58 @@
         align-items: center;
         gap: 8px;
       }
+      /* 线程行里的 RT 徽章：点一下就把它提到实时优先级，不用再回调度页
+         手输线程名。配色与调度页的应用级开关一致（--rt） */
+      .trow .rtc {
+        flex: none;
+        min-width: 42px;
+        min-height: 34px;
+        padding: 0 9px;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        background: var(--card);
+        color: var(--sub);
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+      }
+      .trow .rtc.on {
+        border-color: transparent;
+        background: var(--rt);
+        color: #fff;
+      }
+      .trow .rtc:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+      /* 线程规则标题下的一行：上限 + 自动开关 */
+      .rtbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 2px 0 6px;
+        font-size: 12px;
+      }
+      .rtbar .rtauto {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-left: auto;
+        color: var(--sub);
+        font-size: 12px;
+        min-height: 32px;
+      }
+      .rtbar .rtauto input {
+        width: 18px;
+        height: 18px;
+        accent-color: var(--rt);
+        margin: 0;
+      }
+      .rtnote {
+        line-height: 1.5;
+        margin-bottom: 10px;
+      }
       .trow input {
         flex: 1;
         min-width: 0;
@@ -4500,9 +4552,14 @@
       }
       async function openApp(pkg) {
         await ensureTopo();
+        /* RT 与规则写在同一张表里，打开前必须拿到当前 RT 配置，
+           否则线程行的 RT 徽章会全部显示成「未开启」 */
+        await loadRt(true).catch(() => {});
         const g = pkg ? ((S.rules && S.rules.rules) || []).find((x) => x.pkg === pkg) : null;
         if (pkg && !g) return;
         const pkgIt = g ? g.items.find((it) => !it.thread) : null;
+        const rta = pkg ? rtApp(pkg) : null;
+        const rtNamed = new Set(rta && rta.mode === "names" ? rta.patterns || [] : []);
         edit = {
           oldPkg: g ? g.pkg : "",
           oldThreads: new Set(g ? g.items.filter((it) => it.thread).map((it) => it.thread) : []),
@@ -4512,9 +4569,15 @@
             spec: it.spec,
             picker: null,
             open: false,
+            rt: rtNamed.has(it.thread),
           })),
           pkgSpec: pkgIt ? pkgIt.spec : "",
           pkgPicker: null,
+          /* RT 三种状态：自动 / 点名（勾了线程）/ 关。放在同一张表里，
+             保存时一起提交，用户不用再去调度页配一遍 */
+          rtAuto: !!(rta && rta.mode === "auto"),
+          rtMax: rta ? num(rta.max) : num((S.rt && S.rt.default_max) || 2),
+          rtHad: !!(rta && rta.enabled),
         };
         const body = document.createElement("div");
         body.innerHTML =
@@ -4523,6 +4586,13 @@
           '<div class="h2">包级默认<small class="sub fw400"> · 可选，全部线程</small></div>' +
           '<div id="e-pkgpick"></div>' +
           '<div class="h2">线程规则<span class="sub fw400" id="e-nt"></span></div>' +
+          '<div class="rtbar">' +
+          '<span class="sub">RT 上限</span>' +
+          '<span class="step"><button type="button" data-rtadj="-1" aria-label="减少 RT 上限">−</button>' +
+          '<input class="w36" id="e-rtmax" inputmode="numeric" aria-label="RT 上限"><button type="button" data-rtadj="1" aria-label="增加 RT 上限">＋</button></span>' +
+          '<label class="rtauto"><input type="checkbox" id="e-rtauto">自动选择关键线程</label>' +
+          "</div>" +
+          '<div class="sub rtnote">点线程右侧的「RT」即可提升到实时优先级，保存后生效；勾选「自动」则交给模块挑关键线程。</div>' +
           '<div class="col8" id="e-rows"></div>' +
           '<div class="sp8"></div>' +
           '<button class="addline" id="e-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>添加线程规则</button>';
@@ -4555,9 +4625,38 @@
               sheetDirty = true;
             });
             $("e-pkgpick").appendChild(edit.pkgPicker.el);
+            /* RT 的两个应用级参数也在这张表里配完，调度页只做状态展示 */
+            const mx = $("e-rtmax");
+            mx.value = String(Math.max(1, Math.min(8, num(edit.rtMax) || 2)));
+            mx.oninput = () => {
+              edit.rtMax = Math.max(1, Math.min(8, num(mx.value) || 2));
+              sheetDirty = true;
+            };
+            body.querySelectorAll("[data-rtadj]").forEach((b) => {
+              b.onclick = () => {
+                const v = Math.max(1, Math.min(8, (num(mx.value) || 2) + +b.dataset.rtadj));
+                mx.value = String(v);
+                edit.rtMax = v;
+                sheetDirty = true;
+              };
+            });
+            const auto = $("e-rtauto");
+            auto.checked = !!edit.rtAuto;
+            auto.onchange = () => {
+              edit.rtAuto = auto.checked;
+              /* 自动与点名互斥：勾了自动就清掉逐线程勾选，
+                 避免保存时两个条件同时成立、结果取决于判断顺序 */
+              if (auto.checked) {
+                edit.rows.forEach((r) => {
+                  r.rt = false;
+                });
+                renderEditRows();
+              }
+              sheetDirty = true;
+            };
             renderEditRows();
             $("e-add").onclick = () => {
-              edit.rows.push({ thread: "", spec: "", picker: null, open: true });
+              edit.rows.push({ thread: "", spec: "", picker: null, open: true, rt: false });
               renderEditRows();
               sheetDirty = true;
               const box = $("e-rows");
@@ -4577,7 +4676,13 @@
           el.innerHTML =
             '<div class="th"><input class="mono" spellcheck="false" autocomplete="off" placeholder="线程名" value="' +
             esc(r.thread) +
-            '"><button class="icon danger" aria-label="删除">' +
+            '"><button type="button" class="rtc' +
+            (r.rt ? " on" : "") +
+            '" role="switch" aria-checked="' +
+            (r.rt ? "true" : "false") +
+            '" aria-label="' +
+            esc(r.thread || "该线程") +
+            ' 实时优先级" title="提升到实时优先级">RT</button><button class="icon danger" aria-label="删除">' +
             ICO_DEL +
             "</button></div>" +
             '<div class="sum" role="button" tabindex="0"><span class="strip">' +
@@ -4627,6 +4732,21 @@
             boxEl.hidden = !r.open;
           };
           el.querySelector(".sum").onclick = toggle;
+          const rtc = el.querySelector(".rtc");
+          if (rtc)
+            rtc.onclick = () => {
+              r.rt = !r.rt;
+              rtc.classList.toggle("on", r.rt);
+              rtc.setAttribute("aria-checked", r.rt ? "true" : "false");
+              /* 勾了线程就意味着「按名点名」，自动模式要让位，
+                 否则保存出来的是 auto，勾选被静默丢掉 */
+              if (r.rt && edit.rtAuto) {
+                edit.rtAuto = false;
+                const cb = $("e-rtauto");
+                if (cb) cb.checked = false;
+              }
+              sheetDirty = true;
+            };
           el.querySelector(".icon").onclick = () => {
             edit.rows.splice(i, 1);
             renderEditRows();
@@ -4695,6 +4815,34 @@
               if (!cur.has(th)) await api("/api/rule/del", { pkg: pkg, thread: th });
             }
             if (edit.hadPkg && !cur.has("")) await api("/api/rule/del", { pkg: pkg, thread: "" });
+          }
+          /* 规则写完后同步 RT：勾了线程就按名点名，勾了「自动」就交给模块，
+             两者都没有则把该应用的 RT 关掉。失败不回滚规则——规则已经写进
+             去了，回滚只会让用户重填一遍 */
+          const rtNames = [
+            ...new Set(
+              edit.rows
+                .filter((r) => r.rt)
+                .map((r) => String(r.thread || "").trim())
+                .filter(Boolean),
+            ),
+          ];
+          const prevRt = rtApp(pkg);
+          let rtBody = null;
+          if (edit.rtAuto) rtBody = { enabled: true, mode: "auto", patterns: [] };
+          else if (rtNames.length) rtBody = { enabled: true, mode: "names", patterns: rtNames };
+          else if (prevRt) rtBody = { enabled: false, mode: prevRt.mode, patterns: prevRt.patterns || [] };
+          if (rtBody) {
+            try {
+              await api("/api/rt/app", {
+                pkg: pkg,
+                max: Math.max(1, Math.min(8, num(edit.rtMax) || 2)),
+                ...rtBody,
+              });
+              await loadRt(true).catch(() => {});
+            } catch (e) {
+              toast("规则已保存，RT 配置未生效：" + e.message, { type: "err", ms: 6e3 });
+            }
           }
           sheetDirty = false;
           closeSheet(true);
@@ -4862,6 +5010,13 @@
       async function loadRt(quiet) {
         try {
           S.rt = await api("/api/rt");
+          /* 草稿只在「确实改过」时保留：规则页刚改完 RT、或服务端被别处
+             写过，旧草稿会让调度页一直显示「未保存」。正在输入的那条是脏的，
+             不会被这里抹掉 */
+          for (const k of Object.keys(RTD)) {
+            const a = ((S.rt && S.rt.apps) || []).find((x) => x.pkg === k);
+            if (!a || !rtDirty(a)) delete RTD[k];
+          }
           if (S.tab === "sched") renderSched();
           return S.rt;
         } catch (e) {
@@ -4974,6 +5129,7 @@
                         esc(t.comm || "?") +
                         '</div><div class="sub ell">' +
                         esc(t.pkg || "") +
+                        (t.pid ? " · 进程 " + num(t.pid) : "") +
                         '</div></div><div class="tar mono">' +
                         num(t.tid) +
                         "</div>",
@@ -5014,20 +5170,12 @@
           parseNames(d.names).join("\n") !== (a.patterns || []).join("\n")
         );
       }
-      /* 打字时不重绘：重绘会丢焦点和光标位置，只把提示和按钮翻过来 */
-      function syncRtRow(pkg) {
-        const a = rtApp(pkg);
-        const row = document.querySelector('[data-rtp="' + pkg + '"]');
-        if (!a || !row) return;
-        const d = rtDirty(a);
-        row.querySelectorAll("[data-rtsave], .dirty").forEach((n) => (n.hidden = !d));
-      }
       function renderRtApps(d) {
         const list = d.apps || [];
         if (!list.length) {
           mount(
             $("rt-apps"),
-            '<div class="sub ph">还没有应用启用 RT。可在规则页打开某个应用的 RT 开关。</div>',
+            '<div class="sub ph">还没有应用启用 RT。到规则页打开某个应用，在要提升的线程右侧点「RT」。</div>',
             "0",
           );
           return;
@@ -5035,10 +5183,8 @@
         const html = list
           .map((a) => {
             const open = RTX.has(a.pkg);
-            const dr = rtDraft(a);
-            const dty = rtDirty(a);
-            /* 上限、匹配方式、线程名都收进展开区：列表默认一行一个应用，
-               否则 5 个应用就把首屏占满，后面的动态调度要滚两屏才看得到 */
+            /* 展开区只放状态：默认一行一个应用，5 个应用就会把首屏占满，
+               后面的动态调度要滚两屏才看得到 */
             return (
               '<div class="rtrow" data-rtp="' +
               esc(a.pkg) +
@@ -5065,40 +5211,19 @@
               '" aria-label="删除">' +
               ICO_DEL +
               "</button></div>" +
+              /* 这一页只看状态：上限、点名、自动都在规则页的应用编辑里配，
+                 两处都能改迟早出现「这页显示 2、那页写着 3」 */
               (open
-                ? '<div class="sub2 gap6"><span class="sub">上限</span>' +
-                  '<span class="step"><button data-rtmx="' +
+                ? '<div class="sub2 gap6"><span class="sub">上限</span><span class="mono">' +
+                  num(a.max) +
+                  '</span><span class="sub">· 每进程</span></div>' +
+                  '<div class="sub2"><span class="sub ell">' +
+                  (a.mode === "auto"
+                    ? "自动选择关键线程"
+                    : "点名：" + (a.patterns || []).join("、")) +
+                  '</span><button class="btn sm ghost mla" data-rtgo="' +
                   esc(a.pkg) +
-                  ':-1">−</button><input class="w36" value="' +
-                  num(dr.max) +
-                  '" data-rtmv="' +
-                  esc(a.pkg) +
-                  '" inputmode="numeric" aria-label="' +
-                  esc(a.pkg) +
-                  ' RT 上限"><button data-rtmx="' +
-                  esc(a.pkg) +
-                  ':1">＋</button></span>' +
-                  '<select data-rtmd="' +
-                  esc(a.pkg) +
-                  '">' +
-                  '<option value="auto"' +
-                  (dr.mode === "auto" ? " selected" : "") +
-                  ">自动选择关键线程</option>" +
-                  '<option value="names"' +
-                  (dr.mode === "names" ? " selected" : "") +
-                  ">按名字点名</option></select></div>" +
-                  '<div class="sub2"><input class="nm" data-rtnm="' +
-                  esc(a.pkg) +
-                  '" value="' +
-                  esc(dr.names) +
-                  '" placeholder="留空=自动，逗号分隔，支持 *" aria-label="RT 线程名"></div>' +
-                  '<div class="sub2"><span class="dirty"' +
-                  (dty ? "" : " hidden") +
-                  '>未保存</span><button class="btn sm mla" data-rtsave="' +
-                  esc(a.pkg) +
-                  '"' +
-                  (dty ? "" : " hidden") +
-                  ">保存</button></div>"
+                  '">去规则页配置</button></div>'
                 : "") +
               "</div>"
             );
@@ -5133,8 +5258,7 @@
       $("rt-apps").addEventListener("click", (e) => {
         const on = e.target.closest("[data-rton]"),
           del = e.target.closest("[data-rtd]"),
-          st = e.target.closest("[data-rtmx]"),
-          sv = e.target.closest("[data-rtsave]");
+          go = e.target.closest("[data-rtgo]");
         if (on) {
           const pkg = on.dataset.rton;
           const want = !on.classList.contains("on");
@@ -5142,32 +5266,12 @@
           return putRt(pkg, { enabled: want });
         }
         if (del) return putRt(del.dataset.rtd, { delete: true });
-        if (st) {
-          const [pkg, dd] = st.dataset.rtmx.split(":");
-          const a = rtApp(pkg);
-          if (!a) return;
-          const d = rtDraft(a);
-          d.max = Math.max(1, Math.min(8, num(d.max) + +dd));
-          return renderRtApps(S.rt || { apps: [] });
+        /* 上限、点名、自动都在规则页的应用编辑里，这一步只是跳过去 */
+        if (go) {
+          switchTab("rules");
+          return openApp(go.dataset.rtgo);
         }
-        if (sv) {
-          const pkg = sv.dataset.rtsave;
-          const a = rtApp(pkg);
-          if (!a) return;
-          const d = rtDraft(a);
-          const mx = Math.max(1, Math.min(8, num(d.max) || 2));
-          const pats = parseNames(d.names);
-          if (d.mode === "names" && !pats.length) return toast("点名模式需要填写线程名", { type: "err" });
-          for (const p of pats) {
-            const err = threadErr(p);
-            if (err) return toast("线程名「" + p + "」不合法：" + err, { type: "err" });
-            if (p.length >= 32) return toast("线程名过长", { type: "err" });
-          }
-          /* 不删草稿：成功后服务端值就等于草稿，脏状态自然消失；
-             失败时草稿还在，用户不用重填 */
-          return putRt(pkg, { max: mx, mode: d.mode, patterns: pats });
-        }
-        /* 点行本身展开/收起参数；点在行内的开关、删除、输入框上时不响应 */
+        /* 点行本身展开/收起参数；点在行内的开关、删除上时不响应 */
         if (e.target.closest("button, input, select")) return;
         const row = e.target.closest("[data-rtp]");
         if (!row) return;
@@ -5175,32 +5279,6 @@
         if (RTX.has(p)) RTX.delete(p);
         else RTX.add(p);
         renderRtApps(S.rt || { apps: [] });
-      });
-      /* 表单字段只改草稿；模式是下拉，选完也不写配置，等「保存」一起提交 */
-      $("rt-apps").addEventListener("change", (e) => {
-        const md = e.target.closest("[data-rtmd]");
-        if (!md) return;
-        const a = rtApp(md.dataset.rtmd);
-        if (!a) return;
-        rtDraft(a).mode = md.value;
-        syncRtRow(a.pkg);
-      });
-      $("rt-apps").addEventListener("input", (e) => {
-        const mv = e.target.closest("[data-rtmv]"),
-          nm = e.target.closest("[data-rtnm]");
-        if (mv) {
-          const a = rtApp(mv.dataset.rtmv);
-          if (a) {
-            rtDraft(a).max = num(mv.value);
-            syncRtRow(a.pkg);
-          }
-        } else if (nm) {
-          const a = rtApp(nm.dataset.rtnm);
-          if (a) {
-            rtDraft(a).names = nm.value;
-            syncRtRow(a.pkg);
-          }
-        }
       });
       $("seg-lm").addEventListener("click", async (e) => {
         const b = e.target.closest("[data-lm]");

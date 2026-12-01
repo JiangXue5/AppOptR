@@ -158,6 +158,13 @@ function cssVars(text) {
   for (const m of clean.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)) out[m[1]] = m[2].trim();
   return out;
 }
+/* RT 配置已合并到规则页：调度页不能再出现线程名手输框，否则两处能改
+   同一项，迟早出现「这页写着 2、那页写着 3」 */
+eq("调度页不再手输 RT 线程名", html.includes("data-rtnm"), false);
+eq("线程行有 RT 徽章", html.includes('class="rtc'), true);
+eq("规则保存时同步 RT", html.includes('"/api/rt/app"') && html.includes("rtNames"), true);
+eq("调度页有去规则页入口", html.includes("data-rtgo"), true);
+
 const darkBlocks = cssBlocks(':root[data-theme="dark"]');
 const big = darkBlocks.reduce((a, b) => (b.length > a.length ? b : a), "");
 const fallback = cssBlocks("@media (prefers-color-scheme: dark)")
