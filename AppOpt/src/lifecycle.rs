@@ -179,6 +179,12 @@ pub fn ledger_has(tid: i32) -> bool {
     with_ledger(|l| l.contains_key(&tid))
 }
 
+/// 该 tid 有没有账本记录。孤儿扫描用它区分「上个进程被 kill -9 留下的」
+/// 与「本轮正在管的」：只有前者需要搬回主体重新记原始状态
+pub(crate) fn recorded(tid: i32) -> bool {
+    with_ledger(|l| l.contains_key(&tid))
+}
+
 #[cfg(test)]
 pub fn ledger_pkgs() -> Vec<String> {
     with_ledger(|l| l.values().map(|m| m.owner_pkg.clone()).collect())
@@ -985,6 +991,22 @@ pub fn sweep_orphans(cfg: &AppConfig) -> OrphanReport {
                 .as_ref()
                 .is_some_and(|p| thread_affinity(p, &comm, cfg).is_some());
             if still {
+                // 规则还匹配，但账本里没有它：这是上个进程被 kill -9 留下的。
+                // 留在原地不行——本轮首次绑定会把「已经被压到 4-7」当成它的
+                // 原始状态记下来，用户一删规则，restore 只能把 4-7 再写回一遍，
+                // 线程永久留在子组里，只有重启手机才解开。
+                // 先搬回主体（在线全核），让首次绑定读到一个干净的原始状态；
+                // 搬不动的照旧只统计，不假装处理过
+                if !dir.is_empty() && !recorded(tid) {
+                    let base_tasks = format!("{}/tasks", base_cpuset());
+                    if attach_task(&base_tasks, tid).is_ok() {
+                        rep.freed += 1;
+                        if rep.samples.len() < 5 {
+                            rep.samples.push(format!("{}>{}", comm, dir));
+                        }
+                        continue;
+                    }
+                }
                 rep.managed += 1;
                 continue;
             }

@@ -67,6 +67,11 @@ struct Seen {
 
 static SEEN: Mutex<Option<HashMap<(String, String), Seen>>> = Mutex::new(None);
 
+/// 观察表的上限。与 `sched::unknown`(256)、`arbiter`(512)、`background`(64)
+/// 同一口径：不封顶就是内存泄漏。线程名单调递增的线程池（`RxCachedThreadScheduler-N`）
+/// 每个死线程都留一条约 200B 的记录，长驻 daemon 每天涨几 MB
+const SEEN_CAP: usize = 4096;
+
 /// 候选文件路径：与主配置同目录，避免用户在 `/data/adb` 下找不到
 pub fn candidate_path() -> String {
     let main = lock_ignore_poison(&CONFIG_FILE).clone();
@@ -196,16 +201,23 @@ pub fn note(pkg: &str, thread: &str, tid: i32, fg: bool) {
     let now = now_secs();
     let mut guard = lock_ignore_poison(&SEEN);
     let map = guard.get_or_insert_with(HashMap::new);
-    let e = map
-        .entry((pkg.to_string(), thread.to_string()))
-        .or_insert(Seen {
-            role: role_of(thread),
-            first: now,
-            last: now,
-            fg_secs: 0,
-            seen_fg: fg,
-            tid,
-        });
+    let key = (pkg.to_string(), thread.to_string());
+    // 满了先清死线程，还满就整表清空：这张表只是观察数据，清空的代价
+    // 仅是重新累计置信度，和 arbiter 冷却表是同一个取舍
+    if map.len() >= SEEN_CAP && !map.contains_key(&key) {
+        map.retain(|(_, t), s| alive(s, t));
+        if map.len() >= SEEN_CAP {
+            map.clear();
+        }
+    }
+    let e = map.entry(key).or_insert(Seen {
+        role: role_of(thread),
+        first: now,
+        last: now,
+        fg_secs: 0,
+        seen_fg: fg,
+        tid,
+    });
     observe(e, thread, tid, now, fg);
 }
 

@@ -1821,7 +1821,10 @@ pub fn publish_threads(cache: &ProcCache) {
         .filter(|c| c.foreground_demote)
         .and_then(|c| crate::background::floor_of(&c.topo));
     let mut out: Vec<ThreadDiag> = Vec::new();
-    for (&tid, e) in cache.tasks.iter().take(THREAD_CAP) {
+    // 先全量收集再排序：`HashMap::iter().take()` 取的是任意 160 条，
+    // 游戏 200~400 线程时「前台没绑住」的那条可能整轮缺席，而且每 5 秒
+    // 抽到的是不同子集，看起来像线程在闪
+    for (&tid, e) in cache.tasks.iter() {
         let actual = CpuSet::get_affinity(tid);
         let bg = crate::background::is_background(e.pid, e.group);
         let (want, demoted) = expect_of(bg, e.is_thread_rule, floor.as_ref(), &e.cpus);
@@ -1846,6 +1849,7 @@ pub fn publish_threads(cache: &ProcCache) {
             .then_with(|| a.comm.cmp(&b.comm))
             .then_with(|| a.tid.cmp(&b.tid))
     });
+    out.truncate(THREAD_CAP);
     *lock_ignore_poison(&THREADS) = out;
 }
 

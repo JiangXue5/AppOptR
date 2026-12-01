@@ -580,9 +580,21 @@ fn sys_getsched(tid: i32) -> libc::c_int {
     }
 }
 
+/// `sched_getscheduler` 会把 `SCHED_RESET_ON_FORK` 原样带回策略值里。
+///
+/// 本模块提升时写的正是 `SCHED_RR | SCHED_RESET_ON_FORK`，回读得到
+/// `0x4000_0002`：不剥这一位，自己提升的每一条线程都会被判成「不是 RT」，
+/// 于是每轮扫描先清账再重新提升（配额、日志、判重全部空转），而一旦线程
+/// 失去 RT 资格（规则放宽到 3 核、改名、包移出名单）就只剩 `Skip`——
+/// 线程顶着 SCHED_RR 继续跑，账本里已经没有它，`shutdown` / `prune` /
+/// `drop_threads` 都只遍历账本，收不回来，只有重启才解开
+fn policy_is_realtime(policy: libc::c_int) -> bool {
+    let p = policy & !SCHED_RESET_ON_FORK;
+    p == libc::SCHED_FIFO || p == libc::SCHED_RR
+}
+
 fn is_realtime(tid: i32) -> bool {
-    let policy = sys_getsched(tid);
-    policy == libc::SCHED_FIFO || policy == libc::SCHED_RR
+    policy_is_realtime(sys_getsched(tid))
 }
 
 fn read_timeslice() -> Option<u32> {
@@ -776,6 +788,13 @@ mod tests {
     /// 既验证失败路径，也不会误改测试机上的真实线程
     const GHOST: i32 = 2_000_000_000;
     const GHOST2: i32 = 2_000_000_001;
+    /// 小号 tid 在真机上是内核线程：对它们调 `sched_setscheduler` 拿到的是
+    /// EPERM 而不是 ESRCH，记录会保留下来，断言随环境失败。用例一律用
+    /// 必然不存在的号，「降级失败」才只有一种解释
+    const G10: i32 = 2_000_000_010;
+    const G11: i32 = 2_000_000_011;
+    const G12: i32 = 2_000_000_012;
+    const G20: i32 = 2_000_000_020;
 
     fn cpus(n: usize) -> CpuSet {
         let mut s = CpuSet::new();
@@ -956,9 +975,9 @@ mod tests {
     #[test]
     fn quota_counts_only_adopted_threads() {
         let _g = guard();
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(11, 100, "com.a", "RenderThread", cpus(2));
-        adopt(12, 200, "com.b", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G11, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G12, 200, "com.b", "RenderThread", cpus(2));
         assert_eq!(rt_count(100), 2);
         assert_eq!(rt_count(200), 1);
         assert_eq!(rt_count(300), 0);
@@ -967,20 +986,20 @@ mod tests {
     #[test]
     fn forget_releases_quota() {
         let _g = guard();
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(11, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G11, 100, "com.a", "RenderThread", cpus(2));
         // 线程退出：配额立即回落到 1，新线程可以占用释放的名额
-        crate::lifecycle::forget(10);
+        crate::lifecycle::forget(G10);
         assert_eq!(rt_count(100), 1);
-        assert!(crate::lifecycle::ledger_has(11));
+        assert!(crate::lifecycle::ledger_has(G11));
     }
 
     #[test]
     fn forget_pid_clears_all_its_threads() {
         let _g = guard();
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(11, 100, "com.a", "GLThread", cpus(2));
-        adopt(12, 200, "com.b", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G11, 100, "com.a", "GLThread", cpus(2));
+        adopt(G12, 200, "com.b", "RenderThread", cpus(2));
         crate::lifecycle::forget_pid(100);
         assert_eq!(rt_count(100), 0);
         assert_eq!(rt_count(200), 1);
@@ -1003,8 +1022,8 @@ mod tests {
                 },
             );
         }
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(20, 200, "com.b", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G20, 200, "com.b", "RenderThread", cpus(2));
 
         rt.apps.get_mut("com.a").unwrap().enabled = false;
         let cfg = cfg_of(rt, &["com.a", "com.b"]);
@@ -1022,12 +1041,12 @@ mod tests {
     #[test]
     fn fuse_only_touches_own_threads() {
         let _g = guard();
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
         let mut s = state();
         s.fuse("测试");
         assert!(!s.enabled);
         assert!(
-            !crate::lifecycle::ledger_has(10),
+            !crate::lifecycle::ledger_has(G10),
             "熔断必须回滚已提升的线程"
         );
         // 假 tid 的降级系统调用返回 ESRCH，不算一次成功回滚
@@ -1037,10 +1056,10 @@ mod tests {
     #[test]
     fn quota_slot_reopens_after_exit() {
         let _g = guard();
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(11, 100, "com.a", "GLThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G11, 100, "com.a", "GLThread", cpus(2));
         assert_eq!(rt_count(100), 2);
-        crate::lifecycle::forget(10);
+        crate::lifecycle::forget(G10);
         // 释放后同 PID 的新线程可以重新占用配额
         assert!(rt_count(100) < 2);
     }
@@ -1055,18 +1074,18 @@ mod tests {
         };
         rt.max_per_app = 1;
         let cfg = cfg_of(rt, &["com.a"]);
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
-        adopt(11, 100, "com.a", "RHIThread", cpus(2));
-        adopt(12, 200, "com.a", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G11, 100, "com.a", "RHIThread", cpus(2));
+        adopt(G12, 200, "com.a", "RenderThread", cpus(2));
 
         let mut s = state();
         s.prune(&cfg);
         // 每个 pid 各留 1 个，pid 100 按 tid 升序保留 10
         assert_eq!(rt_count(100), 1);
-        assert!(rt_owned_raw(10).is_some());
-        assert!(rt_owned_raw(11).is_none());
+        assert!(rt_owned_raw(G10).is_some());
+        assert!(rt_owned_raw(G11).is_none());
         // 另一个 pid 的线程不受影响
-        assert!(rt_owned_raw(12).is_some());
+        assert!(rt_owned_raw(G12).is_some());
         assert_eq!(rt_count(200), 1);
     }
 
@@ -1081,10 +1100,10 @@ mod tests {
             },
             &["com.a"],
         );
-        adopt(10, 100, "com.a", "RenderThread", cpus(2));
+        adopt(G10, 100, "com.a", "RenderThread", cpus(2));
         let mut s = state();
         s.prune(&cfg);
-        assert!(rt_owned_raw(10).is_some());
+        assert!(rt_owned_raw(G10).is_some());
         assert_eq!(rt_count(100), 1);
     }
 
@@ -1195,16 +1214,16 @@ mod tests {
             },
             &["com.a"],
         );
-        adopt(11, 100, "com.a", "UnityMain", cpus(2));
-        adopt(10, 100, "com.a", "UnityMain", cpus(2));
+        adopt(G11, 100, "com.a", "UnityMain", cpus(2));
+        adopt(G10, 100, "com.a", "UnityMain", cpus(2));
 
         let mut s = state();
         s.prune(&cfg);
         // 主循环先创建，tid 更小
-        assert!(rt_owned_raw(10).is_some());
-        assert!(rt_owned_raw(11).is_none());
+        assert!(rt_owned_raw(G10).is_some());
+        assert!(rt_owned_raw(G11).is_none());
         assert_eq!(rt_count(100), 1);
-        crate::lifecycle::forget(10);
+        crate::lifecycle::forget(G10);
     }
 
     #[test]
@@ -1418,6 +1437,38 @@ mod tests {
         assert_eq!(raw, unsafe { libc::sched_getscheduler(me) });
     }
 
+    /// 提升时写的是 `RR | RESET_ON_FORK`，回读必须仍被认成 RT。
+    /// 这条不需要权限：它锁的是「怎么解释内核返回值」，而把
+    /// `0x40000000` 一起返回来是内核 ABI，不是环境差异
+    #[test]
+    fn realtime_policy_ignores_reset_on_fork() {
+        assert!(
+            policy_is_realtime(libc::SCHED_RR | SCHED_RESET_ON_FORK),
+            "自己写进去的位，自己必须认识"
+        );
+        assert!(policy_is_realtime(libc::SCHED_FIFO | SCHED_RESET_ON_FORK));
+        assert!(policy_is_realtime(libc::SCHED_RR));
+        assert!(policy_is_realtime(libc::SCHED_FIFO));
+        assert!(!policy_is_realtime(libc::SCHED_OTHER));
+        assert!(!policy_is_realtime(libc::SCHED_BATCH));
+        // getsched 失败返回 -1：不能被当成 RT
+        assert!(!policy_is_realtime(-1));
+    }
+
+    /// 失去资格必须 Drop，不能 Skip——Skip 就是「线程留在 RR 上，
+    /// 账本里却没有它」的那条泄漏路径
+    #[test]
+    fn qualified_loss_demotes_instead_of_leaking() {
+        assert!(matches!(
+            action(true, true, false, 1, 2, false),
+            Action::Keep
+        ));
+        assert!(matches!(
+            action(true, false, false, 1, 2, false),
+            Action::Drop
+        ));
+    }
+
     /// 真实线程走一遍：成功则进账本并可回滚，失败则不留记录、不改策略
     #[test]
     fn promotion_outcome_matches_kernel_state() {
@@ -1436,12 +1487,19 @@ mod tests {
         let ok = s.note(tid, 100, "com.a", "RenderThread", &target, &cfg);
 
         if ok {
-            // 有 CAP_SYS_NICE：必须进账本，且能被单独回滚
+            // 有 CAP_SYS_NICE：必须进账本，且能被单独回滚。
+            // 断言必须剥掉 RESET_ON_FORK：内核把这一位带回来，直接比
+            // SCHED_RR 会在任何真有权限的环境里失败——上游这条用例因此
+            // 一直只在 EPERM 分支「通过」，提升成功的路径从未被覆盖
             assert!(rt_owned_raw(tid).is_some());
-            assert_eq!(sys_getsched(tid), libc::SCHED_RR);
+            assert_eq!(
+                sys_getsched(tid) & !SCHED_RESET_ON_FORK,
+                libc::SCHED_RR,
+                "内核策略应是我们写的 RR（低 8 位）"
+            );
             s.drop_threads(&[tid]);
             assert!(rt_owned_raw(tid).is_none());
-            assert_eq!(sys_getsched(tid), libc::SCHED_OTHER);
+            assert_eq!(sys_getsched(tid) & !SCHED_RESET_ON_FORK, libc::SCHED_OTHER);
         } else {
             // EPERM：不能留记录，线程策略保持原样
             assert!(rt_owned_raw(tid).is_none(), "失败的提升不能留下所有权记录");

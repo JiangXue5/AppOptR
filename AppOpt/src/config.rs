@@ -753,9 +753,17 @@ pub fn close_like(p: &str) -> bool {
 }
 
 pub fn split_single_line(body: &str) -> Option<(&str, &str, &str)> {
+    // 两种写法都要认：
+    //   `pkg{thread}=cpus`   —— 2.6 起一直有效的老写法，配置里到处都是
+    //   `pkg { thread=cpus }` —— README 说明的块内联写法，`}` 落在行尾
+    // 原来只在 `=` 左边找 `}`，等于把第二种判成「包名 pkg{thread、核 cpus}」，
+    // 整行只留一条「格式无效」
+    let body = body.trim_end();
+    let body = body.strip_suffix('}').map(str::trim_end).unwrap_or(body);
     let eq = body.rfind('=')?;
     let cpus = body[eq + 1..].trim();
-    let left = body[..eq].trim_end().strip_suffix('}')?.trim_end();
+    let left = body[..eq].trim_end();
+    let left = left.strip_suffix('}').map(str::trim_end).unwrap_or(left);
     let ob = left.find('{')?;
     let (pkg, thread) = (left[..ob].trim(), left[ob + 1..].trim());
     (!pkg.is_empty() && !thread.is_empty()).then_some((pkg, thread, cpus))
@@ -838,6 +846,17 @@ fn add_rule(
     cpus_spec: &str,
 ) -> bool {
     if pkg.is_empty() || pkg.len() >= MAX_PKG_LEN || thread.len() >= MAX_THREAD_LEN {
+        return false;
+    }
+    // `{` / `}` 只属于块语法。走到这里还带着它们，说明是一行没闭合或者
+    // 写坏的单行块：`com.a{UnityMain=0-3` 会变成包名 `com.a{UnityMain`，
+    // 永远匹配不到任何进程。明确判错好过留下一条垃圾规则
+    if pkg.bytes().any(|b| b == b'{' || b == b'}') {
+        return false;
+    }
+    // 内核 comm 最长 15 字节（TASK_COMM_LEN - 1），更长的字面量永远匹配不到。
+    // 带通配符的除外：`*` 可以吃空串，长 pattern 仍可能命中短线程名
+    if thread.len() > 15 && !thread.contains(['*', '?']) {
         return false;
     }
     if pkg
@@ -1269,9 +1288,13 @@ fn load_config_with(
     let mut rt_apps: Vec<String> = Vec::new();
 
     for (idx, line) in content.lines().enumerate() {
-        let p = line.trim();
         // 行号从 1 起，与编辑器里看到的一致
         let no = idx + 1;
+        // 注释剥离必须与规则行共用一套。不剥的话 `@rt=off  # 先关掉` 里的
+        // `off   # 先关掉` 不命中任何已知取值，会落到「rt = 线程名列表」的
+        // 兜底分支，把 off 和 # 一起当名字——RT 从关变成全线开启，而且
+        // 计数为 0，用户看不到任何告警
+        let p = strip_comment(line).trim();
         if p.is_empty() || p.starts_with('#') || p.starts_with("//") {
             continue;
         }
@@ -2366,6 +2389,58 @@ mod tests {
             }
             other => panic!("期望名字列表，得到 {:?}", other),
         }
+    }
+
+    /// 指令行必须和规则行一样剥注释。不剥的话 `@rt=off  # 先关掉` 的值不命中
+    /// "off"，落到「rt = 名字列表」的兜底分支，RT 从关变成全线开启，
+    /// 而且 `fails` 计数为 0——用户看不到任何异常
+    #[test]
+    fn at_directive_strips_trailing_comment() {
+        let off = cfg_of("at_off", "@rt=off  # 先关掉，等验证完再开\ncom.a=0-1\n");
+        assert!(off.rt.is_off(), "带注释的 off 必须仍是 off");
+        let off2 = cfg_of("at_off2", "@rt=off // 先关掉\ncom.a=0-1\n");
+        assert!(off2.rt.is_off());
+
+        // 同根因的其它表现：`@group=mask` 被注释带成「接管」，语义正好反过来
+        let g = cfg_of("at_group", "@group=mask  # 退回 2.6.1\ncom.a=0-1\n");
+        assert!(!g.group_own, "带注释的 mask 不能反转成接管组");
+
+        let b = cfg_of("at_bl", "@blacklist=com.b  # IM\ncom.a=0-1\n");
+        assert_eq!(b.blacklist.len(), 1, "注释不能被当成第二个包名");
+        assert!(b.blacklist.contains("com.b"));
+    }
+
+    /// README 文档化的单行块写法 `pkg { thread=cpus }` 必须能解析
+    #[test]
+    fn single_line_block_is_accepted() {
+        let cfg = cfg_of("sl_block", "com.a { UnityMain=hp-core }\n");
+        assert_eq!(cfg.rules.len(), 1);
+        assert_eq!(cfg.rules[0].pkg, "com.a");
+        assert_eq!(cfg.rules[0].thread, "UnityMain");
+        assert_eq!(cfg.rules[0].cpus.to_range_string(), "6-7");
+
+        // 不带空格也得能过
+        let tight = cfg_of("sl_tight", "com.b{UnityMain=4-5}\n");
+        assert_eq!(tight.rules.len(), 1);
+        assert_eq!(tight.rules[0].cpus.to_range_string(), "4-5");
+
+        // 未闭合：不能退化成一条叫 `com.c{UnityMain` 的垃圾规则
+        let bad = cfg_of("sl_bad", "com.c{UnityMain=4-5\n");
+        assert!(
+            bad.rules.iter().all(|r| !r.pkg.contains('{')),
+            "带 `{{` 的包名必须判成格式错误"
+        );
+    }
+
+    /// 内核 comm 最长 15 字节，更长的字面量永远匹配不到
+    #[test]
+    fn overlong_thread_name_is_rejected() {
+        let long = cfg_of("thr_long", "com.a{VeryLongThreadName16=4-5\n");
+        assert!(long.rules.is_empty(), "超长线程名应判格式错误");
+
+        // 通配符可以吃空串，长 pattern 仍允许
+        let glob = cfg_of("thr_glob", "com.a{VeryLongThreadNam*=4-5\n");
+        assert_eq!(glob.rules.len(), 1);
     }
 
     /// λmod 的三档范围与分应用名单

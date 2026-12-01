@@ -658,12 +658,24 @@ pub fn affinity_apply(
             diag::note(reason, &AffinityOutcome::Set, true);
             // 定期校验必须回读确认：内核返回 0 不代表生效，cpuset 会把
             // 写入的集合和 effective_cpus 求交，交集不足时下一次读回还是旧值
+            //
+            // 两种「不一致」的处理必须分开，否则会用一个错误掩盖另一个：
+            // - Trimmed：目标里有核不在生效集合里（组裁剪、大簇下电）。
+            //   再写一万次结果都一样，记下来停 5 分钟，别每轮空转
+            // - Stray：回读的是完全另一个集合。这不是「写不进」，是别人
+            //   改的（taskset、LKT/Uperf、厂商调度）。停 5 分钟等于放任
+            //   线程被改走五分钟，下一轮必须重试
             if reason == ApplyReason::Sync
                 && let Some(after) = CpuSet::get_affinity(tid)
-                && after != *cpus
             {
-                stuck_mark(tid, cpus);
-                diag::note_ineffective(tid, comm, cpus, &after);
+                match classify_readback(cpus, &after) {
+                    Readback::Exact => {}
+                    Readback::Trimmed => {
+                        stuck_mark(tid, cpus);
+                        diag::note_ineffective(tid, comm, cpus, &after);
+                    }
+                    Readback::Stray => diag::note_ineffective(tid, comm, cpus, &after),
+                }
             }
             (AffinityOutcome::Set, true)
         }

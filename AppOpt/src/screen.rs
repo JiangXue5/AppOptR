@@ -81,7 +81,11 @@ fn class_entries(dir: &str) -> Vec<String> {
     let mut out: Vec<String> = match fs::read_dir(dir) {
         Ok(entries) => entries
             .flatten()
-            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            // 必须用 `path().is_dir()`：`DirEntry::file_type()` 不跟随符号链接，
+            // 而 `/sys/class/backlight/<dev>`、`/sys/class/drm/card0-DSI-1`
+            // 正是内核 class 目录下的软链——用 file_type 会把它们全过滤掉，
+            // 没有厂商 screen_state 节点的机型因此恒判「亮屏」，息屏永不生效
+            .filter(|e| e.path().is_dir())
             .filter_map(|e| e.file_name().to_str().map(|n| n.to_string()))
             .map(|n| format!("{}/{}", dir, n))
             .collect(),
@@ -268,6 +272,25 @@ mod tests {
     fn missing_screen_state_falls_to_backlight() {
         let root = tmp("no-state");
         write(&root.join("backlight/panel0/actual_brightness"), "0\n");
+        let p = Paths {
+            screen_state: root.join("screen_state").to_string_lossy().to_string(),
+            backlight: root.join("backlight").to_string_lossy().to_string(),
+            drm: root.join("drm").to_string_lossy().to_string(),
+        };
+        assert_eq!(probe_with(&p), (false, "backlight"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 真机型上 `/sys/class/backlight/<dev>` 是软链而不是目录。
+    /// `DirEntry::file_type()` 不跟随软链，用它做过滤会让两个回退判据
+    /// 全部为空、恒返回「亮屏」——单测用真目录造的数据看不出这一点
+    #[test]
+    fn backlight_symlink_is_followed() {
+        let root = tmp("symlink");
+        let real = root.join("devices/panel0");
+        write(&real.join("actual_brightness"), "0\n");
+        fs::create_dir_all(root.join("backlight")).expect("建 class 目录");
+        std::os::unix::fs::symlink(&real, root.join("backlight/panel0")).expect("建软链");
         let p = Paths {
             screen_state: root.join("screen_state").to_string_lossy().to_string(),
             backlight: root.join("backlight").to_string_lossy().to_string(),

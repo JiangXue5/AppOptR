@@ -1211,8 +1211,10 @@ mod tests {
         let mut topo = CpuTopology::empty();
         topo.all_tiers = vec![a, b];
         let tiers = build_tiers(&topo);
-        if tiers.len() != 2 {
-            return; // 容器里读不到 online 时退化，跳过
+        // `build_tiers` 会按在线核裁剪：4 核沙箱里 2+6 会变成 2+2，
+        // 只判层数就断言 rho 必然失败。裁剪后核数与构造一致才断言
+        if tiers.len() != 2 || tiers[0].cpus.count() != 2 || tiers[1].cpus.count() != 6 {
+            return; // 容器里在线核不够，跳过
         }
         assert!((tiers[0].rho - 0.25).abs() < 1e-9, "{:?}", tiers);
         assert!((tiers[1].rho - 0.75).abs() < 1e-9);
