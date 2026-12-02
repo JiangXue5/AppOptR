@@ -1600,9 +1600,8 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         tag(
             "裁剪",
             &format!(
-                "{} 个线程写入返回成功但回读仍不一致（组把它裁掉），已暂停重绑 {} 秒，本轮跳过 {} 次",
+                "{} 个线程写入返回成功但回读仍不一致（组把它裁掉），按 30/120/300 秒退避，本轮跳过 {} 次",
                 ineff_n,
-                crate::apply_affinity::STUCK_PAUSE.as_secs(),
                 stuck
             ),
         );

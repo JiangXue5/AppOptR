@@ -192,35 +192,56 @@ pub fn cpuset_paused() -> bool {
 /// 写进去又被裁掉的线程。这类线程每轮都会「读回不一致 → 再写 → 还是不一致」，
 /// 几百个线程反复迁移会持续打断正在跑渲染的核，是 S7 之外最大的抖动源。
 /// 对它们暂停重绑，保留内核当前值，等 cpuset 侧修好或线程重建
-pub(crate) const STUCK_PAUSE: Duration = Duration::from_secs(300);
+/// 「写进去也被裁」的暂停阶梯（秒）。
+///
+/// 一次 `Trimmed` 可能只是核刚好下电一瞬间，直接停 5 分钟会把游戏里最痛的
+/// 那一下钉死：大核下电 → 写不进 → 30 秒后重试，而不是 300 秒后。
+/// 同目标连续命中才升级，目标一变就从头算
+pub(crate) const STUCK_BACKOFF: [u64; 3] = [30, 120, 300];
 const STUCK_CAP: usize = 2048;
 
-/// 暂停记录必须带上「当时写的是哪个集合」。
+/// 暂停记录：到期时刻 + 当时的目标集合 + 连续命中次数。
 ///
 /// 只按 tid 记的话，用户把规则从「写不进的 4-6」改成「写得到的 4-5」之后，
-/// 新目标明明能生效，这条线程却还要在暂停期里被跳过五分钟——期间被系统
-/// 改写也不会纠正。目标一变就作废，是这里唯一的失效条件
-static STUCK: Mutex<Option<std::collections::HashMap<i32, (Instant, CpuSet)>>> = Mutex::new(None);
+/// 新目标明明能生效，这条线程却还要在暂停期里被跳过——期间被系统改写也不会
+/// 纠正。目标一变就作废，是最基本的失效条件；「回读是否仍是目标的真子集」
+/// 由调用方结合当前状态判断，见 `stuck_holds`
+#[derive(Clone, Copy)]
+struct StuckRec {
+    until: Instant,
+    cpus: CpuSet,
+    hits: u8,
+}
+
+static STUCK: Mutex<Option<std::collections::HashMap<i32, StuckRec>>> = Mutex::new(None);
+
+/// 暂停期是否还该生效。
+///
+/// 不只看时间：`Trimmed`（回读是目标的真子集）才是「写进去被裁」这个结论的
+/// 前提。回读变成别的集合，说明线程被改走、或者组已经放宽，前提没了，
+/// 必须立刻重试——否则退避期就成了「放任被改写」的窗口
+fn stuck_holds(curr: Option<&CpuSet>, target: &CpuSet) -> bool {
+    curr.is_some_and(|a| a.count() > 0 && a != target && a.subset_of(target))
+}
 
 fn stuck_hit(tid: i32, target: &CpuSet) -> bool {
     let mut guard = lock_ignore_poison(&STUCK);
-    let map = guard.get_or_insert_with(std::collections::HashMap::new);
-    match map.get(&tid) {
-        Some(&(until, ref cpus)) => {
-            if *cpus != *target {
-                // 目标变了：上次「写不进」的结论对新目标不成立
-                map.remove(&tid);
-                return false;
-            }
-            if Instant::now() < until {
-                true
-            } else {
-                map.remove(&tid);
-                false
-            }
-        }
-        None => false,
+    let Some(map) = guard.as_mut() else {
+        return false;
+    };
+    let Some(rec) = map.get(&tid) else {
+        return false;
+    };
+    if rec.cpus != *target {
+        // 目标变了：上次「写不进」的结论对新目标不成立
+        map.remove(&tid);
+        return false;
     }
+    let hold = Instant::now() < rec.until;
+    if !hold {
+        map.remove(&tid);
+    }
+    hold
 }
 
 fn stuck_mark(tid: i32, target: &CpuSet) {
@@ -228,9 +249,31 @@ fn stuck_mark(tid: i32, target: &CpuSet) {
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
     if map.len() >= STUCK_CAP {
         let now = Instant::now();
-        map.retain(|_, &mut (until, _)| until > now);
+        map.retain(|_, r| r.until > now);
     }
-    map.insert(tid, (Instant::now() + STUCK_PAUSE, *target));
+    let hits = map
+        .get(&tid)
+        .filter(|r| r.cpus == *target)
+        .map(|r| r.hits.saturating_add(1))
+        .unwrap_or(1);
+    let step = (hits.saturating_sub(1) as usize).min(STUCK_BACKOFF.len() - 1);
+    map.insert(
+        tid,
+        StuckRec {
+            until: Instant::now() + Duration::from_secs(STUCK_BACKOFF[step]),
+            cpus: *target,
+            hits,
+        },
+    );
+}
+
+/// 当前状态已经不属于「被裁」：撤掉暂停，让这一轮照常重试
+fn stuck_clear(tid: i32) {
+    if let Ok(mut g) = STUCK.lock()
+        && let Some(map) = g.as_mut()
+    {
+        map.remove(&tid);
+    }
 }
 
 /// 生效集合变了（热插拔、组被重配、目录重建）：所有「写不进」的判断都是
@@ -247,7 +290,7 @@ pub fn stuck_count() -> usize {
     let now = Instant::now();
     guard
         .as_ref()
-        .map(|m| m.values().filter(|&&(until, _)| until > now).count())
+        .map(|m| m.values().filter(|r| r.until > now).count())
         .unwrap_or(0)
 }
 
@@ -593,19 +636,27 @@ pub fn affinity_apply(
     comm: &str,
     verify_group: bool,
 ) -> (AffinityOutcome, bool) {
+    // 当前亲和只读一次：暂停判据和「已一致」短路都要用，分开读就是两次
+    // sched_getaffinity，而这条路径每秒要跑几百次
+    let curr_now = CpuSet::get_affinity(tid);
     // 上一轮已经证明「写进去也会被裁」，这一轮别再动它：
-    // 反复迁移只会把线程在簇之间踢来踢去
+    // 反复迁移只会把线程在簇之间踢来踢去。
+    // 但暂停只对同一类失败有效：回读已经不是目标的子集，说明线程被改走、
+    // 或者组放宽了，前提没了，必须立刻重试
     if reason == ApplyReason::Sync && stuck_hit(tid, cpus) {
-        diag::note_stuck();
-        // 不能报 Set：调用方会把它算成「此刻已经一致」，而线程实际在别处
-        return (AffinityOutcome::Stuck, false);
+        if stuck_holds(curr_now.as_ref(), cpus) {
+            diag::note_stuck();
+            // 不能报 Set：调用方会把它算成「此刻已经一致」，而线程实际在别处
+            return (AffinityOutcome::Stuck, false);
+        }
+        stuck_clear(tid);
     }
     // sched_getaffinity 短路，已符合目标零开销返回。
     // 但「掩码对」不等于「接管成功」：线程可能仍在 top-app，系统下一次状态
     // 变化就会把亲和性收敛回组允许集合。verify_group 为真时补一次组归属
     let mut mask_same = false;
-    if let Some(curr) = CpuSet::get_affinity(tid) {
-        if curr == *cpus {
+    if let Some(curr) = curr_now.as_ref() {
+        if *curr == *cpus {
             if !verify_group {
                 diag::note(reason, &AffinityOutcome::Set, false);
                 return (AffinityOutcome::Set, false);
@@ -614,7 +665,7 @@ pub fn affinity_apply(
         } else if reason == ApplyReason::Sync {
             // 只有真的不一致才叫漂移：补组时掩码本来是对的，
             // 记成漂移会让人以为系统在改写
-            diag::note_drift(tid, comm, cpus, &curr);
+            diag::note_drift(tid, comm, cpus, curr);
         }
     }
     // None 表示这条路径明确不碰 cpuset（S7 迁移）。cgroup 迁移比
@@ -891,6 +942,14 @@ mod tests {
     /// STUCK 是全局表，这两个用例都断言整表状态，并行跑会互相清掉
     static STUCK_LOCK: Mutex<()> = Mutex::new(());
 
+    /// 距离暂停到期的剩余秒数，用于断言退避档位
+    fn stuck_remaining(tid: i32) -> Option<u64> {
+        let g = lock_ignore_poison(&STUCK);
+        let m = g.as_ref()?;
+        m.get(&tid)
+            .map(|r| r.until.saturating_duration_since(Instant::now()).as_secs())
+    }
+
     /// 暂停记录绑定目标集合：规则从「写不进的 4-6」改成「写得到的 4-5」后，
     /// 新目标必须立刻能过闸。只按 tid 记会让用户改完配置还要等满五分钟
     #[test]
@@ -911,7 +970,14 @@ mod tests {
         {
             let mut g = lock_ignore_poison(&STUCK);
             let m = g.as_mut().unwrap();
-            m.insert(tid, (Instant::now() - Duration::from_secs(1), blocked));
+            m.insert(
+                tid,
+                StuckRec {
+                    until: Instant::now() - Duration::from_secs(1),
+                    cpus: blocked,
+                    hits: 1,
+                },
+            );
         }
         assert!(!stuck_hit(tid, &blocked), "过期记录应被清掉");
     }
@@ -930,24 +996,48 @@ mod tests {
         assert!(!stuck_hit(990_002, &a));
     }
 
-    /// 暂停期内不能报「已一致」：线程此刻跑在别的核上。
-    /// 周期校验按 `Set` 给它记一次 ok，总账里的「一致」就比实际高，
-    /// 用户看到的是虚假的健康
+    /// 暂停只对「回读仍是目标的真子集」有效。
+    ///
+    /// 回读变成别的集合，说明线程被改走或组放宽了，前提没了，必须立刻重试；
+    /// 否则退避期就成了「放任被改写」的窗口
     #[test]
-    fn stuck_sync_is_not_reported_as_set() {
+    fn stuck_holds_only_while_still_trimmed() {
+        let target = set("4-6");
+        assert!(stuck_holds(Some(&set("4-5")), &target), "真子集才算同类裁剪");
+        assert!(
+            !stuck_holds(Some(&set("0-3")), &target),
+            "被改走必须立刻重试"
+        );
+        assert!(
+            !stuck_holds(Some(&set("4-7")), &target),
+            "组放宽后必须重试"
+        );
+        assert!(!stuck_holds(Some(&set("")), &target), "空集不算裁剪");
+        assert!(!stuck_holds(Some(&target), &target), "已一致不需要暂停");
+        assert!(!stuck_holds(None, &target), "线程没了不该留着记录");
+    }
+
+    /// 连续命中才升级退避：第一次 30 秒，第三次封顶 300 秒；
+    /// 目标一变命中次数归零
+    #[test]
+    fn stuck_backoff_escalates_only_on_same_target() {
         let _g = lock_ignore_poison(&STUCK_LOCK);
-        let topo = CpuTopology::empty();
-        let tid = self_tid();
-        // 目标必须与当前亲和不同，否则「已一致」本来就成立，断言没意义
-        let mut target = set("4-6");
-        if CpuSet::get_affinity(tid).is_some_and(|c| c == target) {
-            target = set("0-1");
-        }
-        stuck_mark(tid, &target);
-        let (outcome, wrote) =
-            affinity_apply(tid, &target, None, &topo, ApplyReason::Sync, "", false);
-        assert_eq!(outcome, AffinityOutcome::Stuck, "暂停期不能报 Set");
-        assert!(!wrote);
+        let tid = 990_004;
+        let a = set("4-6");
+        let b = set("4-5");
+
+        stuck_mark(tid, &a);
+        let first = stuck_remaining(tid).unwrap();
+        assert!(first <= 30, "首次退避不超过 30 秒，实际 {first} 秒");
+
+        stuck_mark(tid, &a);
+        let second = stuck_remaining(tid).unwrap();
+        assert!(second > 30, "同目标第二次应升级，实际 {second} 秒");
+
+        // 目标变了：命中次数重置，回到第一档
+        stuck_mark(tid, &b);
+        let reset = stuck_remaining(tid).unwrap();
+        assert!(reset <= 30, "换目标后回到首档，实际 {reset} 秒");
         reset_stuck();
     }
 }

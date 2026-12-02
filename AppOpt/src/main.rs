@@ -7,6 +7,7 @@ mod arbiter;
 mod auto_assign;
 mod background;
 mod cache;
+mod cgwatch;
 mod config;
 mod cpuset;
 mod diag;
@@ -493,6 +494,12 @@ fn main() {
         let interval = CHECK_INTERVAL.load(Ordering::Relaxed).max(1);
         let mode = MODE_FORCE.load(Ordering::Relaxed);
 
+        // 系统桶监听只依赖 cpuset 路径，与 eBPF / proc 模式无关。
+        // `spawn` 是幂等的，每轮调用只在首次真正起线程
+        if cfg.topo.cpuset_enabled {
+            crate::cgwatch::spawn();
+        }
+
         // 热插拔会让 cpuset 重算 effective_cpus 并重置组内线程亲和性，
         // 是「刚才绑住了、过一会儿又散了」最常见的成因，必须留下时间点
         diag::watch_cpu_online();
@@ -712,7 +719,18 @@ fn main() {
         }
 
         if let Some(es) = ebpf_state.as_mut() {
-            match es.event_rx.recv_timeout(Duration::from_secs(1)) {
+            // 200ms 一轮：系统桶被写过时最多等这么久就能进下一轮对账，
+            // 而空闲下每秒 5 次唤醒只做一次 recv + 几次原子读，不碰 /proc。
+            // 息屏回退 1 秒——迁移事件少，但 pending 仍会被看到，不至于
+            // 因为息屏就完全不管
+            let wait = if cgwatch::pending() {
+                Duration::ZERO
+            } else if relax {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_millis(200)
+            };
+            match es.event_rx.recv_timeout(wait) {
                 Ok(event) => {
                     event_dispatch(&event, &cfg, es);
                     while let Ok(event) = es.event_rx.try_recv() {
@@ -726,11 +744,20 @@ fn main() {
             }
 
             // 息屏时复查降到 60 秒：事件仍逐个处理，新建线程的首次绑定不受影响，
-            // 只是「已绑定线程是否被外部改写」这件事没那么急
-            let ebpf_gap = if relax { 60 } else { 3 * interval };
+            // 只是「已绑定线程是否被外部改写」这件事没那么急。
+            // 有系统桶写入时不等周期，立刻跑一轮
+            let ebpf_gap = if cgwatch::pending() {
+                0
+            } else if relax {
+                60
+            } else {
+                3 * interval
+            };
             if resume_now || affinity_deadline.elapsed() >= Duration::from_secs(ebpf_gap) {
                 affinity_check(es, &cfg);
                 affinity_deadline = Instant::now();
+                // 一轮结束才清：进门就清会把这一轮期间新到的写入吞掉
+                cgwatch::clear();
             }
 
             // RingBuf 满时事件会静默丢失，60 秒对账一次，命中丢失即全量重扫
@@ -746,7 +773,13 @@ fn main() {
             cache_sync(&cfg, cache);
             // 息屏时降到 60 秒；force_affinity（新线程、配置变更、回退重建）
             // 仍然立即执行，否则息屏期间新启动的应用会迟迟绑不上
-            let proc_gap = if relax { 60 } else { 5 * interval };
+            let proc_gap = if cgwatch::pending() {
+                0
+            } else if relax {
+                60
+            } else {
+                5 * interval
+            };
             if resume_now
                 || affinity_deadline.elapsed() >= Duration::from_secs(proc_gap)
                 || cache.force_affinity
@@ -756,8 +789,15 @@ fn main() {
                 for _ in cache.cache.affinity_sync(&cfg) {}
                 affinity_deadline = Instant::now();
                 cache.force_affinity = false;
+                cgwatch::clear();
             }
-            thread::sleep(Duration::from_secs(interval));
+            // sleep 不可中断，切成 100ms 片才能在系统桶被写时提前醒来。
+            // 循环体（含 cache_sync 的 /proc 扫描）仍然每 interval 走一遍，
+            // 这里只是把等待切碎，不改变扫描频率
+            let wake = Instant::now() + Duration::from_secs(interval);
+            while Instant::now() < wake && !cgwatch::pending() {
+                thread::sleep(Duration::from_millis(100));
+            }
         }
 
         if ebpf_dead {
