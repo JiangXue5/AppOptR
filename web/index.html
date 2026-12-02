@@ -812,7 +812,10 @@
       .cand { display: flex; flex-direction: column; gap: 6px; padding: 12px var(--in); }
       .cand + .cand { border-top: 1px solid var(--line2); }
       .cand-th { font-size: 14px; font-weight: 600; }
-      .cand-more { width: calc(100% - 2 * var(--in)); margin: 8px var(--in) 14px; }
+      /* 底部操作行：两个按钮平分宽度。别用 .btn.wide —— 它的 width:100% 会盖掉这里的宽度，
+         再加上左右 margin 直接顶出卡片，右侧被 .card 的 overflow:hidden 裁成直角 */
+      .cand-foot { display: flex; gap: 8px; margin: 10px var(--in) 14px; }
+      .cand-foot .btn { flex: 1 1 0; min-width: 0; min-height: 42px; border-radius: 14px; font-size: 14px; white-space: nowrap; }
 
       /* 5.3 调度 */
       .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-top: 12px; }
@@ -3826,17 +3829,74 @@
                 "</button></div></div>",
             )
             .join("") +
-          (items.length > 3
-            ? '<button class="btn ghost wide cand-more" id="cand-more">' +
-              (candAll ? "收起" : "查看全部 " + items.length + " 条") +
-              "</button>"
+          (items.length > 1
+            ? '<div class="cand-foot">' +
+              '<button class="btn" id="cand-accept-all">全部采纳 ' +
+              items.length +
+              " 条</button>" +
+              (items.length > 3
+                ? '<button class="btn ghost" id="cand-more">' + (candAll ? "收起" : "查看全部") + "</button>"
+                : "") +
+              "</div>"
             : "") +
           "</div>";
         mount(box, html, html);
       }
+      /* 一键采纳：后端没有批量接口，逐条串行打 /api/candidate/accept。
+         串行而非并发——每条都会改写配置文件并触发一次 config_reload_now。
+         失败不中断，最后汇总；撤销只回滚已经写成功的那些 */
+      async function acceptAllCand(btn) {
+        const items = (S.cand || []).slice();
+        if (!items.length) return;
+        busy(btn, true, "采纳中…");
+        const done = [];
+        let failed = 0,
+          lastErr = "";
+        for (const c of items) {
+          try {
+            await api("/api/candidate/accept", { pkg: c.pkg, thread: c.thread });
+            done.push(c);
+          } catch (e) {
+            failed++;
+            lastErr = e.message;
+          }
+        }
+        busy(btn, false);
+        await loadCand();
+        await loadRules();
+        if (!done.length) {
+          toast("采纳失败：" + (lastErr || "未知错误"), { type: "err" });
+          return;
+        }
+        const opt = { ms: failed ? 8e3 : 6e3 };
+        if (failed) opt.type = "err";
+        opt.action = {
+          label: "撤销",
+          fn: async () => {
+            try {
+              for (const c of done) await api("/api/rule/del", { pkg: c.pkg, thread: c.thread || "" });
+              toast("已撤销 " + done.length + " 条");
+              await loadRules();
+              await loadCand();
+            } catch (e) {
+              toast("撤销失败：" + e.message, { type: "err" });
+            }
+          },
+        };
+        toast(
+          failed
+            ? "已采纳 " + done.length + " 条，" + failed + " 条失败：" + lastErr
+            : "已采纳 " + done.length + " 条推荐规则",
+          opt,
+        );
+      }
       $("r-cand").addEventListener("click", async (e) => {
         const ok = e.target.closest("[data-cok]"),
           no = e.target.closest("[data-cno]");
+        if (e.target.closest("#cand-accept-all")) {
+          acceptAllCand(e.target.closest("#cand-accept-all"));
+          return;
+        }
         if (e.target.closest("#cand-more")) {
           candAll = !candAll;
           loadCand();
