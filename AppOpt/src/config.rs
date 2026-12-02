@@ -906,14 +906,12 @@ fn add_rule(
     if pkg.len() >= MAX_PKG_LEN {
         return Err(RuleReject::Bad("包名超过 127 字节".into()));
     }
-    // `pkg{pkg}=cpus`：花括号里又写了一遍包名。这是最常见的误写——用户
-    // 以为花括号是「作用范围」，实际它是「线程名」。报「线程名超过 15 字节」
-    // 会把人带到错误方向：他确实写了 17 字节，但那 17 字节是包名
-    if !thread.is_empty() && thread == pkg {
-        return Err(RuleReject::Bad(Cow::Owned(format!(
-            "花括号里写的是包名 `{thread}`，不是线程名；给整个应用写规则去掉花括号，直接写 `{pkg}={cpus_spec}`"
-        ))));
-    }
+    // `pkg{pkg}=cpus` 不是误写：安卓进程的主线程 comm 就是进程名，通常
+    // 与包名一字不差（`com.tencent.mm`、`com.tencent.tim` 都是这样）。
+    // 这类规则的作用是「只绑主线程、不动同进程其它线程」，与包级规则
+    // `pkg=cpus`（整包所有线程）完全不同，必须按普通线程名处理。
+    // 超过 15 字节时走下面的截断：主线程的 comm 同样被内核截过，截断后
+    // 恰好是它真正的名字
     // `{` / `}` 只属于块语法。走到这里还带着它们，说明是一行没闭合或者
     // 写坏的单行块：`com.a{UnityMain=0-3` 会变成包名 `com.a{UnityMain`，
     // 永远匹配不到任何进程。明确判错好过留下一条垃圾规则
@@ -2725,27 +2723,35 @@ mod tests {
         assert_eq!(glob.rules.len(), 1);
         assert_eq!(glob.rules[0].thread, "VeryLongThreadNam*");
 
-        // 花括号里写包名是另一回事：截断成 `com.tencent.mf.` 反而会误匹配
-        // 别的线程，必须硬报错并直接给出正确写法
+        // 花括号里写包名不是误写：安卓主线程 comm 就是进程名，通常与包名
+        // 相同。这条规则只绑主线程，不能当成包级规则，也不能判错
         let mut rules = Vec::new();
-        let err = add_rule(
+        let r = add_rule(
             &mut rules,
-            &topo_of(&[0, 1, 2, 3], &[], &[]),
+            &topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3], &[4, 5, 6]),
+            "com.tencent.mm",
+            "com.tencent.mm",
+            "p-core",
+        );
+        match r {
+            Ok(None) => {}
+            _ => panic!("括号里写包名是合法的主线程规则"),
+        }
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].thread, "com.tencent.mm");
+        assert_eq!(rules[0].pkg, "com.tencent.mm");
+
+        // 超过 15 字节的包名同理：主线程 comm 也被截断，截断后才是真名
+        let mut long = Vec::new();
+        let r = add_rule(
+            &mut long,
+            &topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3], &[4, 5, 6]),
             "com.tencent.mf.uam",
             "com.tencent.mf.uam",
             "p-core",
         );
-        match err {
-            Err(RuleReject::Bad(w)) => {
-                assert!(w.contains("包名"), "要说清楚括号里是包名：{w}");
-                assert!(
-                    w.contains("com.tencent.mf.uam=p-core"),
-                    "要给出整包写法的样子：{w}"
-                );
-            }
-            _ => panic!("括号里写包名应被拒"),
-        }
-        assert!(rules.is_empty());
+        assert!(matches!(r, Ok(Some(_))), "超长的主线程名同样走截断");
+        assert_eq!(long[0].thread, "com.tencent.mf.");
     }
 
     /// 截断要沿字符边界走：6 个汉字 18 字节，不能截出半个字
@@ -2823,7 +2829,7 @@ mod tests {
         let topo = topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3], &[4, 5, 6]);
         let cases = [
             ("com.a", "", "abc", "核集合"),
-            ("com.a", "com.a", "4-5", "包名"),
+            ("com.a", "a\tb", "4-5", "控制字符"),
             ("com.a{}", "", "4-5", "里是空的"),
             (&"c".repeat(128), "", "4-5", "127"),
         ];
