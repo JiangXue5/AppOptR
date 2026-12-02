@@ -27,6 +27,25 @@ pub static CONFIG_FILE: Mutex<String> = Mutex::new(String::new());
 static RELOAD_SIG: AtomicU64 = AtomicU64::new(0);
 static RELOAD_SIG_SET: AtomicBool = AtomicBool::new(false);
 
+/// 拓扑版本。热插拔只把版本号 +1，重解析时发现「版本没应用」就重新读一次
+/// 在线核集合——规则是按在线核求交后落盘的，大簇下线时规则被丢掉，上线后
+/// 不重新解析就永远不会回来。
+///
+/// 用版本号而不是 `AtomicBool` 是为了不丢事件：bool 版本要么清得太早
+/// （读到旧拓扑），要么得配一个重试循环；比大小天然幂等
+static TOPO_EPOCH: AtomicU64 = AtomicU64::new(0);
+static TOPO_APPLIED: AtomicU64 = AtomicU64::new(0);
+
+/// 「读文件 → 解析 → 发布」是三步，配置线程与 Web 的 `config_reload_now()`
+/// 会并发进来（后者有 10 个调用点）。不串行化的话，两次重解析会交错发布，
+/// 「拓扑已应用」的记账也跟着乱
+static RELOAD_LOCK: Mutex<()> = Mutex::new(());
+
+/// 热插拔：拓扑变了，下一次重解析必须重新读在线核集合
+pub fn mark_topo_stale() {
+    TOPO_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
 /// 线程规则的匹配具体度。只由 pattern 形态决定、与线程名无关，
 /// 因此可以在解析阶段预计算一次，匹配时不必比较字符串。
 ///
@@ -817,10 +836,10 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
     // 白名单里多出一个永远匹配不到的键——真机日志里的 `app.komikku.beta{}`
     // 就是这么来的（旁边还有一行正常的 `app.komikku.beta`，等于白写一条）。
     // 单行规则 `pkg{thread=0-3}` 也以 `}` 结尾，但 `}` 前面不是 `{`，不会误判
-    if let Some(head) = p.trim_end().strip_suffix('}') {
-        if head.trim_end().ends_with('{') {
-            return OuterLine::Junk("空块 `{}`：块里至少要写一条 `线程=核集合`");
-        }
+    if let Some(head) = p.trim_end().strip_suffix('}')
+        && head.trim_end().ends_with('{')
+    {
+        return OuterLine::Junk("空块 `{}`：块里至少要写一条 `线程=核集合`");
     }
     let (open, body) = match p.strip_suffix('{') {
         Some(b) => (true, b.trim_end()),
@@ -2182,19 +2201,34 @@ fn content_sig(file: &str, topo: &CpuTopology) -> Option<u64> {
 }
 
 fn config_reload(last_mtime: &mut i64) {
+    // 串行化：配置线程与 Web 的十来个调用点会并发进来，交错发布会让下面
+    // 「拓扑已应用」的记账与实际生效的配置对不上
+    let _serial = lock_ignore_poison(&RELOAD_LOCK);
     let Some(cfg) = lock_ignore_poison(&CURRENT_CONFIG).clone() else {
         return;
     };
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    if let Some(sig) = content_sig(&file, &cfg.topo) {
-        // 内容与拓扑都没变：这次事件只是同一次保存的余波，重解析毫无收益
+    // 热插拔过：重新读在线核集合。`init_cpu_topo` 只用一次系统调用级别的
+    // 代价，而热插拔本来就是低频事件；沿用旧拓扑会让「大簇上线」这件事
+    // 永远反映不到规则里
+    let epoch = TOPO_EPOCH.load(Ordering::Acquire);
+    let topo = if epoch != TOPO_APPLIED.load(Ordering::Acquire) {
+        crate::cpuset::init_cpu_topo()
+    } else {
+        cfg.topo.clone()
+    };
+    if let Some(sig) = content_sig(&file, &topo) {
+        // 内容与拓扑都没变：这次事件只是同一次保存的余波，重解析毫无收益。
+        // 指纹里含在线核集合，指纹相等就说明刚读到的新拓扑与生效的那份等价，
+        // 可以放心把版本记成已应用（否则每次配置变更都要白读一次拓扑）
         if RELOAD_SIG_SET.load(Ordering::Acquire) && RELOAD_SIG.load(Ordering::Relaxed) == sig {
+            TOPO_APPLIED.store(epoch, Ordering::Release);
             return;
         }
         // 内容确实变了：绕过 mtime 门。两次写入落在同一时间戳精度内时，
         // mtime 会相等，光靠它会把真实修改挡在门外
         *last_mtime = -1;
-        let Some(new_cfg) = reload_config(&file, &cfg.topo, last_mtime, cfg.as_ref()) else {
+        let Some(new_cfg) = reload_config(&file, &topo, last_mtime, cfg.as_ref()) else {
             return;
         };
         RELOAD_SIG.store(sig, Ordering::Relaxed);
@@ -2203,17 +2237,21 @@ fn config_reload(last_mtime: &mut i64) {
             let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
             *guard = Some(Arc::new(new_cfg));
         }
+        // 只确认本次真正发布出去的版本；发布失败时不记，
+        // 下一次事件（或下次热插拔）会再试一遍
+        TOPO_APPLIED.store(epoch, Ordering::Release);
         CONFIG_UPDATED.store(true, Ordering::Release);
         return;
     }
     // 读不到内容（正在被写、被删）：按老路走一次，失败就等下一次事件
-    let Some(new_cfg) = reload_config(&file, &cfg.topo, last_mtime, cfg.as_ref()) else {
+    let Some(new_cfg) = reload_config(&file, &topo, last_mtime, cfg.as_ref()) else {
         return;
     };
     {
         let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
         *guard = Some(Arc::new(new_cfg));
     }
+    TOPO_APPLIED.store(epoch, Ordering::Release);
     CONFIG_UPDATED.store(true, Ordering::Release);
 }
 
@@ -2410,6 +2448,15 @@ mod tests {
 
     /// 内容指纹：同一次保存的多个事件必须同值（否则每次都重解析），
     /// 内容或拓扑一变必须不同值（否则真实修改被挡在门外）
+    /// 热插拔只加版本号；重解析发现版本没应用才重新读拓扑。
+    /// 这一跳断了，规则在大簇下线时就永久丢掉了
+    #[test]
+    fn hotplug_bumps_topo_epoch() {
+        let before = TOPO_EPOCH.load(Ordering::Relaxed);
+        mark_topo_stale();
+        assert_eq!(TOPO_EPOCH.load(Ordering::Relaxed), before + 1);
+    }
+
     #[test]
     fn content_sig_dedupes_only_identical_reloads() {
         let t = topo_of(&[0, 1, 2, 3], &[4, 5, 6], &[7]);

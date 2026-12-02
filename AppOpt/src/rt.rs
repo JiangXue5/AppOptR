@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::cache::{ProcCache, TaskEntry};
 use crate::config::{AppConfig, RtMatch};
@@ -186,13 +187,15 @@ impl RtState {
             return false;
         };
 
-        // 一次 getscheduler 同时回答两个问题：
-        // 1) 记录里的线程是否还在按 RT 运行（退出后 tid 复用 / 外部改回 CFS）
+        // 一次 getscheduler（+ 命中时一次 getparam）同时回答两个问题：
+        // 1) 记录里的线程是否还是**我们**设的那份 RT（被外部改回 CFS、
+        //    或被别人换成了自己的 FIFO/RR）
         // 2) 还没接管的线程是否已被系统或其他模块设成 RR/FIFO
-        let realtime = is_realtime(tid);
+        let owner = owner_of(tid);
         let mut owned = owned_tag.is_some();
-        if owned && !realtime {
-            // 记录已经失效。直接丢弃，避免把复用了该 tid 的新线程当成自己提升过的
+        if owned && owner != Owner::Ours {
+            // 记录已经失效。直接丢弃，避免把复用了该 tid 的新线程当成自己提升过的；
+            // 也不对它调 setscheduler——那不是我们的策略，降级等于覆盖别人
             clear_rt(tid);
             owned = false;
         }
@@ -203,7 +206,7 @@ impl RtState {
         // 已接管的记录仍要按配额收敛（`owned` 分支），重复只在「新提升」时拦
         let dup =
             qualified && !owned && crate::lifecycle::rt_named_by_other(pkg, comm, tid, pid);
-        match action(owned, qualified, realtime && !owned, used, max, dup) {
+        match action(owned, qualified, owner == Owner::Foreign, used, max, dup) {
             Action::Keep => {
                 // 线程名会因 rename 变化，规则集合也会随配置变化，记录跟着
                 // 更新，prune 才不会按旧名字旧集合误判。`note_rt` 同时清掉
@@ -232,6 +235,10 @@ impl RtState {
         }
         let mut demote: Vec<i32> = Vec::new();
         let mut forget: Vec<i32> = Vec::new();
+        // 被外部打回 CFS、但配置仍要求 RT：重新提升（P2-2 的核心）
+        let mut reapply: Vec<TaskIdentity> = Vec::new();
+        // 别人设的 RT：只清自己的记录，不对内核做任何操作
+        let mut release: Vec<i32> = Vec::new();
         // 同应用同名只留一条：`note` 已经不会新提第二个，但旧版本留下的
         // 账（以及 eBPF 事件与全量扫描并发时的竞态）可能已经两条都在跑。
         // 这里按 tid 最小保留，剩下的放回 CFS——只清账不够，它们还是 RR
@@ -258,16 +265,45 @@ impl RtState {
             // 每条自有记录一次 stat：只有几十条，换掉「TID 复用无法识别」
             // 这个缺口是值得的。读不到 = 线程已退出
             let now = identity_of(r.tid);
-            match plan(cfg, r, cache.tasks.get(&r.tid), now) {
-                Plan::Keep => {}
-                Plan::Demote => demote.push(r.tid),
-                Plan::Forget => forget.push(r.tid),
+            match verdict(plan(cfg, r, cache.tasks.get(&r.tid), now), owner_of(r.tid)) {
+                Verdict::Idle => {}
+                Verdict::Demote => demote.push(r.tid),
+                Verdict::Forget => forget.push(r.tid),
+                // 只清 RT 那一格：亲和性记录还可能是我们的，不能整条丢
+                Verdict::Release => release.push(r.tid),
+                // 身份与资格都过了才谈得上重升，`now` 一定在
+                Verdict::Reapply => {
+                    if let Some(id) = now {
+                        reapply.push(id);
+                    }
+                }
             }
         }
         for tid in forget {
             // 号已被复用或线程没了：整条账作废。这里不能只清 rt——
             // 一条被复用的 tid 上的亲和性记录同样是别人的
             crate::lifecycle::forget(tid);
+        }
+        for tid in release {
+            clear_rt(tid);
+        }
+        let mut retaken = 0usize;
+        for id in reapply {
+            // 上一条触发熔断（EPERM/ENOSYS）后整条 RT 已关闸，再试只会刷屏
+            if !self.enabled {
+                break;
+            }
+            // 复用 `apply`：EPERM/EACCES 熔断、ESRCH 跳过、失败节流都在里面，
+            // 另写一份 `sched_setscheduler` 只会让两条路径的解释慢慢分叉
+            let Some(e) = cache.tasks.get(&id.tid) else {
+                continue;
+            };
+            if self.apply(id, &e.pkg, &e.comm, &e.cpus) {
+                retaken += 1;
+            }
+        }
+        if retaken > 0 {
+            say_retaken(retaken);
         }
         let n = self.drop_threads(&demote).0;
         if n > 0 {
@@ -431,26 +467,56 @@ impl RtState {
         );
     }
 
+    /// 恢复全局时间片。**写成功才清记录、才删备份**：
+    ///
+    /// 这是整机参数，我们是唯一知道原值的一方。以前写失败也照样删备份，
+    /// 下一次启动的 `restore_stale()` 就无从恢复，全机的 RR 线程会一直
+    /// 跑在 3 ms 上直到用户手动改回——一次 SELinux 瞬态拒绝就够了
     fn restore_timeslice(&mut self) {
-        let Some(old) = self.pending_restore.take() else {
+        // 不 take：失败时要留着它让下次（或下次启动）还能再试
+        let Some(old) = self.pending_restore.clone() else {
             self.applied_ms = None;
             return;
         };
-        // 只还原自己写进去的值。外部已经把参数改成别的值时不覆盖，
-        // 只清理记录与备份，避免「卸载模块顺手改掉别人的配置」
-        if owns_current(self.applied_ms) {
-            let _ = fs::write(RR_TIMESLICE_PATH, format!("{}\n", old));
+        // 读不到当前值：既不能确认是自己的，也不能确认已被别人改过。
+        // 既不能覆盖也不能丢证据，保持现状等下次
+        let Some(cur) = read_timeslice() else {
+            crate::diag_warn!(
+                "读不到 {}，时间片未恢复，备份保留（原值 {} ms）",
+                RR_TIMESLICE_PATH,
+                old.trim()
+            );
+            return;
+        };
+        if owned_value(Some(cur), self.applied_ms) {
+            if let Err(why) = write_timeslice(RR_TIMESLICE_PATH, old.trim()) {
+                crate::diag_warn!(
+                    "恢复时间片失败（{}），备份保留，下次启动再试（原值 {} ms）",
+                    why,
+                    old.trim()
+                );
+                return;
+            }
             crate::diag_say!("时间片已恢复为 {} ms", old.trim());
         } else {
+            // 外部已经把参数改成别的值：不覆盖别人的配置，但内核值已不是
+            // 我们写进去的那个，备份也就没有意义了
             crate::diag_warn!(
                 "时间片已被外部修改，保留现值不覆盖（原值 {} ms）",
                 old.trim()
             );
         }
+        self.clear_restore();
+    }
+
+    /// 确认恢复完成：清记录 + 删备份。只有「内核值已经不是我们的」或
+    /// 「恢复写入并回读成功」两种情况才允许走到这里
+    fn clear_restore(&mut self) {
+        self.pending_restore = None;
+        self.applied_ms = None;
         if let Some(p) = backup_path() {
             let _ = fs::remove_file(&p);
         }
-        self.applied_ms = None;
     }
 }
 
@@ -513,6 +579,36 @@ enum Plan {
     Demote,
     /// 记录对应的线程已经不在了（tid 被别的进程复用）：只丢记录，不碰现承租人
     Forget,
+}
+
+/// `plan()` 的结论再叠一层「内核里现在是谁的策略」，才是真正要执行的动作
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// 什么都不用做
+    Idle,
+    /// 配置仍要求 RT，但线程已经不在 RT 上：重新提升
+    Reapply,
+    /// 不符合策略了：放回 CFS（只对确实是我们设的那条线程做）
+    Demote,
+    /// 别人的 RT：只清账，不动内核
+    Release,
+    /// 线程没了 / tid 被复用：整条账作废
+    Forget,
+}
+
+/// 纯函数：把「配置怎么要求」和「内核里现在是什么」合起来判一次。
+/// 抽出来是因为这一跳的三种组合（自有/外部/被打回）都要能用单测钉住
+fn verdict(p: Plan, owner: Owner) -> Verdict {
+    match p {
+        Plan::Forget => Verdict::Forget,
+        // 别人的 RT：配置不再要求时也不能替它降级，只把记录还回去
+        _ if owner == Owner::Foreign => Verdict::Release,
+        // 配置还要求 RT，内核里却不是 RT 了：系统在 fork/exec、thermal 或
+        // 第三方调度器切换时确实会重置。以前这里返回 Keep 就永远不管了
+        Plan::Keep if owner == Owner::None => Verdict::Reapply,
+        Plan::Keep => Verdict::Idle,
+        Plan::Demote => Verdict::Demote,
+    }
 }
 
 /// `None` 说明线程已经不存在：只丢记录，不对一个不存在的号调
@@ -580,6 +676,18 @@ fn sys_getsched(tid: i32) -> libc::c_int {
     }
 }
 
+fn sys_getparam(tid: i32) -> Option<libc::sched_param> {
+    let mut pa: libc::sched_param = unsafe { std::mem::zeroed() };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_sched_getparam as libc::c_long,
+            tid as libc::c_long,
+            &mut pa as *mut libc::sched_param,
+        )
+    };
+    if r == 0 { Some(pa) } else { None }
+}
+
 /// `sched_getscheduler` 会把 `SCHED_RESET_ON_FORK` 原样带回策略值里。
 ///
 /// 本模块提升时写的正是 `SCHED_RR | SCHED_RESET_ON_FORK`，回读得到
@@ -593,8 +701,34 @@ fn policy_is_realtime(policy: libc::c_int) -> bool {
     p == libc::SCHED_FIFO || p == libc::SCHED_RR
 }
 
-fn is_realtime(tid: i32) -> bool {
-    policy_is_realtime(sys_getsched(tid))
+/// 本模块写入的 RR 优先级。`apply()` 里固定是 1，是「这条线程归我」的
+/// 第二个特征（第一个是 `SCHED_RESET_ON_FORK` 标志）
+const OUR_PRIO: libc::c_int = 1;
+
+/// 一条线程在内核里此刻的策略归属。
+///
+/// 以前只有「是不是 RT」一个布尔量，把外部设的 FIFO 也算成自己的：配置一旦
+/// 撤销 RT，`Demote` 会把它压成 `SCHED_OTHER`，等于替别人关掉了策略。
+/// 拆成三态之后，「别人的 RT」只清账、不碰内核
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owner {
+    /// 我们提升的：RR + `SCHED_RESET_ON_FORK` + 优先级 1
+    Ours,
+    /// 别人设的 RT：FIFO，或 RR 但标志/优先级与我们不同
+    Foreign,
+    /// 不是 RT：被外部打回 CFS，或本来就没提升过
+    None,
+}
+
+fn owner_of(tid: i32) -> Owner {
+    let p = sys_getsched(tid);
+    if !policy_is_realtime(p) {
+        return Owner::None;
+    }
+    let ours = p & !SCHED_RESET_ON_FORK == libc::SCHED_RR
+        && p & SCHED_RESET_ON_FORK != 0
+        && sys_getparam(tid).map(|pa| pa.sched_priority) == Some(OUR_PRIO);
+    if ours { Owner::Ours } else { Owner::Foreign }
 }
 
 fn read_timeslice() -> Option<u32> {
@@ -605,12 +739,21 @@ fn read_timeslice() -> Option<u32> {
         .ok()
 }
 
-/// 当前内核值是否仍是本模块写入的那个。外部改过就说明所有权已不属于我们，
-/// 恢复时不能无脑覆盖
-fn owns_current(applied: Option<u32>) -> bool {
-    owned_value(read_timeslice(), applied)
+/// 写入并回读确认。内核可能把值 clamp 掉（或写进一个只读挂载被静默吞掉），
+/// 只看 `fs::write` 的返回值会把「以为写成功」当成成功，备份随即被删
+fn write_timeslice(path: &str, val: &str) -> Result<(), String> {
+    fs::write(path, format!("{val}\n")).map_err(|e| format!("写入失败（{e}）"))?;
+    let got = fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string());
+    if got.as_deref() != Some(val) {
+        return Err(format!("回读为 {}", got.unwrap_or_else(|| "空".into())));
+    }
+    Ok(())
 }
 
+/// 当前内核值是否仍是本模块写入的那个。外部改过就说明所有权已不属于我们，
+/// 恢复时不能无脑覆盖
 fn owned_value(current: Option<u32>, applied: Option<u32>) -> bool {
     current.is_some() && current == applied
 }
@@ -655,7 +798,10 @@ fn backup_path() -> Option<PathBuf> {
     Some(dir.join(".AppOpt.rt.bak"))
 }
 
-/// 上次进程未能正常退出时，内核里的时间片仍是配置值，这里还原
+/// 上次进程未能正常退出时，内核里的时间片仍是配置值，这里还原。
+///
+/// 写失败或回读不符时**保留备份**：这是最后一次自动恢复的机会，
+/// 删了就只能等用户手动 `sysctl` 改回来
 fn restore_stale() {
     let Some(path) = backup_path() else { return };
     let Ok(s) = fs::read_to_string(&path) else {
@@ -667,8 +813,17 @@ fn restore_stale() {
         let _ = fs::remove_file(&path);
         return;
     }
-    if fs::write(RR_TIMESLICE_PATH, format!("{}\n", old)).is_ok() {
-        crate::diag_warn!("RT 检测到上次异常退出的残留，时间片已恢复为 {} ms", old);
+    match write_timeslice(RR_TIMESLICE_PATH, old) {
+        Ok(()) => crate::diag_warn!("RT 检测到上次异常退出的残留，时间片已恢复为 {} ms", old),
+        Err(why) => {
+            crate::diag_warn!(
+                "上次残留的时间片恢复失败（{}），备份保留在 {}（原值 {} ms）",
+                why,
+                path.display(),
+                old
+            );
+            return;
+        }
     }
     let _ = fs::remove_file(&path);
 }
@@ -689,6 +844,23 @@ fn warn_demote_fail(failed: usize, errno: i32) {
         failed,
         errno
     );
+}
+
+/// 重升播报的节流。系统若每秒把同一条线程打回 CFS，每轮一行会把日志刷满；
+/// 只影响文案，不影响重升本身
+static LAST_RETAKE_LOG: Mutex<Option<Instant>> = Mutex::new(None);
+const RETAKE_LOG_GAP: Duration = Duration::from_secs(60);
+
+fn say_retaken(n: usize) {
+    let mut g = crate::lock_ignore_poison(&LAST_RETAKE_LOG);
+    if let Some(t) = *g
+        && t.elapsed() < RETAKE_LOG_GAP
+    {
+        return;
+    }
+    *g = Some(Instant::now());
+    drop(g);
+    crate::diag_say!("RT 有 {} 个线程被外部打回 CFS，已重新提升", n);
 }
 
 /// 全局实例。RT 调用只发生在新线程或配置重扫时，不在热路径上，
@@ -1271,12 +1443,18 @@ mod tests {
 
         let mut s = state();
         s.reconcile(&cfg, &cache);
-        assert!(rt_owned_raw(tid).is_some(), "仍符合条件的线程不能被降级");
+        // 缓存里没有的线程必须收回，与权限无关
         assert!(
             !crate::lifecycle::ledger_has(GHOST),
             "缓存里没有的线程必须收回"
         );
-        assert_eq!(rt_count(mypid), 1);
+        // 这条线程内核里其实是 CFS（测试进程没有 CAP_SYS_NICE，`seed_rt` 只写账本），
+        // 所以本轮走的是重升分支。容器里重升会 EPERM 并熔断整条 RT，此时账本被
+        // 整体清空是预期行为；有权限的环境（真机）才谈得上「保留记录」
+        if s.enabled {
+            assert!(rt_owned_raw(tid).is_some(), "仍符合条件的线程不能被降级");
+            assert_eq!(rt_count(mypid), 1);
+        }
         handle.thread().unpark();
         let _ = handle.join();
     }
@@ -1570,5 +1748,45 @@ mod tests {
         assert!(!owned_value(Some(5), Some(3)));
         assert!(!owned_value(None, Some(3)));
         assert!(!owned_value(Some(3), None));
+    }
+
+    /// 写失败必须当场被看见。以前只判 `fs::write` 的返回值，
+    /// 内核把值 clamp 掉、或只读挂载静默吞掉，都会当成恢复成功
+    #[test]
+    fn write_timeslice_reports_failure() {
+        let dir = format!("/tmp/appopt_ts_{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 目标是目录：写入必然失败，也不可能被回读误判为成功
+        assert!(write_timeslice(&dir, "100").is_err());
+
+        let f = format!("{dir}/ts");
+        fs::write(&f, "3\n").unwrap();
+        assert!(write_timeslice(&f, "100").is_ok());
+        assert_eq!(fs::read_to_string(&f).unwrap().trim(), "100");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 配置要求与内核状态的全部组合。「配置要 RT、内核已不是 RT」
+    /// 以前落到 Keep（什么都不做），线程就此永久掉回 CFS
+    #[test]
+    fn verdict_covers_every_combination() {
+        use Verdict::*;
+        assert_eq!(verdict(Plan::Keep, Owner::Ours), Idle);
+        assert_eq!(verdict(Plan::Keep, Owner::None), Reapply);
+        assert_eq!(verdict(Plan::Keep, Owner::Foreign), Release);
+        assert_eq!(verdict(Plan::Demote, Owner::Ours), Demote);
+        assert_eq!(verdict(Plan::Demote, Owner::Foreign), Release);
+        assert_eq!(verdict(Plan::Forget, Owner::None), Forget);
+        assert_eq!(verdict(Plan::Forget, Owner::Foreign), Forget);
+    }
+
+    /// 不存在的 tid：getscheduler 返回 -1，必须当成「不是 RT」而不是「别人的 RT」
+    #[test]
+    fn owner_of_missing_thread_is_none() {
+        assert_eq!(owner_of(GHOST), Owner::None);
+        // 跑测试的主线程是 CFS，同样不是 RT
+        let me = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+        assert_eq!(owner_of(me), Owner::None);
     }
 }

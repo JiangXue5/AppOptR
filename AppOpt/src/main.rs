@@ -502,9 +502,15 @@ fn main() {
 
         // 热插拔会让 cpuset 重算 effective_cpus 并重置组内线程亲和性。
         // 生效集合整体变了：先丢缓存，再立刻补一轮，别等周期。
-        // 顺序不能反——缓存里是 5 秒前的旧集合，先跑一轮只会把新掩码判成「被裁」
+        // 顺序不能反——缓存里是 5 秒前的旧集合，先跑一轮只会把新掩码判成「被裁」。
+        //
+        // 还有一条更隐蔽的：规则在解析时就与在线核求过交，大簇下线时
+        // `com.game=6-7` 会被判「目标核一个都用不上」直接丢掉。只重绑不重解析，
+        // 大簇回来以后那条规则也永远不在了
         if diag::watch_cpu_online().is_some() {
             crate::cpuset::invalidate_effective_all();
+            crate::config::mark_topo_stale();
+            crate::config::config_reload_now();
             cgwatch::kick();
         }
 
