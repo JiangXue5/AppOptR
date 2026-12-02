@@ -766,7 +766,17 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
             crate::pmu_allocator::update(&fresh, &cfg.topo);
             // λmod 与配额并行跑：一个报「簇间平不平衡」，一个报「谁该上大核」。
             // 两者都只写快照，不参与任何迁移决策
-            crate::pmu_lambda::update(&fresh, &cfg.topo);
+            //
+            // 带上「落层已被策略固定」的线程：显式规则只准一层、后台降档只给
+            // 小核，这些线程按概率摊进份额只会让 λ 去追它推不动的目标。判据
+            // 交给 λmod——集合跨层说明它在中/大核之间仍有选择权
+            let pinned: HashMap<i32, crate::cpuset::CpuSet> = cache
+                .tasks
+                .iter()
+                .filter(|(_, e)| e.cpus.count() > 0)
+                .map(|(&tid, e)| (tid, e.cpus))
+                .collect();
+            crate::pmu_lambda::update(&fresh, &cfg.topo, &pinned);
         }
     } else {
         // 关掉配额时必须清理：旧的 HINTS/PLAN 否则会一直留到进程退出。

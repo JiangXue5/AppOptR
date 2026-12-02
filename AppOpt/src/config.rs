@@ -445,7 +445,8 @@ impl AppConfig {
     }
 }
 
-/// 构建按包索引，保持规则原有顺序即保持原有并集语义
+/// 构建按包索引。顺序有意义：包级规则是「后写覆盖前写」，线程规则是
+/// 「同档取并集」，两种语义都依赖 `rules` 里的书写顺序
 fn build_rule_index(rules: &[AffinityRule]) -> HashMap<String, PkgRules> {
     let mut index: HashMap<String, PkgRules> = HashMap::new();
     for (i, rule) in rules.iter().enumerate() {
@@ -466,19 +467,43 @@ fn rule_hash(rule: &AffinityRule) -> u64 {
     h.finish()
 }
 
-/// 逐包指纹：同包规则哈希排序后再哈希，保证与书写顺序无关、重复规则可区分
+/// 同一包的包级规则里，实际生效的是**第几条**（`idx` 内的位置，不是
+/// `rules` 的下标）。
+///
+/// 语义是**后写覆盖前写**：配置文件从上往下读，最后一条就是用户最终的意思。
+/// 核集合为空的规则（写的核全离线）跳过，退回上一条仍有效的——直接放空会
+/// 让整包线程失去约束，比「用前一条」更让人意外。
+///
+/// 执行层与配置期告警共用这一处，避免两边各写一套「哪条生效」的推断。
+pub fn effective_pkg_pos(rules: &[AffinityRule], idx: &[usize]) -> Option<usize> {
+    idx.iter().rposition(|&i| rules[i].cpus.count() > 0)
+}
+
+pub fn effective_pkg_rule<'a>(rules: &'a [AffinityRule], idx: &[usize]) -> Option<&'a AffinityRule> {
+    effective_pkg_pos(rules, idx).map(|pos| &rules[idx[pos]])
+}
+
+/// 逐包指纹。
+///
+/// 线程规则与书写顺序无关（同档取并集），哈希前排序；**包级规则按「后写
+/// 覆盖前写」生效，顺序本身就是语义**，所以必须保序——否则用户把两行
+/// 调个位置，指纹不变，已缓存的线程不会重算，改了什么也看不出来。
 fn build_pkg_sig(rules: &[AffinityRule]) -> HashMap<String, u64> {
-    let mut per: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut per: HashMap<String, (Vec<u64>, Vec<u64>)> = HashMap::new();
     for rule in rules {
-        per.entry(rule.pkg.clone())
-            .or_default()
-            .push(rule_hash(rule));
+        let entry = per.entry(rule.pkg.clone()).or_default();
+        if rule.thread.is_empty() {
+            entry.0.push(rule_hash(rule));
+        } else {
+            entry.1.push(rule_hash(rule));
+        }
     }
     per.into_iter()
-        .map(|(pkg, mut hashes)| {
-            hashes.sort_unstable();
+        .map(|(pkg, (pkg_hashes, mut thread_hashes))| {
+            thread_hashes.sort_unstable();
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            hashes.hash(&mut h);
+            pkg_hashes.hash(&mut h);
+            thread_hashes.hash(&mut h);
             (pkg, h.finish())
         })
         .collect()
@@ -1115,17 +1140,39 @@ fn parse_rt_app(arg: &str, default_max: u8) -> Option<(String, AppRt)> {
 /// 日志后面每一句「期望 4-6」都是从这张表推出来的。不打印它，用户拿着
 /// 自己写的配置去核对时只能靠记忆——真机上出现过「我写的是 4-7」与
 /// 「日志说期望 4-6」对不上的争执，实际是规则里另有更窄的一条线程规则
-/// 包级规则多于一条的包名（排序），用于判断「并集提示」要不要重打
+///
+/// 包级规则里「确实被后写覆盖」的包名（排序），用于判断提示要不要重打。
+///
+/// 判据与告警正文完全一致：必须有被盖掉且与生效值不同的集合。仅仅写了两条
+/// 相同规则不算——覆盖与并集结果一样，说了也改变不了任何行为
 fn multi_pkgs(rules: &[AffinityRule]) -> Vec<String> {
-    use std::collections::BTreeMap;
-    let mut cnt: BTreeMap<&str, usize> = BTreeMap::new();
-    for r in rules.iter().filter(|r| r.thread.is_empty()) {
-        *cnt.entry(r.pkg.as_str()).or_default() += 1;
-    }
-    cnt.into_iter()
-        .filter(|(_, n)| *n > 1)
-        .map(|(k, _)| k.to_string())
-        .collect()
+    let index = build_rule_index(rules);
+    let mut out: Vec<String> = index
+        .iter()
+        .filter(|(_, v)| v.pkg_rules.len() > 1)
+        .filter(|(_, v)| overridden_pkg_sets(rules, &v.pkg_rules).is_some())
+        .map(|(k, _)| k.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+/// 一个包的包级规则里，被覆盖掉的集合与最终生效的集合。
+///
+/// 返回 `None` 表示没有「真的被改变」的规则：只有一条，或前几条写的集合
+/// 与生效值相同（重复书写）。告警与重打判据共用这一处，避免一边说「有覆盖」
+/// 一边又不上报。
+fn overridden_pkg_sets(rules: &[AffinityRule], idx: &[usize]) -> Option<(String, Vec<String>)> {
+    let pos = effective_pkg_pos(rules, idx)?;
+    let eff = rules[idx[pos]].cpus.to_range_string();
+    let mut dropped: Vec<String> = idx[..pos]
+        .iter()
+        .map(|&i| rules[i].cpus.to_range_string())
+        .collect();
+    dropped.sort();
+    dropped.dedup();
+    dropped.retain(|s| *s != eff);
+    (!dropped.is_empty()).then_some((eff, dropped))
 }
 
 /// 规则落在哪几个核、进哪个组。热重载比较的就是这一串
@@ -1139,8 +1186,9 @@ fn rule_sig(r: &AffinityRule) -> String {
 
 /// 新旧两份规则按「包名 + 线程」对齐，给出新增 / 修改 / 删除三类描述。
 ///
-/// 同一个 key 可能对应多条规则（包级规则按并集生效），所以值用有序 join
-/// 比较：集合变了就算修改，不区分「换了一条」还是「多了一条」
+/// 同一个 key 可能对应多条规则（包级规则后写覆盖前写，线程规则同档并集），
+/// 所以值用有序 join 比较：集合变了就算修改，不区分「换了一条」还是「多了一条」。
+/// 包级规则的顺序变化也会体现为这一串的变化（`0-3 ＋ 0-7` → `0-7 ＋ 0-3`）
 fn rule_diff(
     old: &[AffinityRule],
     new: &[AffinityRule],
@@ -1801,33 +1849,18 @@ fn load_config_with(
         &rt,
     );
 
-    // 同一包多条包级规则按并集生效，顺序无关；只提示不改变语义。
+    // 同一包多条包级规则：**后写的覆盖前面的**，只有最后一条生效。
     // 热重载时这条结论没变就不再重复——它是配置的性质，不是这次改动。
-    // 光列包名用户没法动手：真正要改的是那几条规则，所以把各自的集合和
-    // 并集结果一并给出（「0-3 + 4-6 → 0-6」）
+    // 光列包名用户没法动手：真正要改的是那几条规则，所以把被盖掉的集合和
+    // 实际生效的集合并排给出（「0-7 + 0-3 → 只有 0-3 生效」）
     let mut multi: Vec<(&str, String)> = rule_index
         .iter()
-        .filter(|(_, v)| v.pkg_rules.len() > 1)
-        .map(|(k, v)| {
-            let mut sets: Vec<String> = v
-                .pkg_rules
-                .iter()
-                .map(|&i| rules[i].cpus.to_range_string())
-                .collect();
-            sets.sort();
-            sets.dedup();
-            let mut union = crate::cpuset::CpuSet::new();
-            for &i in &v.pkg_rules {
-                union.or(&rules[i].cpus);
-            }
-            (
+        .filter_map(|(k, v)| {
+            let (eff, dropped) = overridden_pkg_sets(&rules, &v.pkg_rules)?;
+            Some((
                 k.as_str(),
-                format!(
-                    "{k}（{} → 并集 {}）",
-                    sets.join(" + "),
-                    union.to_range_string()
-                ),
-            )
+                format!("{k}（{} → 只有 {eff} 生效）", dropped.join(" + ")),
+            ))
         })
         .collect();
     multi.sort_by(|a, b| a.0.cmp(b.0));
@@ -1847,8 +1880,8 @@ fn load_config_with(
         crate::diag::tag(
             "警告",
             &format!(
-                "{} 个应用存在多条包级规则，CPU 集合按并集生效（与书写顺序无关，后写的不会覆盖前面的；\
-                 要改就删掉多余的那几条）：{}{}",
+                "{} 个应用写了多条包级规则，只有最后一条生效（前面的会被覆盖）：{}{}；\
+                 要改就删掉多余的那几条",
                 multi.len(),
                 sample,
                 if multi.len() > 3 { " 等" } else { "" }

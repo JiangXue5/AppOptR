@@ -648,6 +648,7 @@ fn lambda_json() -> serde_json::Value {
         "rounds": l.rounds,
         "stable": l.stable,
         "threads": l.threads,
+        "fixed": l.fixed,
         "picks": l.picks.iter().map(|(comm, tid, tier, p)| json!({
             "comm": comm,
             "tid": tid,

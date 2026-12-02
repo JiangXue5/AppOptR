@@ -77,17 +77,21 @@ pub fn thread_affinity<'a>(
 
     let matched = best.is_some();
     if !matched {
-        let mut fallback_seen = false;
-        for &i in &pkg_rules.pkg_rules {
-            let rule = &cfg.rules[i];
-            cpus.or(&rule.cpus);
-            hits += 1;
-            if !fallback_seen {
-                cpuset_dir = rule.cpuset_dir.clone();
-                fallback_seen = true;
-            } else {
-                cpuset_dir.clear();
-            }
+        // 包级规则：**后写的覆盖前面的**，只取最后一条有效规则。
+        //
+        // 旧实现是全部 or 起来。并集看着「都能生效」，实际是把用户后来的
+        // 窄化作废：先写 `com.a=0-7` 再补一条 `com.a=0-3`（想收窄到小核），
+        // 得到的是 0-7——第二条等于没写，且没有任何提示能让人看出这一点。
+        // 覆盖语义与配置文件「后写优先」的通用直觉一致，也让「删掉多余的那
+        // 几条」这条建议真的能改变行为。
+        //
+        // 从后往前找第一条核集合非空的规则：最后一条若因为核全离线被解析
+        // 成空集合，退回上一条仍然有效，比直接放空更接近用户意图
+        if let Some(rule) = crate::config::effective_pkg_rule(&cfg.rules, &pkg_rules.pkg_rules) {
+            cpus = rule.cpus;
+            cpuset_dir = rule.cpuset_dir.clone();
+            // 生效的只有一条，不再记「同档多条取并集」
+            hits = 1;
         }
     }
     let spec = best.unwrap_or(MatchSpecificity::PackageFallback);
@@ -315,8 +319,36 @@ mod tests {
         assert_ne!(cfg1.pkg_sig["com.a"], cfg3.pkg_sig["com.a"]);
     }
 
-    /// 旧实现：所有命中规则无条件 OR。对照测试的基准
-    fn legacy_cpus(pkg: &str, thread: &str, cfg: &AppConfig) -> Option<CpuSet> {
+    /// 包级规则多条时**后写覆盖前写**：最后一条是用户最终的意思。
+    /// 旧实现取并集，先写 `0-7` 再补 `0-3` 得到的仍是 `0-7`，第二条静默失效
+    #[test]
+    fn pkg_rules_last_one_wins() {
+        let cfg = cfg_with("pkgorder", "com.test.game=0-7\ncom.test.game=0-3\n");
+        let got = thread_affinity("com.test.game", "Worker-1", &cfg).unwrap();
+        assert_eq!(got.cpus.to_range_string(), "0-3");
+        assert_eq!(got.hits, 1, "只有一条生效，不该记成同档并集");
+
+        // 反过来写：后一条更宽，就按更宽的来——语义只看顺序，不看宽窄
+        let cfg = cfg_with("pkgorder2", "com.test.game=0-3\ncom.test.game=0-7\n");
+        let got = thread_affinity("com.test.game", "Worker-1", &cfg).unwrap();
+        assert_eq!(got.cpus.to_range_string(), "0-7");
+    }
+
+    /// 顺序变化必须改变逐包指纹，否则热重载认为「规则未变」，已缓存的
+    /// 线程不会按新顺序重算——用户调了两行位置却看不到任何变化
+    #[test]
+    fn pkg_rule_order_changes_signature() {
+        let a = cfg_with("sigord1", "com.test.game=0-3\ncom.test.game=0-7\n");
+        let b = cfg_with("sigord2", "com.test.game=0-7\ncom.test.game=0-3\n");
+        assert_ne!(a.pkg_sig["com.test.game"], b.pkg_sig["com.test.game"]);
+    }
+
+    /// 回归基准：这里刻意用最朴素、逐条扫描的写法重算一遍，与
+    /// `thread_affinity` 的分档实现对照——两者在「无跨档冲突」的配置上必须
+    /// 给出同一个集合。分档、索引、缓存优化改坏了，这条会立刻红。
+    ///
+    /// 语义与现行实现一致：线程规则同档并集、包级规则后写覆盖。
+    fn baseline_cpus(pkg: &str, thread: &str, cfg: &AppConfig) -> Option<CpuSet> {
         let pr = cfg.rule_index.get(pkg)?;
         let mut cpus = CpuSet::new();
         if !thread.is_empty() {
@@ -328,8 +360,8 @@ mod tests {
             }
         }
         if cpus.count() == 0 {
-            for &i in &pr.pkg_rules {
-                cpus.or(&cfg.rules[i].cpus);
+            if let Some(rule) = crate::config::effective_pkg_rule(&cfg.rules, &pr.pkg_rules) {
+                cpus = rule.cpus;
             }
         }
         (cpus.count() > 0).then_some(cpus)
@@ -380,7 +412,7 @@ mod tests {
     /// 两个样本都来自仓库实际分发的配置（`module/`），覆盖「包级 + 线程规则」、
     /// `Thread-[0-9]?` / `Thread-?` / `RenderThread*` 这些真实写法
     #[test]
-    fn shipped_samples_match_legacy_affinity() {
+    fn shipped_samples_match_baseline() {
         let topo = init_cpu_topo();
         for path in ["../module/applist.conf", "../module/applist.asoulopt.conf"] {
             let mut mtime = -1i64;
@@ -400,11 +432,11 @@ mod tests {
                 names.push("Worker-1".to_string());
                 for name in names {
                     checked += 1;
-                    let old = legacy_cpus(pkg, &name, &cfg);
+                    let old = baseline_cpus(pkg, &name, &cfg);
                     let new = thread_affinity(pkg, &name, &cfg).map(|r| r.cpus);
                     if old != new {
                         diffs.push(format!(
-                            "{}:{} 旧 {:?} 新 {:?}",
+                            "{}:{} 基准 {:?} 实际 {:?}",
                             pkg,
                             name,
                             old.map(|s| s.to_range_string()),

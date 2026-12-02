@@ -162,11 +162,26 @@ struct Feat {
     c_llc: f64,
     m_mem: f64,
     insn_share: f64,
+    /// 落层已被策略固定时，这是它实际所在的层号（见 `tier_of`）。
+    /// 固定线程按该层直接占一份份额，不参与 softmax
+    fixed: Option<usize>,
+}
+
+/// 线程的生效核集合完整落在哪一层。跨层的集合返回 `None`——那种情况下
+/// λ 确实还有层间选择权（规则允许 6-7 就横跨 p / hp 两层），不该算固定。
+///
+/// 这一条判据同时覆盖了三类「不由 λ 决定」的线程：显式规则只准一层
+/// （`RenderThread=6-7`）、后台降档只给小核、包级规则恰好只写一层。
+fn tier_of(cpus: &CpuSet, tiers: &[TierInfo]) -> Option<usize> {
+    if cpus.count() == 0 {
+        return None;
+    }
+    tiers.iter().position(|t| cpus.subset_of(&t.cpus))
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct LambdaPlan {
-    /// 状态：「未启用」/「层数不足」/「样本不足」/「收敛中」/「已收敛」
+    /// 状态：「未启用」/「层数不足」/「样本不足」/「全被固定」/「收敛中」/「已收敛」
     pub state: &'static str,
     pub tiers: Vec<TierInfo>,
     pub lambda: Vec<f64>,
@@ -184,6 +199,9 @@ pub struct LambdaPlan {
     /// 连续满足收敛线的轮数。未达 `ADOPT_STABLE` 时不给采纳
     pub stable: u32,
     pub threads: usize,
+    /// 其中落层已被规则/降档固定的线程数。它们按实际所在层直接计入份额，
+    /// 不参与 λ 的梯度——这一项是让读者理解「为什么 40 个线程只调了 32 个」
+    pub fixed: usize,
     /// (线程名, tid, 建议层, 该层概率)，按概率降序
     pub picks: Vec<(String, i32, usize, f64)>,
 }
@@ -244,11 +262,18 @@ impl LambdaPlan {
             "已收敛" => "（可被采纳）".to_string(),
             _ => String::new(),
         };
+        // 固定线程不参与 λ：显式规则只准一层、后台降档只给小核，它们的落层
+        // 是策略定的。不写出来，读者会拿「40 线程」去对这个只按 32 条算的
+        // 份额，怎么算都对不上
+        let threads = if self.fixed > 0 {
+            format!("{} 线程（固定 {}）", self.threads, self.fixed)
+        } else {
+            format!("{} 线程", self.threads)
+        };
         format!(
-            "{} 层 ｜ λ {} ｜ {} 线程 ｜ {assign} ｜ 误差 {err_text} ｜ γ {:.2} ｜ {}{note}",
+            "{} 层 ｜ λ {} ｜ {threads} ｜ {assign} ｜ 误差 {err_text} ｜ γ {:.2} ｜ {}{note}",
             self.tiers.len(),
             lam,
-            self.threads,
             self.gamma,
             self.state
         )
@@ -292,6 +317,7 @@ pub fn pause_window() {
         p.share.clear();
         p.picks.clear();
         p.threads = 0;
+        p.fixed = 0;
     }
 }
 
@@ -312,8 +338,18 @@ pub fn hint(tid: i32) -> Option<Hint> {
         .and_then(|m| m.get(&tid).copied())
 }
 
-/// 每个 PMU 窗口调用一次。`samples` 必须是截断前的全量
-pub fn update(samples: &[Sample], topo: &CpuTopology) {
+/// 每个 PMU 窗口调用一次。`samples` 必须是截断前的全量。
+///
+/// `pinned` 是「落层已经不由 λ 决定」的线程 → 它本轮生效的核集合。命中的
+/// 线程按实际所在层直接占位，不进入 softmax 份额：
+///
+/// - 显式线程规则只准一层（`RenderThread=6-7`），后台降档只给小核，这些
+///   线程的选择权在用户/系统手里。按概率把它们摊进 s，等于让 λ 去追一个
+///   它根本推不动的分布——误差长期挂在高位，日志显示「未收敛」，实际是
+///   模型在给别人的决定记账。
+/// - 固定线程**仍占容量**：它们确实占了那些核，s 里必须计入，否则自由线程
+///   会以为自己能用到整层。
+pub fn update(samples: &[Sample], topo: &CpuTopology, pinned: &HashMap<i32, CpuSet>) {
     let tiers = build_tiers(topo);
     if tiers.len() < 2 {
         // 单层设备没有「分配到哪一层」可言。不要硬凑一个解出来
@@ -359,13 +395,46 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
         return;
     }
 
-    let feats = features(samples);
+    let feats = features(samples, &lm.tiers, pinned);
     if feats.is_empty() {
         // 全是空闲线程：与「没有活跃线程」同一处理，保持 λ 不动
         pause_window();
         return;
     }
     let n = feats.len();
+    let fixed = feats.iter().filter(|f| f.fixed.is_some()).count();
+    if fixed == n {
+        // 一条线程都没有选择权：λ 推什么都不会改变 s（s 全是固定占用）。
+        // 继续迭代只会让 λ 空转并制造「误差 20% 却永远不动」的日志，
+        // 所以冻结，但保留已学到的 λ 供下次有自由线程时接着用
+        let occ = lm.occupancy(&feats);
+        // 误差照实算：固定线程把容量占成什么样，是系统决定的现实。
+        // 报 0 会让人以为「分配很平衡」，而真机上常见的是全被压在小核
+        let err = lm.rel_err(&occ);
+        let plan = LambdaPlan {
+            state: "全被固定",
+            tiers: lm.tiers.clone(),
+            lambda: lm.lambda.clone(),
+            share: occ,
+            cap_share: cap_share(&lm.tiers),
+            err,
+            gamma: lm.gamma,
+            rounds: lm.rounds,
+            stable: 0,
+            threads: n,
+            fixed: n,
+            picks: Vec::new(),
+        };
+        // 滞回归零：下一窗口若出现自由线程，要从 0 重新攒。
+        // `last_n` 也要跟上，否则下次骤降判据拿旧值比，会误判成「换场景」
+        lm.stable = 0;
+        lm.ema_init = false;
+        lm.last_n = n;
+        drop(guard);
+        *lock_ignore_poison(&HINTS) = None;
+        *lock_ignore_poison(&PLAN) = Some(plan);
+        return;
+    }
     let (_assign, s) = lm.solve(&feats);
 
     // 小样本保护：前台退到后台不是「负载变小」，是「换了一批线程」。
@@ -392,6 +461,7 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
             rounds: lm.rounds,
             stable: lm.stable,
             threads: n,
+            fixed,
             picks: Vec::new(),
         };
         drop(guard);
@@ -412,10 +482,15 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
 
     // 最终 λ 下的每线程建议。展示用 argmax：pick_tier 每轮重采样会让同一
     // 线程在两轮之间跳层，面板上看着像统计坏了（上游只在真正绑核时才需要采样）
+    //
+    // 固定线程不给建议：它们的落层由规则/降档决定，给了也一定被裁决层否决
+    // （超出规则集合 / 已降档）。真发出去只会把 veto 计数灌满，让「本该采纳
+    // 却因为越界被挡」这类真正的冲突信号淹没在这个常数里
     let lambdas = lm.lambda.clone();
     let mut hints: HashMap<i32, Hint> = HashMap::with_capacity(feats.len());
     let mut picks: Vec<(String, i32, usize, f64)> = feats
         .iter()
+        .filter(|f| f.fixed.is_none())
         .map(|f| {
             let (_w, probs, _best) = lm.thread_w(&lambdas, f.c_llc, f.m_mem, f.insn_share);
             let (best, p) = argmax(&probs);
@@ -444,6 +519,7 @@ pub fn update(samples: &[Sample], topo: &CpuTopology) {
         rounds: lm.rounds,
         stable: lm.stable,
         threads: feats.len(),
+        fixed,
         picks,
     };
     drop(guard);
@@ -484,9 +560,9 @@ impl Lambda {
     ///    已经对齐的层继续磨，只会让 λ 在 rho 附近空转
     fn step_lambdas(&mut self, s: &[f64]) {
         let gamma = self.gamma;
-        for r in 0..self.m() {
+        for (r, &sv) in s.iter().enumerate().take(self.m()) {
             let cap = self.capacity(r);
-            let raw = s[r] - cap;
+            let raw = sv - cap;
             let rel = raw.abs() / cap.max(FLOAT_EPS);
             if rel <= ERR_DEAD {
                 continue;
@@ -562,7 +638,6 @@ impl Lambda {
     /// 全网求解：返回 (每 tid 的落层, 各约束累积量)
     /// 累积量按概率软累加 —— 与时间平均一致，硬取 argmax 表达不了 75/25
     fn solve(&self, feats: &[Feat]) -> (Vec<(i32, usize)>, Vec<f64>) {
-        let k = self.tiers.len();
         let m = self.m();
         let lambdas = self.lambda.clone();
         let salt = SALT
@@ -572,11 +647,17 @@ impl Lambda {
         let mut s = vec![0.0f64; m];
         let mut assign = Vec::with_capacity(feats.len());
         for f in feats {
+            // 固定线程：按实际所在层直接占一份，不参与 softmax。
+            // 份额的分母仍是全部线程数，所以 s 与 rho 依旧同量纲
+            if let Some(kk) = f.fixed {
+                s[kk] += 1.0;
+                continue;
+            }
             let (_w, probs, _best) = self.thread_w(&lambdas, f.c_llc, f.m_mem, f.insn_share);
             // s[kk] 是各层的「线程数占比」，与 rho[k] 同量纲。
             // 它不能按指令量加权 —— cap 定义为核心数比例，按线程数配平才可收敛
-            for kk in 0..k {
-                s[kk] += probs[kk];
+            for (slot, &p) in s.iter_mut().zip(&probs) {
+                *slot += p;
             }
             assign.push((f.tid, pick_tier(f.tid, &probs, salt)));
         }
@@ -584,10 +665,24 @@ impl Lambda {
         // 归一化为占比，消去线程数带来的线性增长（否则 s 随 N 线性增长，
         // 误差恒为正、λ 只能单调上升）
         let n = feats.len().max(1) as f64;
-        for kk in 0..k {
-            s[kk] /= n;
+        for slot in s.iter_mut() {
+            *slot /= n;
         }
         (assign, s)
+    }
+
+    /// 只算固定线程的占用分布。全部线程都被固定时，这就是模型能给出的
+    /// 全部信息——面板上仍要显示「它们都占了哪些层」
+    fn occupancy(&self, feats: &[Feat]) -> Vec<f64> {
+        let mut s = vec![0.0f64; self.m()];
+        for f in feats.iter().filter_map(|f| f.fixed) {
+            if f < s.len() {
+                s[f] += 1.0;
+            }
+        }
+        let n = feats.len().max(1) as f64;
+        s.iter_mut().for_each(|v| *v /= n);
+        s
     }
 
     /// 用 solve 的累积量推进 λ 与 gamma，返回最大相对误差。
@@ -807,7 +902,11 @@ fn cap_share(tiers: &[TierInfo]) -> Vec<f64> {
 ///
 /// 软件计时模式下 `inst` 恒为 0，用 CPU 时间占比替 insn_share；两者都没有时
 /// 均分——均分等于「这轮看不出谁更重」，比全部算成 0 好（0 会让 sens 项失效）
-fn features(samples: &[Sample]) -> Vec<Feat> {
+///
+/// `pinned` 决定的 `fixed` 只影响该线程在 `solve` 里怎么记账，不影响其它
+/// 线程的 `insn_share`：份额分母始终是全部活跃线程，固定线程吃掉的容量
+/// 照样从总容量里扣，不能因为它们「不算模型结果」就把它们从分母里抹掉
+fn features(samples: &[Sample], tiers: &[TierInfo], pinned: &HashMap<i32, CpuSet>) -> Vec<Feat> {
     let total_inst: u64 = samples.iter().map(|s| s.inst).sum();
     let total_ns: u64 = samples.iter().filter_map(|s| s.cpu_ns).sum();
     // 整轮没有指令增量的线程不参与分配：上游在 `sample_tids` 里就用
@@ -846,6 +945,7 @@ fn features(samples: &[Sample]) -> Vec<Feat> {
                 c_llc,
                 m_mem: (c_llc * cpi).max(0.001),
                 insn_share,
+                fixed: pinned.get(&s.tid).and_then(|c| tier_of(c, tiers)),
             }
         })
         .collect()
@@ -873,6 +973,54 @@ mod tests {
             l2_kb: l2,
             rho,
         }
+    }
+
+    fn set(cpus: &[usize]) -> CpuSet {
+        let mut s = CpuSet::new();
+        for &c in cpus {
+            s.set(c);
+        }
+        s
+    }
+
+    /// 固定判定只看「集合是否完整落在某一层」：跨层说明它在层间还有选择权
+    #[test]
+    fn tier_of_requires_single_layer() {
+        let tiers = vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 1024.0, 0.5)];
+        assert_eq!(tier_of(&set(&[0, 1]), &tiers), Some(0));
+        assert_eq!(tier_of(&set(&[1]), &tiers), Some(0), "层内子集也算固定");
+        assert_eq!(tier_of(&set(&[2, 3]), &tiers), Some(1));
+        assert_eq!(tier_of(&set(&[1, 2]), &tiers), None, "跨层仍有层间选择权");
+        assert_eq!(tier_of(&set(&[]), &tiers), None, "没有目标集合不算固定");
+    }
+
+    /// 固定线程按实际所在层直接占一份：s 里必须有它，否则自由线程
+    /// 会以为自己能用整层容量，λ 追到的是一个不存在的份额
+    #[test]
+    fn fixed_threads_occupy_their_tier() {
+        let lm = solver(vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 512.0, 0.5)]);
+        // 4 条线程，2 条固定在小核层
+        let feats: Vec<Feat> = (0..4)
+            .map(|i| Feat {
+                tid: 100 + i,
+                comm: "w".into(),
+                c_llc: 0.02,
+                m_mem: 0.04,
+                insn_share: 0.25,
+                fixed: (i < 2).then_some(0),
+            })
+            .collect();
+        let (_assign, s) = lm.solve(&feats);
+        // 固定占用 2/4 = 0.5，正好等于层 0 的容量；剩下两条自由线程按
+        // softmax 各摊一半，所以 s[0] = 0.5 + 0.25
+        assert!((s[0] - 0.75).abs() < 1e-9, "s={s:?}");
+        assert!((s[1] - 0.25).abs() < 1e-9, "s={s:?}");
+        assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+
+        // occupancy 只统计固定部分
+        let occ = lm.occupancy(&feats);
+        assert!((occ[0] - 0.5).abs() < 1e-9, "occ={occ:?}");
+        assert_eq!(occ[1], 0.0);
     }
 
     fn solver(tiers: Vec<TierInfo>) -> Lambda {
@@ -911,6 +1059,7 @@ mod tests {
             c_llc: miss,
             m_mem: miss * 2.0,
             insn_share,
+            fixed: None,
         }
     }
 
@@ -1077,6 +1226,7 @@ mod tests {
                     c_llc: 0.02 + (i % 7) as f64 * 0.001,
                     m_mem: 0.04,
                     insn_share: 1.0 / 240.0,
+                    fixed: None,
                 })
                 .collect()
         };
@@ -1255,7 +1405,7 @@ mod tests {
             cpu_ns: None,
             window_ms: 5_000,
         };
-        let f = features(&[s]);
+        let f = features(&[s], &[], &HashMap::new());
         assert!((f[0].c_llc - REF_MISS).abs() < 1e-9);
         assert!((f[0].insn_share - 1.0).abs() < 1e-9, "单线程占全部指令");
         assert!((f[0].m_mem - REF_MISS * 2.0).abs() < 1e-9, "CPI=2");
@@ -1371,13 +1521,107 @@ mod tests {
                 window_ms: 5_000,
             })
             .collect();
-        update(&samples, &topo);
+        update(&samples, &topo, &HashMap::new());
         let plan = snapshot().expect("应发布计划");
         assert_eq!(plan.state, "样本不足");
         assert_eq!(plan.threads, n);
         assert!(plan.picks.is_empty(), "冻结时不给建议");
         assert!(hint(1000).is_none(), "hint 必须清空");
         clear();
+    }
+
+    /// 全部线程都被规则/降档固定：λ 无处可推，必须冻结而不是空转
+    ///
+    /// 旧行为下这些线程按 softmax 摊进份额，s 永远追不上 rho（固定线程不
+    /// 服从概率），日志长期停在「收敛中 + 误差 20%」，看起来像模型失灵
+    #[test]
+    fn all_fixed_threads_freeze_lambda() {
+        let _g = globals();
+        clear();
+        let mut topo = CpuTopology::empty();
+        topo.all_tiers = vec![
+            tier_set(&[0, 1, 2, 3]),
+            tier_set(&[4, 5, 6]),
+            tier_set(&[7]),
+        ];
+        let tiers = build_tiers(&topo);
+        if tiers.len() < 2 {
+            return; // 容器里读不到在线核时退化，跳过
+        }
+        let before = vec![0.52, 1.07, 1.44];
+        let mut lm = solver(tiers.clone());
+        lm.lambda = before.clone();
+        lm.rounds = 4;
+        *lock_ignore_poison(&LAMBDA) = Some(lm);
+        *lock_ignore_poison(&PLAN) = Some(LambdaPlan {
+            state: "收敛中",
+            tiers: tiers.clone(),
+            threads: 0,
+            ..Default::default()
+        });
+
+        let n = 12;
+        let samples: Vec<Sample> = (0..n)
+            .map(|i| Sample {
+                tid: 2_000_000 + i as i32,
+                pkg: "com.a".into(),
+                comm: "RenderThread".into(),
+                inst: 100,
+                cycles: 200,
+                misses: Some(1),
+                cpu_ns: None,
+                window_ms: 5_000,
+            })
+            .collect();
+        // 全部固定在小核层：这就是「规则只准一层」的极端情形
+        let pinned: HashMap<i32, CpuSet> =
+            samples.iter().map(|s| (s.tid, tiers[0].cpus)).collect();
+
+        update(&samples, &topo, &pinned);
+
+        let plan = snapshot().expect("应发布计划");
+        assert_eq!(plan.state, "全被固定");
+        assert_eq!(plan.fixed, n);
+        assert_eq!(plan.threads, n);
+        assert!(plan.picks.is_empty(), "没有自由线程就没有建议");
+        assert!(
+            plan.log_text().contains("固定 12"),
+            "日志要写清固定了几条：{}",
+            plan.log_text()
+        );
+        {
+            let lam = lock_ignore_poison(&LAMBDA);
+            let kept = lam.as_ref().expect("λ 不能丢");
+            assert_eq!(kept.lambda, before, "没有自由线程时 λ 必须原地不动");
+            assert_eq!(kept.rounds, 4, "不该记成推进了一轮");
+        }
+        assert!(hint(2_000_000).is_none(), "固定线程不发建议");
+        clear();
+    }
+
+    /// 部分固定时日志要标出固定条数，否则「40 线程」与只按 32 条算的
+    /// 份额永远对不上，读者会以为统计坏了
+    #[test]
+    fn plan_text_reports_fixed_count() {
+        let plan = LambdaPlan {
+            state: "收敛中",
+            tiers: vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 512.0, 0.5)],
+            lambda: vec![1.0, 1.0],
+            share: vec![0.5, 0.5],
+            err: 0.2,
+            gamma: 1.0,
+            threads: 40,
+            fixed: 8,
+            ..Default::default()
+        };
+        let line = plan.log_text();
+        assert!(line.contains("40 线程（固定 8）"), "{line}");
+        // 没有固定线程时不加括号，避免给常态日志添噪音
+        let plain = LambdaPlan {
+            fixed: 0,
+            ..plan.clone()
+        };
+        assert!(plain.log_text().contains("40 线程 ｜"), "{}", plain.log_text());
     }
 
     /// 门槛卡在 MIN_SAMPLES 上，且骤降仍然冻结
@@ -1421,7 +1665,7 @@ mod tests {
         });
         *lock_ignore_poison(&HINTS) = Some(HashMap::new());
 
-        update(&[], &topo);
+        update(&[], &topo, &HashMap::new());
 
         // guard 必须在 `clear()` 之前释放：std Mutex 不可重入，同一个线程
         // 二次加锁会直接挂住（第一次跑测试就是这么卡了十几分钟）
@@ -1482,11 +1726,11 @@ mod tests {
                 window_ms: 5_000,
             })
             .collect();
-        update(&samples, &topo);
+        update(&samples, &topo, &HashMap::new());
         let first = snapshot().expect("首窗应发布计划").err;
         let mut best = first;
         for _ in 0..60 {
-            update(&samples, &topo);
+            update(&samples, &topo, &HashMap::new());
             best = best.min(snapshot().expect("计划").err);
         }
         assert!(

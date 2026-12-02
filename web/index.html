@@ -4585,7 +4585,16 @@
           return;
         }
         $("lm-model-n").textContent =
-          " · " + (l.state || "—") + (num(l.threads) ? " · " + num(l.threads) + " 线程" : "");
+          " · " +
+          (l.state || "—") +
+          (num(l.threads)
+            ? " · " +
+              num(l.threads) +
+              " 线程" +
+              /* 固定线程不参与 λ：不写出来，读者会拿线程总数去对这个只按
+                 自由线程算的分配份额，怎么对都对不上 */
+              (num(l.fixed) ? "（固定 " + num(l.fixed) + "）" : "")
+            : "");
         const pct = (v) => Math.round(num(v));
         const small = l.state === "样本不足";
         const rows = l.tiers
@@ -4615,7 +4624,9 @@
               ? '<div class="row"><span class="k">本轮</span><span class="v sub">样本太少，模型未更新（误差 ' +
                 num(l.err).toFixed(1) +
                 "%）· 前台回来会自动恢复</span></div>"
-              : l.state === "已收敛"
+              : l.state === "全被固定"
+                ? '<div class="row"><span class="k">本轮</span><span class="v sub">这些线程的落层都由规则或后台降档决定，没有可调的自由线程 · 模型保持上次的 λ 不动</span></div>'
+                : l.state === "已收敛"
                 ? '<div class="row"><span class="k">收敛</span><span class="v sub">误差 ' +
                   num(l.err).toFixed(1) +
                   "%（采纳线 8%）· 连续稳定 " +
