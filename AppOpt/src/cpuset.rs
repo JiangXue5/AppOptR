@@ -526,6 +526,20 @@ pub fn invalidate_effective_of(tid: i32) {
     }
 }
 
+/// 生效集合**整体**变了（CPU 热插拔、桶的 `cpus` 被改）：逐个路径作废既慢
+/// 又会漏，因为不知道内核这一下改了多少个组。
+///
+/// 会连带 `reset_stuck()`——这是对的：旧的「写进去被裁」结论对新集合不成立。
+///
+/// 只由「热插拔」和「桶 cpus 被改」触发。**不要**在普通 `tasks` 写入时调用：
+/// 那会把 STUCK 阶梯每次清零，被裁剪的线程每轮重试，抖动又回来了
+pub fn invalidate_effective_all() {
+    if let Ok(mut g) = EFF_CACHE.write() {
+        *g = None;
+    }
+    crate::apply_affinity::reset_stuck();
+}
+
 const _: () = assert!(std::mem::size_of::<CpuSet>() == std::mem::size_of::<libc::cpu_set_t>());
 
 #[repr(C)]
@@ -2209,5 +2223,20 @@ mod tests {
         assert!(request_base_cpuset("AppOpt-Next").is_ok());
         assert_eq!(take_pending_base().as_deref(), Some("AppOpt-Next"));
         assert!(take_pending_base().is_none(), "取走后清空");
+    }
+
+    /// 整表作废之后必须真的重新读：桶的 cpus 被改时，旧缓存会让这一轮
+    /// 把写进去的合法集合判成「被裁」，线程白停 30 秒
+    #[test]
+    fn invalidate_all_drops_effective_cache() {
+        let p = "/dev/cpuset/appopt-test-bucket";
+        let _ = group_effective_cached(p);
+        let miss0 = EFF_MISS.load(Ordering::Relaxed);
+        invalidate_effective_all();
+        let _ = group_effective_cached(p);
+        assert!(
+            EFF_MISS.load(Ordering::Relaxed) > miss0,
+            "作废后必须重新求交，不能命中旧缓存"
+        );
     }
 }

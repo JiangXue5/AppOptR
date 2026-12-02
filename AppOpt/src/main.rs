@@ -500,9 +500,13 @@ fn main() {
             crate::cgwatch::spawn();
         }
 
-        // 热插拔会让 cpuset 重算 effective_cpus 并重置组内线程亲和性，
-        // 是「刚才绑住了、过一会儿又散了」最常见的成因，必须留下时间点
-        diag::watch_cpu_online();
+        // 热插拔会让 cpuset 重算 effective_cpus 并重置组内线程亲和性。
+        // 生效集合整体变了：先丢缓存，再立刻补一轮，别等周期。
+        // 顺序不能反——缓存里是 5 秒前的旧集合，先跑一轮只会把新掩码判成「被裁」
+        if diag::watch_cpu_online().is_some() {
+            crate::cpuset::invalidate_effective_all();
+            cgwatch::kick();
+        }
 
         // 息屏放松：只有 @screen=relax 才探测，默认配置下不读任何 /sys 节点。
         // 切换时清掉 S7 采样基准，避免亮屏首轮拿「息屏那段没负载」的平均值裁决；
@@ -718,6 +722,14 @@ fn main() {
             announced = true;
         }
 
+        // 桶的 cpus 被改过：内核当轮就把组内线程的掩码按新集合重设了，
+        // 而生效集合缓存还是 5 秒前的旧值。不先作废，这一轮会把写进去的
+        // 合法集合判成 Trimmed，白停 30 秒
+        if cgwatch::take_cpus_changed() {
+            crate::cpuset::invalidate_effective_all();
+            crate::diag::tag("事件", "系统桶 cpus 被改，生效集合已作废");
+        }
+
         if let Some(es) = ebpf_state.as_mut() {
             // 200ms 一轮：系统桶被写过时最多等这么久就能进下一轮对账，
             // 而空闲下每秒 5 次唤醒只做一次 recv + 几次原子读，不碰 /proc。
@@ -754,10 +766,11 @@ fn main() {
                 3 * interval
             };
             if resume_now || affinity_deadline.elapsed() >= Duration::from_secs(ebpf_gap) {
+                // 取走在跑之前：这一轮期间新到的写入会重新置位，下一轮立刻补上。
+                // 反过来「跑完再清」会把那几毫秒内的写入一起吞掉
+                cgwatch::take();
                 affinity_check(es, &cfg);
                 affinity_deadline = Instant::now();
-                // 一轮结束才清：进门就清会把这一轮期间新到的写入吞掉
-                cgwatch::clear();
             }
 
             // RingBuf 满时事件会静默丢失，60 秒对账一次，命中丢失即全量重扫
@@ -784,12 +797,13 @@ fn main() {
                 || affinity_deadline.elapsed() >= Duration::from_secs(proc_gap)
                 || cache.force_affinity
             {
+                // 取走在跑之前：理由同 eBPF 分支
+                cgwatch::take();
                 // ESRCH 的线程由 `affinity_sync` 内部的 `task_gone` 收回账本
                 // （含 RT 所有权），这里只需要驱动一轮同步
                 for _ in cache.cache.affinity_sync(&cfg) {}
                 affinity_deadline = Instant::now();
                 cache.force_affinity = false;
-                cgwatch::clear();
             }
             // sleep 不可中断，切成 100ms 片才能在系统桶被写时提前醒来。
             // 循环体（含 cache_sync 的 /proc 扫描）仍然每 interval 走一遍，
