@@ -187,6 +187,26 @@ fn target_scan(lines: &[String], pkg: &str) -> Target {
     t
 }
 
+/// 按线程名找配置里的那一行。
+///
+/// WebUI 拿到的是解析后的线程名，已经按内核 comm 上限截到 15 字节；配置文件
+/// 里可能还写着更长的原名（`UnityGfxDeviceW10`）。直接按 15 字节查会查不到，
+/// 后续分支就会另插一行，同一条规则在文件里变成两条。这里用「原名以它开头
+/// 且更长」兜底，把编辑/删除落回用户写的那一行
+fn find_thread<'a>(t: &'a Target, thread: &str) -> Option<(&'a String, &'a Vec<ThreadLoc>)> {
+    if let Some((k, v)) = t.threads.get_key_value(thread) {
+        return Some((k, v));
+    }
+    if thread.is_empty() || thread.len() > 15 {
+        return None;
+    }
+    // 同包内不会有两三条只差前缀的线程规则；真有多条时取第一条，
+    // 至少不会把规则写重
+    t.threads
+        .iter()
+        .find(|(k, _)| k.len() > 15 && k.starts_with(thread))
+}
+
 impl Target {
     fn singles(&self) -> impl Iterator<Item = &ThreadLoc> {
         self.threads.values().flatten().filter(|l| l.single)
@@ -394,7 +414,7 @@ pub fn rule_upsert(path: &str, pkg: &str, thread: &str, cpus: &str) -> RuleEdit 
             None if t.unterminated => return RuleEdit::Malformed,
             None => lines.push(format!("{}={}", pkg, cpus)),
         }
-    } else if let Some(locs) = t.threads.get(thread) {
+    } else if let Some((_, locs)) = find_thread(&t, thread) {
         let last = locs.last().copied().unwrap();
         lines[last.idx] = spec_swap(&lines[last.idx], cpus);
         for loc in locs[..locs.len() - 1].iter().rev() {
@@ -437,7 +457,7 @@ pub fn rule_delete(path: &str, pkg: &str, thread: &str) -> RuleEdit {
             }
             _ => return RuleEdit::NotFound,
         }
-    } else if let Some(locs) = t.threads.get(thread) {
+    } else if let Some((_, locs)) = find_thread(&t, thread) {
         for loc in locs.iter().rev() {
             line_remove(&mut lines, pkg, loc);
         }
@@ -1173,6 +1193,37 @@ mod tests {
         assert!(!s.contains("@sysgroup=takeover"));
         assert_eq!(s.matches("@sysgroup=").count(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WebUI 拿到的线程名是内核 comm（≤15 字节），配置里可能写着更长的原名。
+    /// 改核集合/删除必须落回用户写的那一行，不能因为名字对不上另插一条
+    #[test]
+    fn truncated_comm_matches_the_long_name_in_config() {
+        let dir = format!("/tmp/appopt_trunc_edit_{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = format!("{}/applist.conf", dir);
+        fs::write(&conf, "com.a {\n\tUnityGfxDeviceW10=p-core\n}\n").unwrap();
+
+        assert!(matches!(
+            rule_upsert(&conf, "com.a", "UnityGfxDeviceW", "0-3"),
+            RuleEdit::Ok
+        ));
+        let s = fs::read_to_string(&conf).unwrap();
+        assert_eq!(
+            s.matches("UnityGfxDeviceW").count(),
+            1,
+            "同一条规则不能变成两行: {s}"
+        );
+        assert!(s.contains("UnityGfxDeviceW10=0-3"), "原名要保留: {s}");
+
+        assert!(matches!(
+            rule_delete(&conf, "com.a", "UnityGfxDeviceW"),
+            RuleEdit::Ok
+        ));
+        let s = fs::read_to_string(&conf).unwrap();
+        assert!(!s.contains("UnityGfxDeviceW10"), "删除要落回原名: {s}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

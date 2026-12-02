@@ -15,7 +15,7 @@ use crate::cache::ProcCache;
 use crate::config::LambdaScope;
 use crate::config::{
     CHECK_INTERVAL, CONFIG_FILE, CURRENT_CONFIG, FORCE_RELOAD, PARSE_FAILS, RT_MAX_LIMIT,
-    RT_TIMESLICE_LIMIT, config_reload_now, parse_fail_lines, spec_like,
+    RT_TIMESLICE_LIMIT, config_reload_now, parse_fail_lines, parse_note_lines, spec_like,
 };
 use crate::config::{RtMatch, RtScope};
 use crate::cpuset::{
@@ -683,6 +683,14 @@ fn status_json() -> String {
         // `why` 必须一起给：横幅上只写「3 行格式无效」，用户点进规则页
         // 也看不出这三行错在哪
         "parse_fail_lines": parse_fail_lines()
+            .into_iter()
+            .take(3)
+            .map(|(no, text, why)| json!({ "line": no, "text": text, "why": why }))
+            .collect::<Vec<_>>(),
+        // 线程名超长被截断、但规则照常生效的行。与 parse_fail 分开：
+        // 这些不是「没生效」，用户不该去删规则，只需要知道匹配到的是前 15 字节
+        "parse_note": parse_note_lines().len(),
+        "parse_note_lines": parse_note_lines()
             .into_iter()
             .take(3)
             .map(|(no, text, why)| json!({ "line": no, "text": text, "why": why }))

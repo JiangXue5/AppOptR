@@ -868,6 +868,10 @@
       .rbad .no { flex-shrink: 0; font-size: 12px; color: var(--sub); }
       .rbad .code { min-width: 0; font-family: var(--mono); font-size: 12.5px; overflow-wrap: anywhere; }
       .rbad .why { margin-top: 5px; font-size: 12.5px; line-height: 1.55; color: var(--warn-t); overflow-wrap: anywhere; }
+      /* 已截断但仍生效的行：与「没有生效」区分开。背景换成告警色，
+         标题也写明「已生效」，避免用户按红色卡片的方式去删规则 */
+      .rnote .brow { background: var(--warn-bg); }
+      .rnote .why { color: var(--warn-t); }
       .cline { padding: 0 var(--in) 10px; word-break: break-all; }
       .cfoot { padding: 4px var(--in) 14px; line-height: 1.6; }
       .cfoot.err { color: var(--err-t); }
@@ -1171,6 +1175,7 @@
                   ><button class="fchip" data-f="pkg">仅包级</button>
                 </div>
               </div>
+              <div id="r-note"></div>
               <div id="r-bad"></div>
               <div id="r-cand"></div>
               <div class="rlist" id="r-list"></div>
@@ -2742,6 +2747,22 @@
             go: "rules",
           });
         }
+        const pn = num(st.parse_note);
+        if (pn > 0) {
+          const nr = (st.parse_note_lines || [])[0];
+          const where = nr
+            ? (nr.line ? "第 " + nr.line + " 行" : "配置结尾") +
+              " `" + (nr.text || "") + "`：" + (nr.why || "已按 15 字节截断")
+            : "明细见规则页";
+          out.push({
+            t: pn + " 行线程名超 15 字节，已按前 15 字节生效",
+            r:
+              where +
+              "。内核 comm 只有 15 字节，规则仍然生效，不需要删" +
+              (pn > 1 ? "（共 " + pn + " 行，其余在规则页）" : ""),
+            go: "rules",
+          });
+        }
         const dropped = num(st.dropped);
         if (dropped > 0)
           out.push({
@@ -3136,7 +3157,45 @@
           "</div></div>";
         mount(box, head, n + "|" + rows.map((x) => x.line + x.text + x.why).join("|"));
       }
+      /* 线程名超长被截断、但规则仍然生效的行。
+         不能混进上面那张「没有生效」的卡片：卡片写着「删掉」，用户照做就
+         把一条本来能命中的规则删了。标题必须点明「已生效」和截断后的名字 */
+      function renderNoteRules() {
+        const st = S.status || {};
+        const n = num(st.parse_note);
+        const box = $("r-note");
+        if (!(n > 0)) {
+          box.hidden = true;
+          mount(box, "", "0");
+          return;
+        }
+        box.hidden = false;
+        const rows = st.parse_note_lines || [];
+        const rest = n - rows.length;
+        const head =
+          '<div class="card pad mb10"><div class="h2 mt0">' +
+          esc(n + " 行线程名超长，已截断生效") +
+          '</div><div class="sub">内核 comm 最多 15 字节（TASK_COMM_LEN 固定，AppOpt 改不了），' +
+          '再长的名字在 /proc 里也只存前 15 字节。下面这些规则的线程名更长，已按前 15 字节匹配，规则照常工作。' +
+          esc(rest > 0 ? "只列前 " + rows.length + " 行，其余 " + rest + " 行按同样方式处理。" : "") +
+          '</div><div class="rbad rnote mt10">' +
+          rows
+            .map(
+              (x) =>
+                '<div class="brow"><div class="hd"><span class="no">' +
+                esc(x.line ? "第 " + x.line + " 行" : "配置结尾") +
+                '</span><span class="code">' +
+                esc(x.text || "") +
+                '</span></div><div class="why">' +
+                esc(x.why || "线程名超出内核上限，已截断") +
+                "</div></div>",
+            )
+            .join("") +
+          "</div></div>";
+        mount(box, head, n + "|" + rows.map((x) => x.line + x.text + x.why).join("|"));
+      }
       function renderRules() {
+        renderNoteRules();
         renderBadRules();
         const all = (S.rules && S.rules.rules) || [];
         const gs = filteredGroups();

@@ -657,6 +657,21 @@ pub fn parse_fail_lines() -> Vec<(usize, String, Cow<'static, str>)> {
     lock_ignore_poison(&PARSE_FAIL_LINES).0.clone()
 }
 
+/// 线程名超过内核 comm 上限、被截断后仍然生效的行（行号 + 原文 + 提示）。
+///
+/// 与 `PARSE_FAIL_LINES` 分开：这些规则**是生效的**，只是实际匹配的名字
+/// 比用户写的短。混进「格式无效」会让用户以为规则没起作用，去删掉一条
+/// 本来能命中的规则
+static PARSE_NOTES: Mutex<Vec<(usize, String, Cow<'static, str>)>> = Mutex::new(Vec::new());
+
+/// 截断提示的指纹，避免热重载重复播报同一批行
+static NOTE_SIG: AtomicU64 = AtomicU64::new(0);
+
+/// 取最近一次解析的截断提示，Web 状态页用
+pub fn parse_note_lines() -> Vec<(usize, String, Cow<'static, str>)> {
+    lock_ignore_poison(&PARSE_NOTES).clone()
+}
+
 const MAX_FAIL_SAMPLES: usize = 5;
 /// 单行原文最多保留这么多字节。UTF-8 边界由 `truncate_bytes` 兜住
 const MAX_FAIL_LINE_BYTES: usize = 60;
@@ -849,26 +864,55 @@ pub fn parse_outer(p: &str) -> OuterLine<'_> {
 /// 正确的规则
 enum RuleReject {
     /// 写法本身有问题，`why` 直接给用户看
-    Bad(&'static str),
+    Bad(Cow<'static, str>),
     /// 写法没问题，但这些核此刻一个都用不上
     Unavailable(&'static str),
 }
 
+impl RuleReject {
+    /// 块内行（`线程名=核集合`）报错时说清是哪个包的块：只给行号和原文，
+    /// 用户看到的是一段没有包名的片段，根本不知道这条规则属于谁
+    fn in_block(self, pkg: &str) -> Self {
+        match self {
+            RuleReject::Bad(w) => RuleReject::Bad(Cow::Owned(format!("在 `{pkg}` 块内：{w}"))),
+            other => other,
+        }
+    }
+}
+
+/// 内核 `TASK_COMM_LEN` 是 16（含结尾 NUL），comm 最多 15 字节。
+/// 超过 15 字节的部分内核直接丢掉——用户在应用里看到的名字再长，
+/// `/proc/pid/task/tid/comm` 里也只有前 15 字节
+fn comm_prefix(s: &str) -> &str {
+    let mut end = 15.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// 返回 `Ok(Some(提示))` 表示规则加进去了，但线程名被按内核上限截断过：
+/// 调用方要把这件事告诉用户，不能悄悄改
 fn add_rule(
     rules: &mut Vec<AffinityRule>,
     topo: &CpuTopology,
     pkg: &str,
     thread: &str,
     cpus_spec: &str,
-) -> Result<(), RuleReject> {
+) -> Result<Option<Cow<'static, str>>, RuleReject> {
     if pkg.is_empty() {
-        return Err(RuleReject::Bad("缺包名：`=` 左边只有一个线程名"));
+        return Err(RuleReject::Bad("缺包名：`=` 左边只有一个线程名".into()));
     }
     if pkg.len() >= MAX_PKG_LEN {
-        return Err(RuleReject::Bad("包名超过 127 字节"));
+        return Err(RuleReject::Bad("包名超过 127 字节".into()));
     }
-    if thread.len() >= MAX_THREAD_LEN {
-        return Err(RuleReject::Bad("线程名超过 31 字节"));
+    // `pkg{pkg}=cpus`：花括号里又写了一遍包名。这是最常见的误写——用户
+    // 以为花括号是「作用范围」，实际它是「线程名」。报「线程名超过 15 字节」
+    // 会把人带到错误方向：他确实写了 17 字节，但那 17 字节是包名
+    if !thread.is_empty() && thread == pkg {
+        return Err(RuleReject::Bad(Cow::Owned(format!(
+            "花括号里写的是包名 `{thread}`，不是线程名；给整个应用写规则去掉花括号，直接写 `{pkg}={cpus_spec}`"
+        ))));
     }
     // `{` / `}` 只属于块语法。走到这里还带着它们，说明是一行没闭合或者
     // 写坏的单行块：`com.a{UnityMain=0-3` 会变成包名 `com.a{UnityMain`，
@@ -877,19 +921,36 @@ fn add_rule(
         // `pkg{}=cpus`：花括号里是空的。用户多半想写「整个应用的规则」，
         // 却照块语法多打了一对空括号
         return Err(RuleReject::Bad(
-            "`{}` 里是空的：整个应用写 `包名=核集合`，单线程写 `包名{线程名}=核集合`",
+            "`{}` 里是空的：整个应用写 `包名=核集合`，单线程写 `包名{线程名}=核集合`".into(),
         ));
     }
     if pkg.bytes().any(|b| b == b'{' || b == b'}') {
         return Err(RuleReject::Bad(
-            "包名里混进了 { 或 }：多半是块没闭合，或块内规则漏写了线程名",
+            "包名里混进了 { 或 }：多半是块没闭合，或块内规则漏写了线程名".into(),
         ));
     }
-    // 内核 comm 最长 15 字节（TASK_COMM_LEN - 1），更长的字面量永远匹配不到。
-    // 带通配符的除外：`*` 可以吃空串，长 pattern 仍可能命中短线程名
-    if thread.len() > 15 && !thread.contains(['*', '?']) {
+    // 内核 comm 最长 15 字节（TASK_COMM_LEN - 1）。上限在核里，改不了：
+    // 超过 15 字节的字面量永远匹配不到，但它的前 15 字节就是该线程在
+    // `/proc` 里的真实 comm。直接丢弃等于让用户以为规则写错了（他看到的
+    // 名字确实那么长），所以按 15 字节截断后继续生效，并把截断这件事
+    // 作为提示带出去。带通配符的 pattern 不截：`*` 可以吃空串，长 pattern
+    // 仍可能命中短线程名
+    let mut note = None;
+    let thread = if thread.len() > 15 && !thread.contains(['*', '?']) {
+        let cut = comm_prefix(thread);
+        note = Some(Cow::Owned(format!(
+            "线程名 `{thread}` 有 {} 字节，内核 comm 只保留前 15 字节，已按 `{cut}` 生效",
+            thread.len()
+        )));
+        cut
+    } else {
+        thread
+    };
+    if thread.len() >= MAX_THREAD_LEN {
+        // 只有带通配符的 pattern 会走到这里：纯字面量下面会被截到 15 字节。
+        // pattern 要在内核匹配器里逐字节比较，31 字节是缓冲区上限
         return Err(RuleReject::Bad(
-            "线程名超过 15 字节（内核 comm 上限），永远匹配不到；改成前 15 字节或加 `*`（如 `UnityGfxDeviceW*`）",
+            "线程名（含通配符）超过 31 字节：内核匹配缓冲区放不下".into(),
         ));
     }
     if pkg
@@ -897,11 +958,13 @@ fn add_rule(
         .chain(thread.bytes())
         .any(|b| b < 0x20 || b == 0x7f)
     {
-        return Err(RuleReject::Bad("含控制字符或制表符，多半是从别处粘进来的"));
+        return Err(RuleReject::Bad(
+            "含控制字符或制表符，多半是从别处粘进来的".into(),
+        ));
     }
     if !spec_like(cpus_spec) {
         return Err(RuleReject::Bad(
-            "核集合写法无法识别（应为 0-3、4-6,7、p-core、e-core、all 这类）",
+            "核集合写法无法识别（应为 0-3、4-6,7、p-core、e-core、all 这类）".into(),
         ));
     }
     let set = parse_cpu_spec(cpus_spec, topo);
@@ -933,7 +996,7 @@ fn add_rule(
         cpuset_dir,
         cpus: set,
     });
-    Ok(())
+    Ok(note)
 }
 
 /// 逗号或空白分隔的名字列表，供 `@rt`、`@rt.app`、`@blacklist`、`@exempt` 共用。
@@ -1321,6 +1384,9 @@ fn load_config_with(
     // 目标核全离线被跳过的规则：与「格式无效」分开统计，两者的下一步不同
     let mut offline = 0usize;
     let mut offline_samples: Vec<String> = Vec::new();
+    // 线程名超长被按 15 字节截断、但规则仍然生效的行。不算失败：卡片
+    // 上和日志里都要出现，否则用户不知道「我写的名字」和「实际匹配的名字」不一样
+    let mut notes: Vec<(usize, String, Cow<'static, str>)> = Vec::new();
     let mut cur_pkg = String::new();
     let mut pending_pkg = String::new();
     let mut in_block = false;
@@ -1484,15 +1550,17 @@ fn load_config_with(
             }
             match split_rule_line(p) {
                 Some((thread, cpus, closed)) => {
-                    if let Err(why) = add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
-                        note_rule_fail(
+                    match add_rule(&mut rules, topo, &cur_pkg, thread, cpus) {
+                        Ok(Some(note)) => notes.push((no, line.trim().to_string(), note)),
+                        Ok(None) => {}
+                        Err(why) => note_rule_fail(
                             &mut fails,
                             &mut offline,
                             &mut offline_samples,
                             no,
                             line,
-                            why,
-                        );
+                            why.in_block(&cur_pkg),
+                        ),
                     }
                     if closed {
                         in_block = false;
@@ -1532,15 +1600,17 @@ fn load_config_with(
                     );
                 }
                 pending_pkg.clear();
-                if let Err(why) = add_rule(&mut rules, topo, pkg, thread, cpus) {
-                    note_rule_fail(
+                match add_rule(&mut rules, topo, pkg, thread, cpus) {
+                    Ok(Some(note)) => notes.push((no, line.trim().to_string(), note)),
+                    Ok(None) => {}
+                    Err(why) => note_rule_fail(
                         &mut fails,
                         &mut offline,
                         &mut offline_samples,
                         no,
                         line,
                         why,
-                    );
+                    ),
                 }
                 if open {
                     cur_pkg = pkg.to_string();
@@ -1652,6 +1722,17 @@ fn load_config_with(
     let sig = hasher.finish();
     let fail_changed = fails.n == 0 || FAIL_SIG.swap(sig, Ordering::Relaxed) != sig;
     *lock_ignore_poison(&PARSE_FAIL_LINES) = FailLines(fails.lines.clone());
+
+    // 截断提示同样按内容去指纹：改一行业务规则不该把旧提示再播一遍
+    let mut nh = std::collections::hash_map::DefaultHasher::new();
+    for (no, text, why) in &notes {
+        no.hash(&mut nh);
+        text.hash(&mut nh);
+        why.hash(&mut nh);
+    }
+    let note_sig = nh.finish();
+    let note_changed = notes.is_empty() || NOTE_SIG.swap(note_sig, Ordering::Relaxed) != note_sig;
+    *lock_ignore_poison(&PARSE_NOTES) = notes.clone();
 
     // 不静默吞掉：用户得知道这行已经不起作用，否则会以为护栏还开着
     if legacy_render_guard && !LEGACY_WARNED.swap(true, Ordering::Relaxed) {
@@ -1827,6 +1908,30 @@ fn load_config_with(
                 fails.n,
                 samples.join("；"),
                 more
+            ),
+        );
+    }
+    // 线程名被截断的行：规则是生效的，但匹配的名字与用户写的不一样。
+    // 不报出来，用户会以为 `UnityGfxDeviceW10` 整串匹配上了
+    if !notes.is_empty() && note_changed {
+        let samples: Vec<String> = notes
+            .iter()
+            .map(|(no, text, why)| {
+                if *no == 0 {
+                    format!("`{text}`（{why}）")
+                } else {
+                    format!("第 {no} 行 `{text}`（{why}）")
+                }
+            })
+            .collect();
+        crate::diag::tag(
+            "警告",
+            &format!(
+                "{} 行线程名超出内核 comm 上限（15 字节），已按前 15 字节截断后生效：{} ｜ \
+                 内核 TASK_COMM_LEN 固定 16 字节（含结尾 NUL），这个上限在核里，改不了；\
+                 要区分同前缀的线程只能在前 15 字节内写够，或用 `*` 放宽",
+                notes.len(),
+                samples.join("；")
             ),
         );
     }
@@ -2601,15 +2706,79 @@ mod tests {
         );
     }
 
-    /// 内核 comm 最长 15 字节，更长的字面量永远匹配不到
+    /// 内核 comm 最长 15 字节（TASK_COMM_LEN 16 含结尾 NUL），这个上限在核里，
+    /// 加宽不了。超长字面量的前 15 字节就是该线程真实的 comm，所以按 15 字节
+    /// 截断后继续生效——直接丢弃会让用户以为规则写错了
     #[test]
-    fn overlong_thread_name_is_rejected() {
+    fn overlong_thread_name_is_truncated_not_dropped() {
         let long = cfg_of("thr_long", "com.a{VeryLongThreadName16=4-5\n");
-        assert!(long.rules.is_empty(), "超长线程名应判格式错误");
+        assert_eq!(long.rules.len(), 1, "超长线程名应按 15 字节截断后生效");
+        assert_eq!(long.rules[0].thread, "VeryLongThreadN");
+        assert_eq!(
+            long.rules[0].cpus.to_range_string(),
+            "4-5",
+            "截断只改名字，核集合不受影响"
+        );
 
-        // 通配符可以吃空串，长 pattern 仍允许
+        // 通配符可以吃空串，长 pattern 原样保留、不截断
         let glob = cfg_of("thr_glob", "com.a{VeryLongThreadNam*=4-5\n");
         assert_eq!(glob.rules.len(), 1);
+        assert_eq!(glob.rules[0].thread, "VeryLongThreadNam*");
+
+        // 花括号里写包名是另一回事：截断成 `com.tencent.mf.` 反而会误匹配
+        // 别的线程，必须硬报错并直接给出正确写法
+        let mut rules = Vec::new();
+        let err = add_rule(
+            &mut rules,
+            &topo_of(&[0, 1, 2, 3], &[], &[]),
+            "com.tencent.mf.uam",
+            "com.tencent.mf.uam",
+            "p-core",
+        );
+        match err {
+            Err(RuleReject::Bad(w)) => {
+                assert!(w.contains("包名"), "要说清楚括号里是包名：{w}");
+                assert!(
+                    w.contains("com.tencent.mf.uam=p-core"),
+                    "要给出整包写法的样子：{w}"
+                );
+            }
+            _ => panic!("括号里写包名应被拒"),
+        }
+        assert!(rules.is_empty());
+    }
+
+    /// 截断要沿字符边界走：6 个汉字 18 字节，不能截出半个字
+    #[test]
+    fn comm_prefix_never_splits_a_char() {
+        assert_eq!(comm_prefix("线程名字测试用例"), "线程名字测");
+        assert_eq!(comm_prefix("abc"), "abc");
+        assert_eq!(comm_prefix(""), "");
+    }
+
+    /// 截断必须回传给调用方：日志和 Web 都要用它说明「实际匹配的是哪个名字」
+    #[test]
+    fn truncation_is_reported_back() {
+        let mut rules = Vec::new();
+        let r = add_rule(
+            &mut rules,
+            &topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[], &[]),
+            "com.a",
+            "UnityGfxDeviceW10",
+            "4-5",
+        );
+        match r {
+            Ok(Some(note)) => {
+                assert!(note.contains("17 字节"), "提示要给出原始长度：{note}");
+                assert!(
+                    note.contains("已按 `UnityGfxDeviceW` 生效"),
+                    "提示要给出实际匹配的名字：{note}"
+                );
+            }
+            _ => panic!("超长线程名应截断并返回提示"),
+        }
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].thread, "UnityGfxDeviceW");
     }
 
     /// 目标核全离线被跳过的规则不能算「格式无效」：用户会去改一条本来就
@@ -2624,7 +2793,7 @@ mod tests {
 
         match add_rule(&mut rules, &topo, "com.a", "", "4-7") {
             Err(why) => note_rule_fail(&mut fails, &mut offline, &mut samples, 3, "com.a=4-7", why),
-            Ok(()) => panic!("4-7 全不在线，不该加进去"),
+            Ok(_) => panic!("4-7 全不在线，不该加进去"),
         }
         assert_eq!(offline, 1, "4-7 全离线应单独计数");
         assert_eq!(fails.n, 0, "这不是格式错误");
@@ -2633,7 +2802,7 @@ mod tests {
         // 语法坏掉的仍然走格式错误，而且原因要写清楚是核集合写法
         match add_rule(&mut rules, &topo, "com.a", "", "abc") {
             Err(why) => note_rule_fail(&mut fails, &mut offline, &mut samples, 4, "com.a=abc", why),
-            Ok(()) => panic!("abc 不是核集合"),
+            Ok(_) => panic!("abc 不是核集合"),
         }
         assert_eq!(fails.n, 1);
         assert_eq!(offline, 1);
@@ -2654,18 +2823,19 @@ mod tests {
         let topo = topo_of(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3], &[4, 5, 6]);
         let cases = [
             ("com.a", "", "abc", "核集合"),
-            ("com.a", "VeryLongThreadName16", "4-5", "15 字节"),
+            ("com.a", "com.a", "4-5", "包名"),
             ("com.a{}", "", "4-5", "里是空的"),
             (&"c".repeat(128), "", "4-5", "127"),
         ];
         for (pkg, thread, spec, want) in cases {
             let mut rules = Vec::new();
             let err = match add_rule(&mut rules, &topo, pkg, thread, spec) {
-                Ok(()) => panic!("`{pkg}` 应被拒"),
+                Ok(_) => panic!("`{pkg}` 应被拒"),
                 Err(e) => e,
             };
             let why = match err {
-                RuleReject::Bad(w) | RuleReject::Unavailable(w) => w,
+                RuleReject::Bad(w) => w,
+                RuleReject::Unavailable(w) => Cow::Borrowed(w),
             };
             assert!(why.contains(want), "`{pkg}` 的原因没说到「{want}」：{why}");
             assert!(rules.is_empty());
