@@ -54,6 +54,12 @@ const MAX_OPEN_FAILS: u8 = 5;
 /// 连续多少个窗口「线程在跑、计数器却一个都没涨」才判定设备不计数。
 /// 3 × 5s：偶发的空窗口不会误判，真不计数也不会拖太久
 const ZERO_WINDOWS: u8 = 3;
+/// 软件计时的判定窗口。TASK_CLOCK 是最后手段：一旦关掉，λmod 与配额
+/// 会一起清空，代价远大于多观察几轮（误判一次要等进程重启才恢复）
+const SW_ZERO_WINDOWS: u8 = 6;
+/// 关闭后多久重试一次。手机的工作状态会变（换前台、退出省电、内核参数
+/// 被改），一次判定不该绑定整个进程生命周期
+const OFF_RETRY: Duration = Duration::from_secs(300);
 /// 日志里最多列几条最忙线程
 const LOG_SAMPLES: usize = 3;
 /// Web 快照里最多保留几条
@@ -299,6 +305,8 @@ enum Mode {
 struct Pmu {
     /// 一旦置位就不再尝试：权限、内核不支持、FD 耗尽都属这一类
     off: Option<String>,
+    /// 关闭的时刻。超过 `OFF_RETRY` 会重新初始化并再试一次
+    off_since: Option<Instant>,
     mode: Mode,
     /// 只统计用户态。`perf_event_paranoid >= 2` 时内核计数会被拒，
     /// 打开会直接 EACCES；退一步只算用户态至少能拿到数据
@@ -343,6 +351,7 @@ impl Pmu {
     fn new() -> Self {
         Self {
             off: None,
+            off_since: None,
             mode: Mode::Hw,
             exclude_kernel: false,
             slots: HashMap::new(),
@@ -461,9 +470,15 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     p.last_tick = Some(now);
     let window_ms = span.as_millis() as u64;
 
+    let mut retry_reason: Option<String> = None;
     if let Some(reason) = p.off.clone() {
-        publish(p, format!("不可用：{reason}"));
-        return;
+        if p.off_since.is_some_and(|t| t.elapsed() >= OFF_RETRY) {
+            reset_after_off(p);
+            retry_reason = Some(reason);
+        } else {
+            publish(p, format!("不可用：{reason}"));
+            return;
+        }
     }
 
     if p.budget == 0 {
@@ -476,6 +491,15 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
             publish(p, format!("不可用：{reason}"));
             return;
         }
+    }
+
+    // 确认真的能继续才出声：重试后又立刻因预算失败的话，上一行「已关闭」
+    // 已经足够说明，不必每 5 分钟多打一条「重新尝试」
+    if let Some(reason) = retry_reason {
+        crate::diag::tag(
+            "PMU",
+            &format!("冷却结束，重新尝试采样（上次关闭：{reason}）"),
+        );
     }
 
     // 线程退出：FD 指向已死线程，计数会冻结在最后值。不清掉就会一直
@@ -525,6 +549,10 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     // 这里挑最闲的让位，让热线程插进来
     let mut idle_open: Vec<(u8, i32)> = Vec::new();
     let mut busy = 0usize;
+    // 本窗口「有采样句柄、且确实消耗了 CPU」的线程数。零窗口判定只认它：
+    // `busy` 数的是全体受管线程，息屏时渲染线程睡了、音频线程还在跑，
+    // busy 照样 > 0，拿它当分母就会把正常空闲判成「计数器坏了」
+    let mut ran_sampled = 0usize;
 
     for (tid, entry) in &cache.tasks {
         let Some(st) = read_stat(*tid) else {
@@ -563,6 +591,7 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
         if slot.any_fd() {
             if grew {
                 slot.idle = 0;
+                ran_sampled += 1;
             } else {
                 slot.idle = slot.idle.saturating_add(1);
                 if slot.idle >= IDLE_WINDOWS {
@@ -603,14 +632,23 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     // 内核未编入硬件事件）。这种情况以前被当成「没有活跃线程」，
     // 日志看起来像功能正常，实际一条数据都没有
     p.active = busy;
-    if busy > 0 && p.open_threads() > 0 && fresh.is_empty() && p.read_err.is_none() {
+    // 只看「有句柄的线程本窗口真的跑了，却拿不到任何增量」。旧判据是
+    // `busy > 0 && open_threads() > 0`：息屏、切后台时受管线程里的音频、
+    // 定时器线程还在跑（busy 不为 0），渲染线程已经睡了（fresh 为空），
+    // 三个窗口就把 PMU 判死——而关闭会连带清空 λmod，比不采样糟糕得多
+    if zero_window(ran_sampled, fresh.len(), p.read_err) {
         p.zero_windows = p.zero_windows.saturating_add(1);
     } else {
         p.zero_windows = 0;
         p.starved = false;
     }
 
-    if p.zero_windows >= ZERO_WINDOWS {
+    let limit = if p.mode == Mode::Hw {
+        ZERO_WINDOWS
+    } else {
+        SW_ZERO_WINDOWS
+    };
+    if p.zero_windows >= limit {
         if p.mode == Mode::Hw {
             // 硬件计数器能打开、能读，但值恒为 0：这台机器的 PMU 没有
             // 向用户态开放（真机 sgame 实测，109 个线程全 0）。退到
@@ -631,7 +669,8 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
             publish(p, "运行中（CPU 时间）".to_string());
             return;
         }
-        let reason = "硬件计数器与软件计时都读不到增量（PMU 与 TASK_CLOCK 均被拒绝）";
+        // 软件计时给更长的观察窗：它已经是最后手段，关掉就什么都没了
+        let reason = "软件计时连续多个窗口无增量（TASK_CLOCK 不可用）";
         disable(p, reason.to_string());
         publish(p, format!("不可用：{reason}"));
         return;
@@ -767,6 +806,25 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
     publish(p, "运行中".to_string());
 }
 
+/// 一个窗口算不算「读数故障」。三件事要同时成立：有采样句柄的线程本窗口
+/// 确实跑了、一个增量都没读到、也没有读错误。线程集体睡着是最常见的正常
+/// 状态（息屏前那几秒尤其如此），绝不能算进来——一次误判会让 PMU 永久
+/// 关闭，连带把 λmod 清空
+fn zero_window(ran_sampled: usize, fresh: usize, err: Option<i32>) -> bool {
+    ran_sampled > 0 && fresh == 0 && err.is_none()
+}
+
+/// 关闭冷却结束后重新初始化。槽位在上一次 `disable` 里已经关掉 FD，
+/// 但结构还在，必须整体丢弃——里面的 `prev` 是旧量纲的累计值
+fn reset_after_off(p: &mut Pmu) {
+    p.off = None;
+    p.off_since = None;
+    p.hw_fails = 0;
+    p.last_quiet = None;
+    reset_slots(p);
+    p.budget = fd_budget();
+}
+
 /// 息屏时暂停：关掉全部 FD。亮屏后会按活跃度重开，
 /// 与 S7「息屏不采样」同一取舍——这段时间的计数不代表前台体验
 pub fn pause() {
@@ -871,6 +929,7 @@ fn disable(p: &mut Pmu, reason: String) {
         &format!("已关闭：{reason}（只影响观察数据，绑核结果不受影响）"),
     );
     p.off = Some(reason);
+    p.off_since = Some(Instant::now());
     p.close_all();
     // 永久关闭同样要收掉派生状态：`tick` 见到 `off` 直接返回，不清理的话
     // 旧的 λmod 提示与配额裁决会一直留在内存里被读取方看到
@@ -903,7 +962,10 @@ fn log_line(p: &mut Pmu, cfg: &AppConfig) {
         // 前者正常，后者说明计数器没工作。日志混成一句会把故障说成正常
         let threads = p.open_threads();
         let text = if threads > 0 {
-            format!("无读数：{threads} 个线程的计数器没涨（可能被厂商独占）")
+            // 采样句柄开着却没有新计数，多数时候只是这些线程本轮睡着了
+            // （息屏、切后台、加载等待）。真不计数会在连续零窗口后切到
+            // CPU 时间，不靠这句话判断，所以别写成「可能被厂商独占」
+            format!("空闲：{threads} 个线程有采样句柄，本轮没有新增计数")
         } else if !p.slots.is_empty() {
             // 有受管线程但都在睡：这是最常态的一行，不能写成「没有线程」，
             // 否则用户会以为扫描没找到进程
@@ -911,7 +973,7 @@ fn log_line(p: &mut Pmu, cfg: &AppConfig) {
         } else {
             "等待游戏启动（没有受管线程）".to_string()
         };
-        // 同一句话反复打没有信息量：真机上一半 PMU 行都是「无读数 128」，
+        // 同一句话反复打没有信息量：真机上一半 PMU 行都是「空闲 128」，
         // 每 30 秒一次，把真正变化的行冲走。内容不变就压到 5 分钟一次，
         // 一变（线程数变了、故障变空闲）立刻出声
         let quiet = p.last_quiet.as_ref().is_some_and(|(t, at)| {
@@ -1338,6 +1400,45 @@ mod tests {
         assert!(p.samples.is_empty());
         assert_eq!(p.zero_windows, 0);
         assert!(!p.miss_ok);
+    }
+
+    /// 息屏那几秒：受管线程里的音频、定时器线程还在跑，渲染线程已经睡了。
+    /// 旧判据（busy>0 && 有句柄 && 无样本）会连记三个零窗口把 PMU 关掉，
+    /// 之后 λmod 一起清空——这正是真机上「48 分钟无数据」的成因
+    #[test]
+    fn idle_slots_do_not_count_as_failure() {
+        assert!(!zero_window(0, 0, None), "有句柄的线程都没跑，不算故障");
+    }
+
+    /// 线程确实消耗了 CPU（ran_sampled>0）却读不到任何增量，才是设备不计数
+    #[test]
+    fn ran_but_no_delta_counts_as_failure() {
+        assert!(zero_window(3, 0, None));
+        assert!(!zero_window(3, 2, None), "读到样本就不是故障");
+        assert!(!zero_window(3, 0, Some(libc::EBADF)), "读错误有单独的退出路径");
+    }
+
+    /// 关闭冷却后重试：必须把上一次判定的残留全部丢掉，否则「零窗口」
+    /// 计数还停在阈值上，第一个窗口就又被关掉
+    #[test]
+    fn off_retry_resets_state() {
+        let mut p = Pmu::new();
+        p.off = Some("测试".into());
+        p.off_since = Some(Instant::now());
+        p.zero_windows = 5;
+        p.starved = true;
+        p.hw_fails = 3;
+        p.samples = vec![sample(10, 20)];
+        p.slots
+            .insert(1, Slot::new(1, 100, "com.a".into(), "T".into()));
+        reset_after_off(&mut p);
+        assert!(p.off.is_none() && p.off_since.is_none());
+        assert_eq!(p.zero_windows, 0);
+        assert!(!p.starved);
+        assert_eq!(p.hw_fails, 0);
+        assert!(p.slots.is_empty());
+        assert!(p.samples.is_empty());
+        assert_eq!(p.budget, fd_budget());
     }
 
     /// 速率要按真实窗口算。主循环 2 秒一跳，实际窗口 6 秒，
