@@ -71,12 +71,17 @@ pub fn app_background(pid: i32) -> Option<bool> {
     Some(bg)
 }
 
-/// 真正的判定：stune 组优先，`oom_score_adj` 兜底。
+/// 真正的判定：`oom_score_adj` 优先，stune 组次之。
 ///
-/// 只认 stune 的三种明确结论（top-app / foreground / background）。
-/// `default`、`system` 这类组名在部分 ROM 上与前后台无关，硬套会判反，
-/// 交给下一层
+/// 顺序不能反。`oom_score_adj` 是 AMS 按进程状态直接写的，前台进程拿不到
+/// 700（`PREVIOUS_APP_ADJ`）及以上；stune 在部分 ROM 上滞后——后台播放、
+/// 常驻通知、厂商 boost 都会让已经进了 `/background` 的进程继续停在
+/// `top-app`。先看 stune 会把这条硬信号整个挡掉
 fn probe_background(pid: i32) -> Option<bool> {
+    let oom = oom_score_adj(pid);
+    if oom.is_some_and(|v| v >= BACKGROUND_OOM) {
+        return Some(true);
+    }
     if let Some(g) = crate::cpuset::stune_group(pid) {
         match g {
             SysGroup::Background => return Some(true),
@@ -84,18 +89,18 @@ fn probe_background(pid: i32) -> Option<bool> {
             _ => {}
         }
     }
-    oom_score_adj(pid).map(|v| v >= BACKGROUND_OOM)
+    oom.map(|v| v >= BACKGROUND_OOM)
 }
 
 /// 线程此刻是不是后台。
 ///
-/// 系统组已经能直接回答时不再读 `/proc`：`Background` 是系统有意压在小核，
-/// `TopApp` / `Foreground` 明确在前台。只有组被我们接管（`Own`）或读不到
-/// （`Other` / `Unknown`）时才去问系统侧信号
+/// `Background` 组直接回答「是」。`/top-app`、`/foreground` 不再无条件判
+/// 前台：previous app、刚降级的前台服务都还挂在这两个组里，组名只说明
+/// 系统把它放在哪，不说明它还在前台。这两个组也走一次进程级信号（有 1 秒
+/// 缓存，同进程共用一个结论），读不到时按前台处理——判错方向的代价不对称
 pub fn is_background(pid: i32, group: SysGroup) -> bool {
     match group {
         SysGroup::Background => true,
-        SysGroup::TopApp | SysGroup::Foreground => false,
         _ => app_background(pid).unwrap_or(false),
     }
 }
@@ -113,12 +118,23 @@ pub fn floor_of(topo: &CpuTopology) -> Option<CpuSet> {
 
 /// 该不该对这一条线程降档。
 ///
-/// 三条硬条件，缺一不可：
 /// - 用户开了开关
-/// - 线程没有命中显式线程规则（用户写明的绑定优先于任何自动策略）
-/// - 确实判成后台
+/// - 系统已经把它放进 `/background`：这是物理约束，显式线程规则也压不过
+/// - 否则线程没有命中显式线程规则（用户写明的绑定优先于自动策略），
+///   且确实判成后台
 pub fn should_demote(enabled: bool, is_thread_rule: bool, pid: i32, group: SysGroup) -> bool {
-    enabled && !is_thread_rule && is_background(pid, group)
+    if !enabled {
+        return false;
+    }
+    // `/background` 只有小核。规则写的是中核/大核时，目标与组生效集合
+    // 无交集，`sched_setaffinity` 与 `cpuset_can_attach` 都会拒绝——
+    // 「显式规则优先」在这里是一张空头支票：每轮注定失败一次，诊断还会
+    // 写成「核不可调度，下轮重试」。只有靠 stune/oom 推断出来的后台才
+    // 让位给显式规则，因为那种情况下规则在自己组里是写得进去的
+    if group == SysGroup::Background {
+        return true;
+    }
+    !is_thread_rule && is_background(pid, group)
 }
 
 #[cfg(test)]
@@ -166,9 +182,10 @@ mod tests {
         assert!(is_background(1, SysGroup::Background));
     }
 
-    /// 前台组不必读 `/proc`：用不存在的 pid 也能立刻回答
+    /// 前台组不再无条件判前台：previous app 还挂在 top-app 上，
+    /// 组名本身不足以下结论。读不到进程级信号时按前台处理
     #[test]
-    fn foreground_group_never_reads_proc() {
+    fn foreground_groups_fall_back_to_process_signal() {
         assert!(!is_background(i32::MAX - 7, SysGroup::TopApp));
         assert!(!is_background(i32::MAX - 7, SysGroup::Foreground));
     }
@@ -180,9 +197,12 @@ mod tests {
         assert!(!is_background(i32::MAX - 7, SysGroup::Unknown));
     }
 
+    /// 显式线程规则优先只适用于「推断出来的后台」。系统已经把它放进
+    /// `/background` 时，那里只有小核，规则写的中核/大核是一条空头支票
     #[test]
-    fn explicit_thread_rule_wins() {
-        assert!(!should_demote(true, true, 1, SysGroup::Background));
+    fn background_group_overrides_thread_rule() {
+        assert!(should_demote(true, true, 1, SysGroup::Background));
+        assert!(!should_demote(true, true, 1, SysGroup::Own));
         assert!(should_demote(true, false, 1, SysGroup::Background));
         assert!(!should_demote(false, false, 1, SysGroup::Background));
     }

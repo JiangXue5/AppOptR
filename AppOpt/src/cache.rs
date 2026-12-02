@@ -356,6 +356,9 @@ impl ProcCache {
         } else {
             None
         };
+        // `/background` 的小核是内核层面的上限，不是「偏好」：规则写的中核/
+        // 大核在那里根本写不进去，plan 必须强降，不能因为交集为空就退回规则值
+        let hard_floor = group == SysGroup::Background;
         // λmod 只是候选：裁决层会让位给降档、RT 与已有 S7 落点。
         // 采样或配额关掉，旧提示就不再代表当前负载；本包没开 λmod、或这条
         // 线程本来就不许迁（Critical/Latency/Unknown），也不该把 hint 递进
@@ -379,6 +382,7 @@ impl ProcCache {
             respect: cfg.sysgroup_respect,
             migrate,
             floor: floor.as_ref(),
+            hard_floor,
             hint,
             lambda_apply: lambda_on,
             rt,
@@ -621,6 +625,7 @@ impl ProcCache {
             } else {
                 None
             };
+            let hard_floor = group == SysGroup::Background;
             // S7 接管过的线程按落点维持，不按规则原值重算：`want` 是规则集，
             // 直接拿它算会把刚迁到 4-7 的线程拉回 0-7，迁移白做
             // 采样或配额关掉时旧提示立即失效，与 task_apply 同一判据；
@@ -641,6 +646,7 @@ impl ProcCache {
                 respect,
                 migrate,
                 floor: floor.as_ref(),
+                hard_floor,
                 hint,
                 lambda_apply: lambda_on,
                 rt,

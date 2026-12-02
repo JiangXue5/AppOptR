@@ -175,15 +175,23 @@ pub fn landing_for(rule: &CpuSet, landing: Option<CpuSet>) -> Option<CpuSet> {
 
 /// 前后台降档：把「规则集合」压到指定的小核集合。
 ///
-/// 只在交集非空时降——规则本来就只写了大核、而小核集合完全不相交时，
-/// 降档会得到空集合，写进去就是 EINVAL。这种情况保持原样，宁可多占几个核
-pub fn demote(base: &CpuSet, floor: &CpuSet) -> Option<CpuSet> {
+/// 交集非空就取交集；规则已经在小核集合里时返回 `None`（无需改动）。
+/// 交集为空有两种处理：
+/// - `force = false`：保持原样。规则只写了大核、小核集合完全不相交时，
+///   降档得到空集会写 EINVAL。这种情况保持原样，宁可多占几个核
+/// - `force = true`：直接给整个小核集合。这只用于系统组已经是
+///   `/background` 的场合——那里物理上只有小核，规则写的大核拿不到，
+///   保持原样等于每轮失败一次
+pub fn demote(base: &CpuSet, floor: &CpuSet, force: bool) -> Option<CpuSet> {
     if floor.count() == 0 {
         return None;
     }
     let mut inter = *base;
     inter.and(floor);
-    if inter.count() == 0 || inter == *base {
+    if inter.count() == 0 {
+        return if force { Some(*floor) } else { None };
+    }
+    if inter == *base {
         None
     } else {
         Some(inter)
@@ -215,6 +223,11 @@ pub struct Entry<'a> {
     pub respect: bool,
     pub migrate: bool,
     pub floor: Option<&'a CpuSet>,
+    /// `floor` 是不是系统组的物理约束（`/background` 只有小核）。
+    /// 为真时规则与小核完全不相交也要降到小核——留在规则值上只会每轮
+    /// 撞一次 EINVAL；为假时（靠 stune/oom 判出来的后台）保留原行为：
+    /// 宁可多占几个核，也不悄悄改用户写明的绑定
+    pub hard_floor: bool,
     /// λmod 对这条线程的建议（可能为空）
     pub hint: Option<crate::arbiter::Hint>,
     /// λmod 执行闸门
@@ -236,7 +249,7 @@ pub struct Entry<'a> {
 /// 两层分开的原因：裁决是纯策略（谁优先），`plan_target` 是纯能力（组限制、
 /// 迁移与否）。混在一起时，一个「S7 落点被组裁小」的失败会被误读成「S7 输了」。
 pub fn plan(e: &Entry<'_>) -> (Target, Option<CpuSet>) {
-    let demoted = e.floor.and_then(|f| demote(e.rule, f));
+    let demoted = e.floor.and_then(|f| demote(e.rule, f, e.hard_floor));
     let s7 = if demoted.is_none() {
         landing_for(e.rule, e.landing)
     } else {
@@ -339,6 +352,7 @@ pub fn plan_entry(
         respect,
         migrate,
         floor,
+        hard_floor: false,
         hint: None,
         lambda_apply: false,
         rt: false,
@@ -414,16 +428,63 @@ mod tests {
         assert_eq!(keep, None);
     }
 
-    /// 降档只在交集非空、且确实变小的时候生效
+    /// 交集非空且确实变小时才降档
     #[test]
     fn demote_only_when_intersection_shrinks() {
-        assert_eq!(demote(&range("0-7"), &range("0-3")), Some(range("0-3")));
+        assert_eq!(
+            demote(&range("0-7"), &range("0-3"), false),
+            Some(range("0-3"))
+        );
         // 规则已经全在小核：不必改
-        assert_eq!(demote(&range("0-3"), &range("0-7")), None);
-        // 完全不相交：降档会得到空集合，保持原样
-        assert_eq!(demote(&range("4-7"), &range("0-3")), None);
+        assert_eq!(demote(&range("0-3"), &range("0-7"), false), None);
+        // 完全不相交、又不是系统组硬约束：降档会得到空集合，保持原样
+        assert_eq!(demote(&range("4-7"), &range("0-3"), false), None);
         // 空 floor（拓扑未分层）不降
-        assert_eq!(demote(&range("0-7"), &CpuSet::new()), None);
+        assert_eq!(demote(&range("0-7"), &CpuSet::new(), true), None);
+    }
+
+    /// `/background` 里规则写的是大核：交集为空也必须落到小核上。
+    /// 保持规则值只会每轮撞一次 EINVAL，而且诊断会写成「核不可调度」
+    #[test]
+    fn hard_floor_falls_back_to_all_small_cores() {
+        assert_eq!(
+            demote(&range("4-7"), &range("0-3"), true),
+            Some(range("0-3"))
+        );
+        // 有交集时仍然取交集，不会把 0-5 规则整个换成 0-3
+        assert_eq!(
+            demote(&range("0-5"), &range("0-3"), true),
+            Some(range("0-3"))
+        );
+    }
+
+    /// `/background` 里「规则 4-7 + 组只给 0-3」：硬约束下目标必须落到
+    /// 0-3，而不是带着不可达的 4-7 每轮撞一次 EINVAL
+    #[test]
+    fn background_group_forces_floor_even_outside_rule() {
+        let rule = range("4-7");
+        let floor = range("0-3");
+        let (t, keep) = plan(&Entry {
+            rule: &rule,
+            landing: None,
+            group: SysGroup::Background,
+            eff: Some("0-3"),
+            respect: true,
+            migrate: false,
+            floor: Some(&floor),
+            hard_floor: true,
+            hint: None,
+            lambda_apply: false,
+            rt: false,
+            movable: true,
+            cooling_ok: true,
+            current: Some(rule),
+            owned_lambda: false,
+        });
+        assert!(!t.blocked, "硬约束下不能判成不可调度");
+        assert_eq!(t.cpus, range("0-3"));
+        assert!(matches!(t.source, PolicySource::Background));
+        assert_eq!(keep, None);
     }
 
     #[test]
@@ -494,6 +555,7 @@ mod tests {
             respect: true,
             migrate: true,
             floor: None,
+            hard_floor: false,
             hint: Some(hint),
             lambda_apply: apply,
             rt: false,

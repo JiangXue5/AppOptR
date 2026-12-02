@@ -836,7 +836,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
             if s.seen.clip_why.insert(key) {
                 let line = format!(
                     "{} {} → {}（两边互不包含，被整体挪到别的簇）cpuset={}；\
-                     本轮已按规则写回，若同一线程反复出现，多半是有外部组件在给它设亲和性",
+                     本轮会按目标重新写入，若同一线程反复出现，多半是有外部组件在给它设亲和性",
                     sample_tag(&sample),
                     sample.expect,
                     sample.actual,
@@ -1842,16 +1842,15 @@ static THREADS: Mutex<Vec<ThreadDiag>> = Mutex::new(Vec::new());
 /// 原值去比——规则写大核、后台组只给 0-3 时，内核必然拒绝绑定，拿 4-7
 /// 当期望只会让每一条后台线程都顶着一个假异常。
 ///
+/// 第一个参数必须和执行层同源（`background::should_demote`），不能只看
+/// 「是不是后台」：系统 `/background` 组里连显式线程规则都会降档，诊断
+/// 若还按「有线程规则就不降」推期望，就会把已经降到位写成「核不可调度」
+///
 /// 第二个返回值表示「这条期望来自降档」，判定时允许实际值是小核集合的
 /// 真子集（组生效集合可能比小核更窄，那属于被系统多裁了一刀，照此处理）。
-fn expect_of(
-    bg: bool,
-    is_thread_rule: bool,
-    floor: Option<&CpuSet>,
-    rule: &CpuSet,
-) -> (CpuSet, bool) {
+fn expect_of(demoted: bool, floor: Option<&CpuSet>, rule: &CpuSet) -> (CpuSet, bool) {
     match floor {
-        Some(f) if bg && !is_thread_rule => (*f, true),
+        Some(f) if demoted => (*f, true),
         _ => (*rule, false),
     }
 }
@@ -1877,7 +1876,9 @@ pub fn publish_threads(cache: &ProcCache) {
     for (&tid, e) in cache.tasks.iter() {
         let actual = CpuSet::get_affinity(tid);
         let bg = crate::background::is_background(e.pid, e.group);
-        let (want, demoted) = expect_of(bg, e.is_thread_rule, floor.as_ref(), &e.cpus);
+        let demote = floor.is_some()
+            && crate::background::should_demote(true, e.is_thread_rule, e.pid, e.group);
+        let (want, demoted) = expect_of(demote, floor.as_ref(), &e.cpus);
         out.push(ThreadDiag {
             tid,
             pkg: e.pkg.clone(),
@@ -2556,7 +2557,7 @@ mod tests {
     fn background_expects_small_cores_not_rule() {
         let rule = range("4-7");
         let floor = range("0-3");
-        let (want, demoted) = expect_of(true, false, Some(&floor), &rule);
+        let (want, demoted) = expect_of(true, Some(&floor), &rule);
         assert!(demoted);
         assert_eq!(want.to_range_string(), "0-3");
         // 落在小核里（含被组再裁一刀）都算正常
@@ -2570,17 +2571,31 @@ mod tests {
     fn foreground_and_thread_rules_keep_rule_value() {
         let rule = range("4-7");
         let floor = range("0-3");
-        let (fg, d1) = expect_of(false, false, Some(&floor), &rule);
+        let (fg, d1) = expect_of(false, Some(&floor), &rule);
         assert!(!d1);
         assert_eq!(fg.to_range_string(), "4-7");
         assert!(!matches(&fg, Some(&range("0-2")), false));
-        // 显式线程规则优先于降档，后台也不改期望
-        let (own, d2) = expect_of(true, true, Some(&floor), &rule);
-        assert!(!d2);
-        assert_eq!(own.to_range_string(), "4-7");
         // 没有小核集合（拓扑未分层）时保持原样
-        let (none, d3) = expect_of(true, false, None, &rule);
+        let (none, d3) = expect_of(true, None, &rule);
         assert!(!d3);
         assert_eq!(none.to_range_string(), "4-7");
+    }
+
+    /// 显式线程规则在 `/background` 里也会被降档（系统组是物理约束），
+    /// 诊断必须和这个判据同源，否则会把已经降到位的线程写成「核不可调度」
+    #[test]
+    fn background_group_demotes_even_thread_rules() {
+        assert!(crate::background::should_demote(
+            true,
+            true,
+            1,
+            SysGroup::Background
+        ));
+        assert!(!crate::background::should_demote(
+            true,
+            true,
+            1,
+            SysGroup::Own
+        ));
     }
 }
