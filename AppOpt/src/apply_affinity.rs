@@ -817,17 +817,16 @@ pub fn affinity_apply(
                 // 后 `apply_and_verify` 会把回读判成 Stray（不在 S7 目标内），
                 // 落点反而记不上；交回下一轮重新决策更干净
                 if reason != ApplyReason::Sched {
-                    // 三态要分开：收窄了并写成功 / 收不到更窄的集合 /
-                    // 收窄了但写失败。后两种都落「失败」，但修法完全不同，
-                    // 所以放弃时必须留一条证据，而不是只加一个失败计数
+                    // 四态分开：收窄并写成功 / 组仍宽 / 组与目标不相交 /
+                    // 组读不到。后三种都落「失败」，但修法完全不同，
+                    // 所以放弃时必须留一条与结论同源的证据
                     match crate::cpuset::retarget_to_group(tid, cpus) {
-                        Some(fix) if fix.set_affinity(tid).is_ok() => {
+                        crate::cpuset::Retarget::Fixed(fix) if fix.set_affinity(tid).is_ok() => {
                             diag::note(reason, &AffinityOutcome::Set, true);
                             diag::note_group_retarget(tid, comm, cpus, &fix);
                             return (AffinityOutcome::Set, true);
                         }
-                        Some(fix) => diag::note_retarget_giveup(tid, comm, cpus, Some(&fix)),
-                        None => diag::note_retarget_giveup(tid, comm, cpus, None),
+                        other => diag::note_retarget_giveup(tid, comm, cpus, other),
                     }
                 }
             }

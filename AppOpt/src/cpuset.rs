@@ -624,74 +624,55 @@ pub fn invalidate_effective_of(tid: i32) {
     }
 }
 
-/// 写入返回 EINVAL 时，按线程**此刻**所在组重算一个写得进去的集合。
+/// 写入返回 EINVAL 后的处置结论。三态必须分开：
+/// 收窄了并写 / 收不到更窄的 / 组与目标根本不相交——
+/// 三者的修法完全不同，混成一个「失败」就只能靠猜
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Retarget {
+    /// 可以按这个更窄的集合重写
+    Fixed(CpuSet),
+    /// 组仍允许完整目标：那次 EINVAL 另有原因，重写一遍是同一个结果
+    Wide,
+    /// 组与目标没有交集：配置冲突，不替系统猜「整组接管」
+    Empty,
+    /// 组读不到（线程刚退出 / 组正在改写）
+    NoGroup,
+}
+
+/// 写入返回 EINVAL 时，按线程**本轮快照**重算一个写得进去的集合。
 ///
 /// EINVAL 的含义是「目标与线程当前 cpuset 生效集合无交集」。规划与写入之间
-/// 系统可能已经把线程搬进另一个组（前后台切换、厂商 HAL 批量改写整批线程），
-/// 这时拿规划时的目标重写多少次都是 EINVAL——真机日志里「挪簇 4-6 → 0-3」
-/// 紧跟「失败 EINVAL」就是这一毫秒的错位。
-///
-/// 取 `want ∩ eff`；交集为空说明系统已经替我们决定了（后台组只有小核），
-/// 整组接管——与 `policy::demote(force)` 同源。交集等于目标（目标本来就在
-/// 组内）就返回 None：那次 EINVAL 另有原因，重写一遍是同一个结果。
-///
-/// 必须走不带缓存的 `group_effective`：调用点刚因为「缓存过期」作废过一次，
-/// 这里再读缓存等于什么都没改。
-pub fn retarget_to_group(tid: i32, want: &CpuSet) -> Option<CpuSet> {
-    let path = thread_cgroup(tid)?;
-    let eff = group_effective(&path);
-    // 写 EINVAL 与读组之间可能正有一次 cgroup 迁移在收尾：首次读到的是旧组
-    // （`eff` 还是宽的），重读一次通常已落到新组。只重读一次，不加循环——
-    // 迁移失败时下一次 Sync 轮会再来
-    let second = match thread_cgroup(tid) {
-        Some(p2) if p2 != path => group_effective(&p2),
-        _ => None,
+/// 系统可能已经把线程搬进另一个组（前后台切换、厂商 HAL 批量改写整批线程）。
+/// 归因、重绑、证据必须吃同一份快照：3.3.2 的「重绑放弃 … 组 cpus=0-3
+/// 原因 无收窄」就是重绑临时读到的 eff 回退成父链全集造成的
+pub fn retarget_to_group(tid: i32, want: &CpuSet) -> Retarget {
+    let Some(path) = thread_cgroup(tid) else {
+        return Retarget::NoGroup;
     };
-    retarget_with(want, eff.as_deref(), second.as_deref())
+    let snap = crate::snap::of(&path);
+    retarget_from(want, &snap)
 }
 
-/// `retarget_to_group` 的纯计算部分：两次读组的结果都摆在外面，脱离
-/// /dev/cpuset 可测。第一次能收窄就用第一次，收不到再用重读的那次
-fn retarget_with(want: &CpuSet, first: Option<&str>, second: Option<&str>) -> Option<CpuSet> {
-    if let Some(eff) = first
-        && let Some(fix) = retarget_pure(want, eff)
-    {
-        return Some(fix);
+/// 纯计算：脱离 /dev/cpuset 可测。判据只有一条——快照里组实际允许的集合
+fn retarget_from(want: &CpuSet, snap: &crate::snap::GroupSnap) -> Retarget {
+    if snap.allowed().is_none() {
+        return Retarget::NoGroup;
     }
-    if let Some(eff2) = second
-        && Some(eff2) != first
-    {
-        return retarget_pure(want, eff2);
+    match snap.narrow(want) {
+        None => Retarget::Wide,
+        Some(n) if n.count() == 0 => Retarget::Empty,
+        Some(n) => Retarget::Fixed(n),
     }
-    None
-}
-
-/// `retarget_to_group` 的纯计算部分，脱离 /dev/cpuset 可测
-fn retarget_pure(want: &CpuSet, eff: &str) -> Option<CpuSet> {
-    let eff_set = parse_cpu_ranges(eff, None);
-    if eff_set.count() == 0 {
-        return None;
-    }
-    let mut inter = *want;
-    inter.and(&eff_set);
-    if inter == *want {
-        return None;
-    }
-    Some(if inter.count() == 0 { eff_set } else { inter })
 }
 
 /// 生效集合**整体**变了（CPU 热插拔、桶的 `cpus` 被改）：逐个路径作废既慢
 /// 又会漏，因为不知道内核这一下改了多少个组。
 ///
-/// 会连带 `reset_stuck()`——这是对的：旧的「写进去被裁」结论对新集合不成立。
-///
-/// 只由「热插拔」和「桶 cpus 被改」触发。**不要**在普通 `tasks` 写入时调用：
-/// 那会把 STUCK 阶梯每次清零，被裁剪的线程每轮重试，抖动又回来了
+/// 快照也必须一起作废：桶 `cpus` 被改后，这一轮已冻结的组现场已经不成立
 pub fn invalidate_effective_all() {
     if let Ok(mut g) = EFF_CACHE.write() {
         *g = None;
     }
-    // 快照也必须一起作废：桶 `cpus` 被改后，这一轮已冻结的组现场已经不成立
     crate::snap::invalidate_all();
     crate::apply_affinity::reset_stuck();
 }
@@ -2418,26 +2399,22 @@ mod tests {
     fn retarget_falls_back_to_group_set() {
         let r = |s: &str| parse_cpu_ranges(s, None);
         // 规则 4-6、线程被压进 /background(0-3)：交集为空 → 整组
-        assert_eq!(retarget_pure(&r("4-6"), "0-3"), Some(r("0-3")));
+        // 快照化之后判据只剩 `narrow`：组允许什么，就写什么
+        let snap = |cpus: &str, eff: &str| crate::snap::GroupSnap {
+            path: "/background".to_string(),
+            tick: 1,
+            cpus: Some(cpus.to_string()),
+            eff: Some(eff.to_string()),
+            exported: true,
+            online: None,
+        };
+        assert_eq!(retarget_from(&r("4-6"), &snap("0-3", "0-3")), Retarget::Empty);
+        assert_eq!(retarget_from(&r("4-6"), &snap("0-7", "0-7")), Retarget::Wide);
+        assert_eq!(retarget_from(&r("4-6"), &snap("0-5", "0-5")), Retarget::Fixed(r("4-5")));
+        // 组比目标宽（eff 0-6 ⊇ 4-6）：目标本来写得进去，EINVAL 另有原因
+        assert_eq!(retarget_from(&r("4-6"), &snap("0-7", "0-6")), Retarget::Wide);
+        // 部分相交：只写交集，不要整个组
+        assert_eq!(retarget_from(&r("0-6"), &snap("0-3", "0-3")), Retarget::Fixed(r("0-3")));
         // 规则 0-6、组只到 0-3：取交集，等价于降档
-        assert_eq!(retarget_pure(&r("0-6"), "0-3"), Some(r("0-3")));
-        // 规则 4-6、组 0-7：目标本来写得进去，EINVAL 另有原因，不再重写
-        assert_eq!(retarget_pure(&r("4-6"), "0-7"), None);
-        // 组生效集合为空（组被暂停/还没配置）：没有任何可写集合
-        assert_eq!(retarget_pure(&r("4-6"), ""), None);
-        // 部分相交：只保留交集，不要整个组（多占小核没有意义）
-        assert_eq!(retarget_pure(&r("4-6"), "0-5"), Some(r("4-5")));
-        // 首次读到旧组（eff 仍宽）→ 放弃；重读落到新组（0-3）→ 收窄成功
-        assert_eq!(
-            retarget_with(&r("4-6"), Some("0-7"), Some("0-3")),
-            Some(r("0-3"))
-        );
-        // 没有第二次读数（组没变）：仍然放弃，不猜
-        assert_eq!(retarget_with(&r("4-6"), Some("0-7"), None), None);
-        // 两次都宽：放弃
-        assert_eq!(
-            retarget_with(&r("4-6"), Some("0-7"), Some("0-7")),
-            None
-        );
     }
 }

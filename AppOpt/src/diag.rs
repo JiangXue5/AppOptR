@@ -1623,7 +1623,8 @@ pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
 /// 只在这一条路径打印，正常频次极低（真机 18 分钟 1 次）。不打印的话，
 /// 面板只留一个「失败 / 无效参数」，事后无法区分「组仍宽、
 /// 重读也没收窄」和「收窄了但写不进去」——这两种的修法完全不同
-pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, fix: Option<&CpuSet>) {
+pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, why: crate::cpuset::Retarget) {
+    use crate::cpuset::Retarget;
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     let now = Instant::now();
@@ -1633,21 +1634,34 @@ pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, fix: Option<&Cp
         return;
     }
     s.retarget_giveup.insert(tid, now);
+    // 证据与结论同源：都取本轮快照，不再自己读一次组
     let path = read_thread_cpuset(tid);
-    let (cpus, eff, _) = crate::cpuset::group_evidence(&path);
-    let why = match fix {
-        None => "无收窄".to_string(),
-        Some(g) => format!("写入失败（计划写 {}）", g.to_range_string()),
+    let snap = crate::snap::of(&path);
+    let (label, detail) = match why {
+        Retarget::Fixed(g) => (
+            "写入失败",
+            format!("（计划写 {}，写入被拒）", g.to_range_string()),
+        ),
+        Retarget::Wide => ("组仍宽", String::new()),
+        Retarget::Empty => (
+            "交集为空",
+            format!(
+                "（目标 {} 与组可用集合无交集）",
+                want.to_range_string()
+            ),
+        ),
+        Retarget::NoGroup => ("组读不到", String::new()),
     };
     let line = format!(
-        "重绑放弃 {}({}) 目标 {} 组 {}（cpus={} effective={}）原因 {}",
+        "重绑放弃 {}({}) 目标 {} 组 {}（{}）原因 {}{} 本轮 #{}",
         if comm.is_empty() { "tid" } else { comm },
         tid,
         want.to_range_string(),
         path,
-        cpus.unwrap_or_else(|| "读不到".to_string()),
-        eff.unwrap_or_else(|| "读不到".to_string()),
-        why
+        snap.evidence(),
+        label,
+        detail,
+        snap.tick
     );
     tag("重绑", &line);
     push_event(s, line);
