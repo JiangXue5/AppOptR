@@ -991,6 +991,11 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
         .get(&tid)
         .cloned()
         .unwrap_or_else(|| (String::new(), false));
+    // 现场与判定必须是同一时刻的读数：路径读一次，cpus/eff 跟着这一次读；
+    // 打印阶段直接回放，不再重读（重读会把「判定时 0-7、打印时 0-3」印成
+    // 一行自相矛盾的话）
+    let cpuset = read_thread_cpuset(tid);
+    let (cpus, eff, _) = crate::cpuset::group_evidence(&cpuset);
     let sample = Drift {
         tid,
         comm: comm.to_string(),
@@ -998,7 +1003,9 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
         is_main,
         expect: expect.to_range_string(),
         actual: actual.to_range_string(),
-        cpuset: read_thread_cpuset(tid),
+        cpuset,
+        cpus,
+        eff,
     };
     let key = format!("{}→{}", sample.expect, sample.actual);
     *s.samples
@@ -1245,6 +1252,8 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             .get(&tid)
             .cloned()
             .unwrap_or_else(|| (String::new(), false));
+        let cpuset = read_thread_cpuset(tid);
+        let (cpus, eff, _) = crate::cpuset::group_evidence(&cpuset);
         s.samples.ineffective.push(Drift {
             tid,
             comm: comm.to_string(),
@@ -1252,7 +1261,9 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             is_main,
             expect: want.to_range_string(),
             actual: after.to_range_string(),
-            cpuset: read_thread_cpuset(tid),
+            cpuset,
+            cpus,
+            eff,
         });
     }
 }
@@ -1966,18 +1977,17 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         for d in ineff {
             // 被裁剪必须给可核对的现场：只打 cpuset 路径，读者无法分清
             // 「组本身只有 0-3」「组是 0-7 但被别人写成 0-3」还是「我们上一轮
-            // 自己降档写了 0-3 而这一轮仍按旧目标校验」
-            let (gcpus, geff, _) = crate::cpuset::group_evidence(&d.cpuset);
+            // 自己降档写了 0-3 而这一轮仍按旧目标校验」。
+            //
+            // 读数回放判定那一刻存下的值，不二次读组；只有「现在」与「当时」
+            // 不同才追加一句，把两次观测分开写
+            let (now_cpus, now_eff, _) = crate::cpuset::group_evidence(&d.cpuset);
             tag(
                 "裁剪",
-                &format!(
-                    "{} 期望 {} 实际 {} cpuset={}（组 cpus={} effective={}）",
-                    sample_tag(&d),
-                    d.expect,
-                    d.actual,
-                    d.cpuset,
-                    gcpus.unwrap_or_else(|| "读不到".to_string()),
-                    geff.unwrap_or_else(|| "读不到".to_string())
+                &crate::diag_fmt::drift_line(
+                    &d,
+                    now_cpus.as_deref(),
+                    now_eff.as_deref(),
                 ),
             );
         }

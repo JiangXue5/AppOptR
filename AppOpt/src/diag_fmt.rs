@@ -45,6 +45,11 @@ pub(crate) struct Drift {
     pub expect: String,
     pub actual: String,
     pub cpuset: String,
+    /// 判定那一刻读到的组现场。打印时不许再读一次：判定与打印相隔最多
+    /// 60 秒，中间线程可能已被搬组，二次读会打出「组 cpus=0-3」而判定用的是
+    /// 另一个时刻的 0-7，读者看到的就是一行自相矛盾的话
+    pub cpus: Option<String>,
+    pub eff: Option<String>,
     /// 该 tid 就是进程主线程。主线程的 comm 被内核截到 15 字节，
     /// 日志里显示成包名残段，不标注会让读者以为出现了另一个进程
     pub is_main: bool,
@@ -120,6 +125,29 @@ pub(crate) fn sample_tag(d: &Drift) -> String {
     } else {
         format!("{}({})[{}]", name, d.tid, d.pkg)
     }
+}
+
+/// 一条裁剪样本的现场行：**只用判定时存下的读数**，`now_*` 只用来提示
+/// 「判定之后组又变了」。判定与打印相隔最多 60 秒，中间一次 cgroup 迁移
+/// 就能让括号里的数字与结论打架，所以展示必须锁定在判定那一刻
+pub(crate) fn drift_line(d: &Drift, now_cpus: Option<&str>, now_eff: Option<&str>) -> String {
+    let mut line = format!(
+        "{} 期望 {} 实际 {} cpuset={}（组 cpus={} effective={}）",
+        sample_tag(d),
+        d.expect,
+        d.actual,
+        d.cpuset,
+        d.cpus.clone().unwrap_or_else(|| "读不到".to_string()),
+        d.eff.clone().unwrap_or_else(|| "读不到".to_string())
+    );
+    if now_cpus != d.cpus.as_deref() || now_eff != d.eff.as_deref() {
+        line.push_str(&format!(
+            "（判定后组又变了：cpus={} effective={}）",
+            now_cpus.unwrap_or("读不到"),
+            now_eff.unwrap_or("读不到")
+        ));
+    }
+    line
 }
 
 /// 本周期「期望→实际」组合，按次数排序后给前三种。
@@ -383,6 +411,8 @@ mod tests {
             expect: "4-6".to_string(),
             actual: "4-7".to_string(),
             cpuset: "/top-app".to_string(),
+            cpus: Some("0-7".to_string()),
+            eff: Some("0-7".to_string()),
             is_main: true,
         };
         assert_eq!(sample_tag(&d), "主线程(13732)[com.tencent.tmgp.osgame]");
@@ -391,6 +421,33 @@ mod tests {
             ..d
         };
         assert!(sample_tag(&orphan).contains("ent.tmgp.osgame"));
+    }
+
+    #[test]
+    fn drift_line_replays_verdict_time_evidence() {
+        // 判定时组是 0-3：括号里必须是 0-3，且不许出现「组又变了」
+        let d = Drift {
+            tid: 27489,
+            comm: "lk-schedule-16".to_string(),
+            pkg: "com.larus.nova".to_string(),
+            expect: "0-6".to_string(),
+            actual: "0-3".to_string(),
+            cpuset: "/background".to_string(),
+            cpus: Some("0-3".to_string()),
+            eff: Some("0-3".to_string()),
+            is_main: false,
+        };
+        let same = drift_line(&d, Some("0-3"), Some("0-3"));
+        assert!(same.contains("组 cpus=0-3 effective=0-3"), "{}", same);
+        assert!(!same.contains("判定后组又变了"), "{}", same);
+        // 打印时组已变宽：先回放判定时的 0-3，再单独说明现在是多少
+        let changed = drift_line(&d, Some("0-7"), Some("0-7"));
+        assert!(changed.contains("组 cpus=0-3 effective=0-3"), "{}", changed);
+        assert!(
+            changed.contains("判定后组又变了：cpus=0-7 effective=0-7"),
+            "{}",
+            changed
+        );
     }
 
     #[test]
