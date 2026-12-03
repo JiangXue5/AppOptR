@@ -392,11 +392,13 @@ impl ProcCache {
         // 时，交集是 0-3；把它搬进 /AppOpt/0-3 只是换个地方待着，系统下一次
         // 改组又搬回来。真机日志里这是「补写组归属 157 次/分钟」的主来源
         let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
+        // 规划读数与归因、重绑必须同源：都取本轮快照。3.3.2 里规划走 EFF_CACHE
+        // 而证据走直读，两条路径落在不同瞬间，才会出现「日志自证组是 0-3，
+        // 结论却说不是组的上限」
         let eff = if reuse {
-            crate::cpuset::group_effective_cached(&own_dir_path(&result.cpuset_dir))
+            crate::snap::of(&own_dir_path(&result.cpuset_dir)).eff_str()
         } else {
-            path.as_deref()
-                .and_then(crate::cpuset::group_effective_fresh)
+            path.as_deref().map(|p| crate::snap::of(p).eff_str()).flatten()
         };
         let eff = plan_eff(eff, prev.and_then(|p| p.cap_hint));
         // 组生效集合留一份给 S7：它在 `decide` 里另选簇，不能只靠 `blocked`
@@ -612,9 +614,8 @@ impl ProcCache {
         let respect = cfg.sysgroup_respect;
         let mut dead_tids: Vec<i32> = Vec::new();
         let mut blocked_now = 0usize;
-        // 本轮直读的组生效集合。只在「非 reuse」路径填，同组线程共用一次 open：
-        // 组配置以秒级稳定，一轮之内不必为几百条线程各读一遍
-        let mut eff_memo: HashMap<String, Option<String>> = HashMap::new();
+        // 组现场不再自己缓存：同组线程共用 `snap::of` 那一份，一轮内同组
+        // 只读一次，且与判定、重绑、证据是同一个 tick 的同一份数据
         // 被挡线程集中在哪个组、该组可用哪几个核：交给总账解释「为什么一致 0」
         let mut blocked_hint: Option<(SysGroup, String)> = None;
         // 本轮结束时的状态分布，摘要要直接回答「此刻绑上没有」。
@@ -674,18 +675,11 @@ impl ProcCache {
                     .unwrap_or(SysGroup::Unknown)
             };
             let eff = if reuse {
-                crate::cpuset::group_effective_cached(&own_dir_path(&e.cpuset_dir))
+                crate::snap::of(&own_dir_path(&e.cpuset_dir)).eff_str()
             } else {
-                // 同一轮里同组的线程共用一次直读：桶刚改 `cpus` 的那几秒，
-                // 缓存里的旧值会让这一批线程一起写 0-6、一起被裁成 0-3
-                path.as_deref()
-                    .map(|p| {
-                        eff_memo
-                            .entry(p.to_string())
-                            .or_insert_with(|| crate::cpuset::group_effective_fresh(p))
-                            .clone()
-                    })
-                    .flatten()
+                // 同组线程共用本轮快照：桶刚改 `cpus` 的那几秒，缓存旧值会让
+                // 这一批线程一起写 0-6、一起被裁成 0-3
+                path.as_deref().map(|p| crate::snap::of(p).eff_str()).flatten()
             };
             let eff = plan_eff(eff, e.cap_hint);
             // S7 换簇要按「真实可达」判，缓存值同样不能信
