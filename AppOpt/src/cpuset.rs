@@ -387,6 +387,20 @@ pub fn group_cpus(dir: &str) -> Option<String> {
     read_cpus_file(dir.trim_end_matches('/')).map(|(s, _)| s)
 }
 
+/// 一次读齐一个组的两份数据（组 `cpus` + 生效集合，并带回生效集合的来源）。
+///
+/// 快照层只用这一个口子：组路径、`cpus`、`effective` 必须来自同一次采样，
+/// 分两次读就会出现「路径是新的、生效集合是旧的」这种半新半旧的现场
+pub fn read_group_files(path: &str) -> (Option<String>, Option<String>, bool) {
+    let p = path.trim();
+    if p.is_empty() || p == "-" {
+        return (None, None, false);
+    }
+    let dir = format!("/dev/cpuset{}", p.trim_end_matches('/'));
+    let exported = read_effective(&dir).is_some();
+    (group_cpus(&dir), effective_at(&dir), exported)
+}
+
 /// 线程所在组的现场：组自己的 cpus、生效集合，以及生效集合是否来自内核导出。
 ///
 /// 裁剪归因不能只给结论，必须给可核对的数字。真机上出现过日志说
@@ -677,6 +691,8 @@ pub fn invalidate_effective_all() {
     if let Ok(mut g) = EFF_CACHE.write() {
         *g = None;
     }
+    // 快照也必须一起作废：桶 `cpus` 被改后，这一轮已冻结的组现场已经不成立
+    crate::snap::invalidate_all();
     crate::apply_affinity::reset_stuck();
 }
 

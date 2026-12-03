@@ -26,6 +26,7 @@ mod rule_edit;
 mod rule_match;
 mod sched;
 mod screen;
+mod snap;
 mod web;
 
 use std::env;
