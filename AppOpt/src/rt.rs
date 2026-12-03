@@ -1066,6 +1066,7 @@ mod tests {
             blocked: false,
             source: crate::policy::PolicySource::UserRule,
             cap_hint: None,
+            follow: None,
         }
     }
 

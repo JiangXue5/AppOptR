@@ -1,3 +1,4 @@
+#![recursion_limit = "256"] // json! 字段多了会撞默认 128
 #![cfg(any(target_os = "linux", target_os = "android"))]
 #[cfg(target_pointer_width = "32")]
 compile_error!("AppOpt requires 64-bit target due to cpu_set_t binary layout assumptions");
@@ -744,10 +745,13 @@ fn main() {
             for b in &names {
                 area.or(&crate::cpuset::note_bucket_cpus_changed(&format!("/{b}")));
             }
-            // 掩码已经被内核重设，等周期对账要 2–6 秒：补一个「有变动」
-            // 位，让本轮立刻跑一遍
-            cgwatch::kick();
             let span = area.to_range_string();
+            // 只有真变了才叫醒：原值重写不该让 1490 条线程白跑一遍
+            if !span.is_empty() {
+                // 掩码已经被内核重设，等周期对账要 2–6 秒：补一个「有变动」
+                // 位，让本轮立刻跑一遍
+                cgwatch::kick();
+            }
             if span.is_empty() {
                 // 只被原值重写：不作废任何东西，也就不能报「已作废」
                 crate::diag::tag(

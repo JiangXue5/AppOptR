@@ -116,6 +116,18 @@ pub struct AffinityStats {
     pub reset: u64,
     /// 校验时读回与期望互不包含：被挪到了另一个簇
     pub shifted: u64,
+    /// 外部 boost 的成对特征：先加核（⊂ 反），1.5 秒内又复位成组 cpus
+    pub boost: u64,
+    /// 单次加核且落到 4-7 及更宽：SchedBoost 的典型形态
+    pub boost_suspect: u64,
+    /// 组不限制、读回却是超集：外部加核
+    pub external_widen: u64,
+    /// 组不限制、读回与目标互不包含：外部挪核
+    pub external_narrow: u64,
+    /// 真正按 pin 目标下发的次数（不是线程数：同一线程每轮复核会累加）
+    pub pin_writes: u64,
+    /// follow 把外部集合并进目标的次数
+    pub follow_merges: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
     /// 写完两次连读给出两个不同掩码：外部组件与模块同时写，
@@ -190,6 +202,10 @@ struct Counters {
     ineffective: u64,
     /// 写完连读两次不一致（外部抢写）的次数
     race: u64,
+    boost: u64,
+    boost_suspect: u64,
+    external_widen: u64,
+    external_narrow: u64,
     /// 写前读到子集、本轮已经写宽成功的次数。它是「写前不一致」的其中：
     /// 只报前者会让读者以为这一分钟有 N 条没绑上，其实大部分当场就补了
     widen_heal: u64,
@@ -923,6 +939,27 @@ pub fn note_widen_residual(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet)
 /// 分类比数字有用——「实际是期望的子集」和「实际变回全核」是两种完全不同的故障
 /// 返回值 = 是否计入 `kinds[0]`（「写前不一致」）。四条早退都不算：
 /// 调用方据此决定「本轮已写宽」能不能记，否则 `其中已写宽` 会大于总数
+/// boost 成对判据：1.5 秒内、读到组 cpus、且集合与上次不同
+fn boost_paired(elapsed: Duration, is_group: bool, changed: bool) -> bool {
+    elapsed <= Duration::from_millis(1500) && is_group && changed
+}
+
+/// 加核是否落到 4-7 及更宽
+fn is_boost_suspect(actual: &CpuSet) -> bool {
+    let mut big = CpuSet::new();
+    for cpu in 4..=7 {
+        big.set(cpu);
+    }
+    big.count() > 0 && big.subset_of(actual)
+}
+
+/// 外部 boost 的成对状态：tid → (首次加核时刻, 加核后的集合)。
+/// 判据是「先加核、1.5 秒内又复位成组 cpus」，两条合起来才是 boost 特征；
+/// 单纯一次加核只能算疑似
+static BOOST: std::sync::Mutex<
+    Option<std::collections::HashMap<i32, (Instant, CpuSet)>>,
+> = std::sync::Mutex::new(None);
+
 pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> bool {
     // 读回空集不是「被裁小」。`subset_of` 对空集恒真，不拦这一条就会被
     // 归进 Clip，还会配一句「内核没有理由自己收窄」——空掩码通常出现在线程
@@ -1016,10 +1053,54 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         DriftKind::Reset => {
             s.stats.reset += 1;
             s.counters.kinds[1] += 1;
+            // 到这里说明：组不限制（NotCap）、也不是桶重设，读回却是超集——
+            // 只可能是外部把我们没要的核加回来了
+            s.stats.external_widen += 1;
+            s.counters.external_widen += 1;
+            // 读到组自己的 cpus 才算「复位」：那是 SchedBoost 收尾的典型动作
+            let path = read_thread_cpuset(tid);
+            let group_set = crate::snap::of(&path)
+                .cpus
+                .map(|c| crate::cpuset::parse_cpu_ranges(&c, None))
+                .filter(|c| c.count() > 0);
+            let is_group = group_set.as_ref().is_some_and(|g| *g == *actual);
+            let now = Instant::now();
+            let paired = {
+                let mut bg = BOOST.lock().unwrap_or_else(|e| e.into_inner());
+                let m = bg.get_or_insert_with(std::collections::HashMap::new);
+                let paired = match m.get(&tid) {
+                    Some((at, prev)) => boost_paired(
+                        now.duration_since(*at),
+                        is_group,
+                        *prev != *actual,
+                    ),
+                    None => false,
+                };
+                if paired {
+                    m.remove(&tid);
+                } else {
+                    m.insert(tid, (now, actual.clone()));
+                }
+                if m.len() > 2048 {
+                    m.retain(|_, (at, _)| now.duration_since(*at) < Duration::from_secs(60));
+                }
+                paired
+            };
+            if paired {
+                s.stats.boost += 1;
+                s.counters.boost += 1;
+            }
+            // 4-7 及更宽：SchedBoost 给重负载线程的典型落点
+            if is_boost_suspect(actual) {
+                s.stats.boost_suspect += 1;
+                s.counters.boost_suspect += 1;
+            }
         }
         DriftKind::Shifted => {
             s.stats.shifted += 1;
             s.counters.kinds[2] += 1;
+            s.stats.external_narrow += 1;
+            s.counters.external_narrow += 1;
         }
     }
     let (pkg, is_main) = s
@@ -1280,9 +1361,58 @@ fn read_thread_cpuset(tid: i32) -> String {
 
 /// 写入返回成功、回读却仍是别的集合：cpuset 的 effective_cpus 在起作用，
 /// 这种线程再重绑一万次也没用，只会反复迁移
+/// 写成功后回读与目标互不包含：线程被挪到了另一个簇，不是被裁小。
+/// 只进「改簇」这一档，不碰 `ineffective`——后者必须留给「回读 ⊂ 目标」
+pub fn note_shifted_post(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.stats.shifted += 1;
+    s.counters.kinds[2] += 1;
+    let line = format!(
+        "挪簇 {}({}) 写后回读 {} → {}（互不包含）",
+        if comm.is_empty() { "tid" } else { comm },
+        tid,
+        want.to_range_string(),
+        after.to_range_string()
+    );
+    crate::log::emit(crate::log::Level::Debug, "挪簇", &line);
+}
+
 /// 写完目标、第一次回读不是目标、紧接着第二次回读又是另一个值：
 /// 同一条线程在两个相邻瞬间被写成了两个集合。判据本身就是证据，
 /// 不需要再猜写入方（厂商 boost / HAL 与模块同时写同一线程）
+/// `@pin` 与 `@exempt` 同时命中：exempt 优先（不迁组），但必须让用户知道
+/// 这条 thread 的接管没生效，否则会以为 pin 坏了
+/// pin 真的下发了一次（目标窄化并被写进组）
+pub fn note_pin(comm: &str) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.stats.pin_writes += 1;
+    let _ = comm;
+}
+
+/// follow 把外部集合并进了目标。默认关，只在 `@follow=on` 时出现
+pub fn note_follow(comm: &str) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.stats.follow_merges += 1;
+    let _ = comm;
+}
+
+pub fn note_pin_conflict(pkg: &str, comm: &str) {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    tag(
+        "警告",
+        &format!(
+            "{}:{} 同时命中 @pin 与 @exempt；exempt 优先，未接管（要接管请从 @exempt 名单移除）",
+            pkg, if comm.is_empty() { "*" } else { comm }
+        ),
+    );
+}
+
 pub fn note_ineffective_race(tid: i32, comm: &str, want: &CpuSet, a: &CpuSet, b: &CpuSet) {
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
@@ -1796,6 +1926,10 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         .into_iter()
         .collect();
     let race_n = std::mem::take(&mut s.counters.race);
+    let boost_n = std::mem::take(&mut s.counters.boost);
+    let suspect_n = std::mem::take(&mut s.counters.boost_suspect);
+    let ext_w = std::mem::take(&mut s.counters.external_widen);
+    let ext_n = std::mem::take(&mut s.counters.external_narrow);
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
     let widen_heal = std::mem::take(&mut s.counters.widen_heal);
@@ -1868,6 +2002,24 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     }
     // 竞争与「被裁剪」必须分开报：前者是外部组件与我们抢同一条线程，
     // 后者是内核按组收窄。混在一起就永远解释不清「为什么没用组上限」
+    // 外部写入必须一句话交代：加核 / 挪核分开，boost 单独点名。
+    // 「组不限制却被加核」是 SchedBoost 的指纹，用户拿它决定要不要 @pin
+    if ext_w > 0 || ext_n > 0 || boost_n > 0 {
+        tag(
+            "外写",
+            &format!(
+                "外部写入 {} 次（近 {} 秒，累计 加核 {} / 挪核 {}）｜ boost {}（疑似 {}，累计 {}）｜ 残留窄掩码 {}",
+                ext_w + ext_n,
+                SUMMARY_GAP.as_secs(),
+                s.stats.external_widen,
+                s.stats.external_narrow,
+                boost_n,
+                suspect_n,
+                s.stats.boost,
+                s.stats.widen_residual
+            ),
+        );
+    }
     if race_n > 0 {
         tag(
             "竞争",
@@ -2595,6 +2747,56 @@ mod tests {
         assert_eq!(after.clip - before.clip, 0);
     }
 
+    /// U2：写后互不包含记「改簇」，不记「被裁剪」
+    #[test]
+    fn stray_is_shifted_not_ineffective() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = snapshot().aff;
+        note_shifted_post(
+            3_000_001,
+            "X",
+            &set_of(&[4, 5, 6]),
+            &set_of(&[7]),
+        );
+        let after = snapshot().aff;
+        assert_eq!(after.shifted - before.shifted, 1);
+        assert_eq!(after.ineffective, before.ineffective, "改簇不能进被裁剪");
+    }
+
+    /// U3：1.5 秒内成对复位才算 boost；2 秒不算
+    #[test]
+    fn boost_pair_detected() {
+        assert!(boost_paired(
+            Duration::from_millis(800),
+            true,
+            true
+        ));
+        assert!(!boost_paired(
+            Duration::from_secs(2),
+            true,
+            true
+        ));
+        assert!(!boost_paired(
+            Duration::from_millis(800),
+            false,
+            true
+        ));
+        assert!(!boost_paired(
+            Duration::from_millis(800),
+            true,
+            false
+        ));
+    }
+
+    /// U4：只有落到 4-7 及更宽才算 boost 疑似
+    #[test]
+    fn boost_suspect_needs_big_cores() {
+        assert!(is_boost_suspect(&set_of(&[4, 5, 6, 7])));
+        assert!(is_boost_suspect(&set_of(&[0, 1, 2, 3, 4, 5, 6, 7])));
+        assert!(!is_boost_suspect(&set_of(&[4, 5, 6])));
+        assert!(!is_boost_suspect(&set_of(&[0, 1, 2, 3])));
+    }
+
     /// 返回值就是「有没有计入写前不一致」：早退（空集/组上限/组未知/桶重设）
     /// 一律 false。只有它为 true 时，调用方才该记一次「已写宽」
     #[test]
@@ -2872,6 +3074,7 @@ mod tests {
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
                             cap_hint: None,
+                            follow: None,
             },
         );
         let mut s = JankSampler::new();

@@ -623,6 +623,9 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
     if !changed {
         return CpuSet::new();
     }
+    // 组的 cpus 真的变了：这一轮已冻结的组现场立刻不成立。不清快照，
+    // 桶改后的 5 秒（MAX_AGE）内判定/规划/重绑都会按旧值说话
+    crate::snap::invalidate_all();
     let mut area = CpuSet::new();
     for s in invalidate_effective_subtree(bucket) {
         area.or(&parse_cpu_ranges(&s, None));
@@ -630,7 +633,9 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
     if let Some(s) = group_effective(bucket) {
         area.or(&parse_cpu_ranges(&s, None));
     }
-    crate::apply_affinity::reset_stuck_touching(&area);
+    // 只清「当前就在这个桶里」的退避：19 次事件涉及 4 个桶，按并集全清
+    // 等于每次把 30/120/300 的阶梯抹平
+    crate::apply_affinity::reset_stuck_in(bucket, &area);
     area
 }
 

@@ -206,11 +206,14 @@ const STUCK_CAP: usize = 2048;
 /// 新目标明明能生效，这条线程却还要在暂停期里被跳过——期间被系统改写也不会
 /// 纠正。目标一变就作废，是最基本的失效条件；「回读是否仍是目标的真子集」
 /// 由调用方结合当前状态判断，见 `stuck_holds`
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StuckRec {
     until: Instant,
     cpus: CpuSet,
     hits: u8,
+    /// 落退避时线程所在的组（形如 `/top-app`）。桶变更只该放开这个桶的
+    /// 记录，不能因为一次 `top-app` 的 cpus 重写就把 background 的阶梯清掉
+    bucket: String,
 }
 
 static STUCK: Mutex<Option<std::collections::HashMap<i32, StuckRec>>> = Mutex::new(None);
@@ -257,12 +260,14 @@ fn stuck_mark(tid: i32, target: &CpuSet) {
         .map(|r| r.hits.saturating_add(1))
         .unwrap_or(1);
     let step = (hits.saturating_sub(1) as usize).min(STUCK_BACKOFF.len() - 1);
+    let bucket = crate::cpuset::thread_cgroup(tid).unwrap_or_default();
     map.insert(
         tid,
         StuckRec {
             until: Instant::now() + Duration::from_secs(STUCK_BACKOFF[step]),
             cpus: *target,
             hits,
+            bucket,
         },
     );
 }
@@ -293,19 +298,28 @@ pub(crate) fn reset_stuck() {
 /// 判据用交集而不是组路径：退避记录里没有组路径，而「目标与桶有交集」是
 /// 必要条件（目标被这个桶裁过，交集必然非空）。代价是可能多清几条不相干
 /// 的记录，多试一次的代价远小于漏清后 5 分钟不动。
-pub(crate) fn reset_stuck_touching(area: &CpuSet) {
+pub(crate) fn reset_stuck_in(bucket: &str, area: &CpuSet) {
     if area.count() == 0 {
         return;
     }
+    let prefix = bucket.trim_end_matches('/');
     if let Ok(mut g) = STUCK.lock()
         && let Some(m) = g.as_mut()
     {
         m.retain(|_, r| {
+            // 只放行「就在这个桶里」的线程：别的桶被改不该动它的阶梯
+            let in_bucket = prefix.is_empty() || r.bucket.starts_with(prefix);
             let mut inter = r.cpus;
             inter.and(area);
-            inter.count() == 0
+            !(in_bucket && inter.count() > 0)
         });
     }
+}
+
+/// 不分桶的旧入口，保留给「全局热插拔」这类真全局事件
+#[allow(dead_code)] // 测试与全局事件用；桶事件走 reset_stuck_in
+pub(crate) fn reset_stuck_touching(area: &CpuSet) {
+    reset_stuck_in("", area);
 }
 
 /// 被暂停重绑的线程数，Web 诊断展示用
@@ -802,7 +816,10 @@ pub fn affinity_apply(
                     Readback::Trimmed => {
                         handle_trimmed(tid, comm, cpus, &after, true);
                     }
-                    Readback::Stray => diag::note_ineffective(tid, comm, cpus, &after),
+                    // 回读与目标互不包含：这不是「被裁小」，是线程被挪到了
+                    // 另一个簇。记进 ineffective 会让「被裁剪」与「被挪簇」
+                    // 两个数互相污染
+                    Readback::Stray => diag::note_shifted_post(tid, comm, cpus, &after),
                 }
             }
             (AffinityOutcome::Set, true)
@@ -1075,6 +1092,7 @@ mod tests {
                     until: Instant::now() - Duration::from_secs(1),
                     cpus: blocked,
                     hits: 1,
+                    bucket: "/top-app".to_string(),
                 },
             );
         }

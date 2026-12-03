@@ -304,6 +304,15 @@ pub struct AppConfig {
     /// 息屏时放松周期复核：`@screen=relax` 打开。只降低「复查频率」，
     /// 不影响新线程的首次绑定；息屏判定本身不依赖该开关
     pub screen_relax: bool,
+    /// 显式接管名单：`@pin=on` 打开后，命中 `@pin.app` 的线程不再受
+    /// `@sysgroup=respect` 的后台例外约束，迁进 `/AppOpt/<目标>` 组。
+    /// 组 `cpus` 就是目标集合，外部再加核会被内核求交吃掉——这是「屏蔽
+    /// 外部 boost」的唯一不靠对攻的手段
+    pub pin: bool,
+    /// 接管名单：包名 + 可选线程名（`None` = 该包全部线程）
+    pub pin_apps: Vec<(String, Option<String>)>,
+    /// 跟随：pin 的线程被反复复位时，把目标并上外部集合（默认关，费电）
+    pub follow: bool,
     /// 接管组归属：掩码已正确、但线程还在系统组里时补写一次 cpuset。
     /// `@group=mask` 可退回 2.6.1 的行为（只写 sched_setaffinity）。
     ///
@@ -348,6 +357,23 @@ impl AppConfig {
     /// 这个包是否只允许写亲和性（不迁组）
     pub fn is_exempt(&self, pkg: &str) -> bool {
         self.exempt.contains(pkg)
+    }
+
+    /// 是否命中显式接管名单。`@pin=off` 时一律 false（默认行为不变）；
+    /// 线程名为空或写成 `*` 匹配该包全部线程
+    pub fn pin_hit(&self, pkg: &str, comm: &str) -> bool {
+        if !self.pin || self.pin_apps.is_empty() {
+            return false;
+        }
+        self.pin_apps.iter().any(|(p, c)| {
+            p == "*"
+                || (p == pkg
+                    && match c.as_deref() {
+                        None => true,
+                        Some("*") => true,
+                        Some(name) => !comm.is_empty() && name == comm,
+                    })
+        })
     }
     /// 配置变更后可以被 GC 复用的「目录引用集」。
     ///
@@ -427,6 +453,9 @@ impl AppConfig {
             policy_sig: 0,
             unmatched_all: false,
             sysgroup_respect: true,
+            pin: false,
+            pin_apps: Vec::new(),
+            follow: false,
             sched_scope: SchedScope::default(),
             sched_pkgs: HashSet::new(),
             sched: SchedMode::Off,
@@ -528,6 +557,9 @@ fn build_policy_sig(
     blacklist: &HashSet<String>,
     exempt: &HashSet<String>,
     rt: &RtConfig,
+    pin: bool,
+    pin_apps: &[(String, Option<String>)],
+    follow: bool,
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     unmatched_all.hash(&mut h);
@@ -573,6 +605,15 @@ fn build_policy_sig(
         }
     }
     rt.max_per_app.hash(&mut h);
+    // 接管名单一改必须整轮重扫，否则已绑线程还留在系统组里
+    pin.hash(&mut h);
+    follow.hash(&mut h);
+    let mut pa: Vec<String> = pin_apps
+        .iter()
+        .map(|(p, c)| format!("{p} {}", c.as_deref().unwrap_or("*")))
+        .collect();
+    pa.sort();
+    pa.hash(&mut h);
     rt.timeslice_ms.hash(&mut h);
     // 分应用表按包名排序后逐项哈希，保证与书写顺序无关
     let mut apps: Vec<(&String, &AppRt)> = rt.apps.iter().collect();
@@ -1459,6 +1500,9 @@ fn load_config_with(
     let mut unmatched_all = false;
     // 默认尊重系统分组：后面的应用在后台组时本来就不许上大核
     let mut sysgroup_respect = true;
+    let mut pin = false;
+    let mut pin_apps: Vec<String> = Vec::new();
+    let mut follow = false;
     // 动态调度默认全关，配置里不写就与 2.3.0 行为一致
     let mut sched = SchedMode::Off;
     // 息屏放松默认关：默认行为必须与 2.6.1 完全一致
@@ -1516,6 +1560,11 @@ fn load_config_with(
             match (key, val) {
                 ("unmatched", "keep") => unmatched_all = false,
                 ("unmatched", "all") => unmatched_all = true,
+                ("pin", "on") => pin = true,
+                ("pin", "off") => pin = false,
+                ("pin.app", v) if !v.is_empty() => pin_apps.push(v.to_string()),
+                ("follow", "on") => follow = true,
+                ("follow", "off") => follow = false,
                 ("sysgroup", "respect" | "keep") => sysgroup_respect = true,
                 ("sysgroup", "takeover" | "ignore" | "force") => sysgroup_respect = false,
                 ("sched", "off") => sched = SchedMode::Off,
@@ -1813,6 +1862,27 @@ fn load_config_with(
     // 剔在这里意味着「不读 cmdline、不读 comm、不写内核」一次到位。
     // 规则本身保留在 `rules` 里：Web 要能显示它们，用户改回白名单时
     // 不需要重写配置
+    // `@pin.app=com.x` / `@pin.app=com.x RenderThread`：第一段包名，
+    // 其余并成线程名。非法项必须报错，静默丢弃会让用户以为已经生效
+    let mut pin_list: Vec<(String, Option<String>)> = Vec::new();
+    for raw in &pin_apps {
+        let mut it = raw.split_whitespace();
+        let Some(pkg) = it.next() else {
+            fails.hit(0, &format!("@pin.app={raw}"), "缺少包名");
+            continue;
+        };
+        if !pkg.contains('.') {
+            fails.hit(0, &format!("@pin.app={raw}"), "包名不合法");
+            continue;
+        }
+        let rest: Vec<&str> = it.collect();
+        let comm = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.join(" "))
+        };
+        pin_list.push((pkg.to_string(), comm));
+    }
     let pkgs: HashSet<String> = rules
         .iter()
         .map(|r| r.pkg.clone())
@@ -1847,6 +1917,9 @@ fn load_config_with(
         &blacklist,
         &exempt,
         &rt,
+        pin,
+        &pin_list,
+        follow,
     );
 
     // 同一包多条包级规则：**后写的覆盖前面的**，只有最后一条生效。
@@ -2125,6 +2198,9 @@ fn load_config_with(
         policy_sig,
         unmatched_all,
         sysgroup_respect,
+        pin,
+        pin_apps: pin_list,
+        follow,
         sched_scope: scope,
         sched_pkgs,
         sched,
@@ -2608,6 +2684,24 @@ mod tests {
         assert!(c.ends_with('…'));
         assert!(c.len() <= MAX_FAIL_LINE_BYTES + '…'.len_utf8());
         assert!(!c.contains('\u{FFFD}'));
+    }
+
+    /// U8：pin 名单匹配——`*`/无线程名匹配整包，指定线程名只匹配该线程
+    #[test]
+    fn pin_hit_matches_pkg_and_comm() {
+        let mut c = AppConfig::empty();
+        assert!(!c.pin_hit("com.x", "RenderThread"), "默认关");
+        c.pin = true;
+        c.pin_apps = vec![
+            ("com.x".to_string(), None),
+            ("com.y".to_string(), Some("RenderThread".to_string())),
+        ];
+        assert!(c.pin_hit("com.x", "anything"), "包名 + 无线程名 = 整包");
+        assert!(c.pin_hit("com.y", "RenderThread"));
+        assert!(!c.pin_hit("com.y", "main"), "指定线程名只匹配该线程");
+        assert!(!c.pin_hit("com.z", "RenderThread"));
+        c.pin_apps = vec![("*".to_string(), None)];
+        assert!(c.pin_hit("com.z", "main"), "* 匹配所有包");
     }
 
     fn cfg_of(name: &str, conf: &str) -> AppConfig {

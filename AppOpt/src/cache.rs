@@ -42,6 +42,9 @@ pub struct TaskEntry {
     /// 下一轮不再写一个注定被裁的集合，账本也不会记一个没生效的目标。
     /// 只在「真写过且回读比目标小」时落，读到一致即清——组放宽后自然恢复
     pub cap_hint: Option<(CpuSet, Instant)>,
+    /// follow 档的防抖候选：上一轮读回的外部集合。连续两轮相同才并进目标，
+    /// 单轮抖动不算（默认关，`@follow=on` 才写）
+    pub follow: Option<CpuSet>,
 }
 
 /// `cap_hint` 的有效期。桶 `cpus` 变更通常在秒级，30 秒足够跨过一轮
@@ -137,6 +140,22 @@ fn own_dir_path(dir: &str) -> String {
     } else {
         format!("/{name}/{dir}")
     }
+}
+
+/// 是否该把线程迁进自己的组。pin 命中时无视 respect 的后台例外——
+/// 那是「外部再写也不生效」的唯一手段
+fn should_take_group(respect: bool, group: SysGroup, pinned: bool) -> bool {
+    pinned || !(respect && group == SysGroup::Background)
+}
+
+/// pin 的目标必须与在线集合求交：规则写了 4-7，但这台机器 7 核下线时，
+/// 组 `cpus` 写成 4-6 才能建得出来
+fn pin_target(want: &CpuSet, online: Option<&CpuSet>) -> CpuSet {
+    let mut n = *want;
+    if let Some(on) = online {
+        n.and(on);
+    }
+    n
 }
 
 /// 执行层该传什么目录。豁免包一律 `None`：`affinity_apply` 见到 `None`
@@ -325,7 +344,7 @@ impl ProcCache {
             let fg = !crate::background::app_background(pid).unwrap_or(false);
             crate::auto_assign::note(pkg, thread_name, tid, fg);
         }
-        let Some(result) = thread_affinity(pkg, thread_name, cfg) else {
+        let Some(mut result) = thread_affinity(pkg, thread_name, cfg) else {
             // 改名后不再命中任何规则：缓存里的名字仍要更新，否则 S7 角色和
             // RT 资格会一直按旧名字判定（`rt::reconcile` 用的就是缓存里的
             // comm）。这条路径返回 false，调用方不会再去调 `rt::note`，
@@ -388,10 +407,49 @@ impl ProcCache {
         // 豁免包只写亲和性，不迁组：与其他管 cpuset 的模块共存
         let exempt = cfg.is_exempt(pkg);
         let migrate = cfg.topo.cpuset_enabled && !crate::apply_affinity::cpuset_paused() && !exempt; // 短路时组已知是 Own，生效集合按规则目录自己算，不再走 /proc
+        // 显式接管：组 `cpus` = 窄化目标，外部再加核会被内核求交吃掉。
+        // 与 `@exempt` 同时写时 exempt 优先（不迁组是用户的明确选择），但要留一句
+        let pinned = cfg.pin_hit(pkg, comm);
+        if pinned && exempt {
+            crate::diag::note_pin_conflict(pkg, comm);
+        }
+        let mut follow_next: Option<CpuSet> = None;
+        let mut followed = false;
+        if pinned && !exempt {
+            let online = crate::cpuset::online_cpus();
+            let mut narrow = pin_target(&result.cpus, online.as_ref());
+            // follow：外部集合连续两轮相同才并进目标，单轮抖动不算
+            if cfg.follow
+                && let Some(actual) = CpuSet::get_affinity(tid).filter(|a| a.count() > 0)
+                && !actual.subset_of(&narrow)
+            {
+                if prev.and_then(|p| p.follow).as_ref() == Some(&actual) {
+                    let mut merged = narrow;
+                    merged.or(&actual);
+                    if let Some(on) = crate::cpuset::online_cpus() {
+                        merged.and(&on);
+                    }
+                    if merged.count() > 0 {
+                        narrow = merged;
+                        followed = true;
+                    }
+                } else {
+                    follow_next = Some(actual);
+                }
+            }
+            if narrow.count() > 0 {
+                result.cpus = narrow;
+                result.cpuset_dir = narrow.to_range_string();
+                crate::diag::note_pin(comm);
+                if followed {
+                    crate::diag::note_follow(comm);
+                }
+            }
+        }
         // respect 下后台组不抢归属。规则要 0-6、系统把线程压在 /background(0-3)
         // 时，交集是 0-3；把它搬进 /AppOpt/0-3 只是换个地方待着，系统下一次
         // 改组又搬回来。真机日志里这是「补写组归属 157 次/分钟」的主来源
-        let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
+        let take_group = should_take_group(cfg.sysgroup_respect, group, pinned);
         // 规划读数与归因、重绑必须同源：都取本轮快照。3.3.2 里规划走 EFF_CACHE
         // 而证据走直读，两条路径落在不同瞬间，才会出现「日志自证组是 0-3，
         // 结论却说不是组的上限」
@@ -495,7 +553,7 @@ impl ProcCache {
         } else {
             (path.clone(), CpuSet::get_affinity(tid).unwrap_or_default())
         };
-        if target.blocked {
+        if target.blocked && !pinned {
             crate::diag::note_sysgroup_skip(tid, comm, group, &result.cpus, eff.as_deref());
             self.tasks.insert(
                 tid,
@@ -513,6 +571,7 @@ impl ProcCache {
                     blocked: true,
                     source: target.source,
                     cap_hint: None,
+                    follow: follow_next,
                 },
             );
             return true;
@@ -569,6 +628,7 @@ impl ProcCache {
                 blocked: false,
                 source: target.source,
                 cap_hint: None,
+                follow: follow_next,
             },
         );
         // 真写过才回读：短路（本来就在目标上）不需要再读一次。
@@ -690,9 +750,11 @@ impl ProcCache {
             // 豁免包只写亲和性：迁组会跟 LKT/Uperf 这类同样管 cpuset 的模块
             // 抢归属，两边互相覆盖比谁都不管更糟
             let exempt = cfg.is_exempt(&e.pkg);
+            let exempt_for_pin = exempt;
             let migrate = can_migrate && !exempt;
-            // 与 task_apply 同一条判据：respect 下后台组不抢归属
-            let take_group = !(cfg.sysgroup_respect && group == SysGroup::Background);
+            // 与 task_apply 同一条判据；pin 命中时无视 respect 的后台例外
+            let pinned = cfg.pin_hit(&e.pkg, &e.comm) && !exempt_for_pin;
+            let take_group = should_take_group(cfg.sysgroup_respect, group, pinned);
             // Auto Assign 的观察必须跟着周期同步走。`task_apply` 在 eBPF
             // 模式下只在「新线程 / 改名 / 被外部改写」时执行，名字稳定的
             // 线程一辈子只被观察一次，`fg_secs` 不增长，60 秒门槛永远到不了——
@@ -920,6 +982,26 @@ mod tests {
     /// 自有组路径必须是 cgroup 相对形式：`group_effective*` 内部会拼
     /// `/dev/cpuset` 前缀，传绝对路径就变成 `/dev/cpuset/dev/cpuset/...`，
     /// 读不到 → 判成「组不限制」→ 按全集重写，再被内核收敛一次
+    /// U6：pin 命中必须无视 respect 的后台例外
+    #[test]
+    fn pin_forces_group_ownership() {
+        assert!(!should_take_group(true, SysGroup::Background, false));
+        assert!(should_take_group(true, SysGroup::Background, true));
+        assert!(should_take_group(true, SysGroup::Own, false));
+    }
+
+    /// U7：pin 的目标必须与在线集合求交，离线核不能进组名
+    #[test]
+    fn pin_target_is_narrowed_and_online() {
+        let want = crate::cpuset::parse_cpu_ranges("4-7", None);
+        let online = crate::cpuset::parse_cpu_ranges("4-6", None);
+        assert_eq!(pin_target(&want, Some(&online)).to_range_string(), "4-6");
+        assert_eq!(pin_target(&want, None).to_range_string(), "4-7");
+        let online = crate::cpuset::parse_cpu_ranges("0-6", None);
+        let want = crate::cpuset::parse_cpu_ranges("0-6", None);
+        assert_eq!(pin_target(&want, Some(&online)).to_range_string(), "0-6");
+    }
+
     #[test]
     fn own_dir_path_is_cgroup_relative() {
         let name = crate::cpuset::base_cpuset()
@@ -1021,6 +1103,7 @@ mod tests {
                 blocked: false,
                 source: PolicySource::UserRule,
                 cap_hint: None,
+                follow: None,
             },
         );
         // 目标就是当前亲和性：affinity_apply 会短路，不会真的改测试线程
@@ -1101,6 +1184,7 @@ mod tests {
             blocked: false,
             source: PolicySource::UserRule,
             cap_hint: None,
+            follow: None,
         };
         assert_eq!(
             resolve_group(Some("/background"), Some(&old)),
@@ -1138,6 +1222,7 @@ mod tests {
                 blocked: false,
                 source: PolicySource::UserRule,
                 cap_hint: None,
+                follow: None,
             },
         );
 

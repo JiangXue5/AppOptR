@@ -4515,7 +4515,17 @@
             statHTML("暂停重绑", a.stuck, "w") +
             statHTML("跳过重绑", a.stuck_skip) +
             statHTML("按组重绑", a.retarget),
-        );
+        ) +
+          grp(
+            "外部写入",
+            "boost=先加核、1.5 秒内又复位成组 cpus（SchedBoost 指纹）；外部加核=组不限制却被加了核；挪核=回读与目标互不包含。它们只做归因，不改变绑定行为。",
+            statHTML("外部加核", a.external_widen) +
+              statHTML("外部挪核", a.external_narrow) +
+              statHTML("boost", a.boost, "w") +
+              statHTML("疑似 boost", a.boost_suspect, "w") +
+              statHTML("已接管", a.pin_writes) +
+              statHTML("已跟随", a.follow_merges),
+          );
         g += grp(
           "跳过",
           "后台组跳过=系统把线程放进受限组，规则目标不在该组；无交集=目标与该组生效集合没有交集，内核必然拒绝；写入竞争=写完连续两次回读给出两个集合，有组件同时写这条线程。",

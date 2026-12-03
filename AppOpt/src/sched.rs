@@ -1373,6 +1373,7 @@ mod tests {
             blocked: false,
             source: crate::policy::PolicySource::UserRule,
             cap_hint: None,
+            follow: None,
         }
     }
 
@@ -1833,6 +1834,7 @@ mod tests {
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
                 cap_hint: None,
+                follow: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::Shadow);
@@ -2004,6 +2006,7 @@ mod tests {
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
                 cap_hint: None,
+                follow: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::Shadow);
@@ -2293,6 +2296,7 @@ mod tests {
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
                 cap_hint: None,
+                follow: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::On);

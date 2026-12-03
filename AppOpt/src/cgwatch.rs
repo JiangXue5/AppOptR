@@ -282,13 +282,17 @@ fn rearm(fds: &[i32; 3], root: &str, map: &mut [HashMap<i32, usize>; 3]) -> (usi
 /// 日志节流：桶写入可能成批出现，每条都打会刷屏。这里按「哪些桶」说，
 /// 因为排查时最重要的问题是「谁在抖」——61 次/112 分钟全是同一个桶，
 /// 那是厂商在反复切性能档，AppOpt 只该跟随；分散在多个桶才是系统状态在变
+/// 「桶被写入」日志的限流窗口。3.3.3 真机 652 秒里 20 条同类行，
+/// 逐条打只把真正有用的那一行埋掉
+const NOTE_ONCE_GAP: std::time::Duration = std::time::Duration::from_secs(60);
+
 fn note_once(moved: u32) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let last = LAST_LOG.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= 10
+    if now.saturating_sub(last) >= NOTE_ONCE_GAP.as_secs()
         && LAST_LOG
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
