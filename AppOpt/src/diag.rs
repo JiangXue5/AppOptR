@@ -116,6 +116,9 @@ pub struct AffinityStats {
     pub shifted: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
+    /// 回读不一致但组读不到（线程刚退出、组正在改写）。与 `ineffective`
+    /// 分开：这一档不下结论，也不落退避
+    pub group_unknown: u64,
     /// 因上述原因被跳过重绑的次数
     pub stuck_skip: u64,
     /// 写入返回 EINVAL 后按线程当前所在组重算并写成功的次数。
@@ -161,6 +164,9 @@ struct Counters {
     rewrite: u64,
     cpuset: u64,
     cap: u64,
+    /// 回读不一致但组读不到的次数。单列的理由：这些线程既不是「被裁」，
+    /// 也不是「被改写」，把它们记进任何一边都会让那个数字失去意义
+    group_unknown: u64,
     sysgroup: u64,
     unreachable: u64,
     ineffective: u64,
@@ -243,6 +249,8 @@ struct Samples {
     unreachable: Option<(String, i32, String, String)>,
     /// 写后回读仍不一致的样本
     ineffective: Vec<Drift>,
+    /// 回读不一致、但组读不到的样本（comm, tid, 期望, 读回）
+    group_unknown: Option<(String, i32, String, String)>,
 }
 
 /// 一条线程最近一次绑核失败。统计数只能回答「失败几次」，用户真正要的是
@@ -726,28 +734,72 @@ fn unreachable_group(tid: i32, want: &CpuSet) -> bool {
     inter.count() == 0
 }
 
-/// 线程所在组的天花板恰好等于读回的集合时，返回该组路径。
+/// 回读不一致时的三种归因。第三种是这版新增的：既不是「组只能给这么多」，
+/// 也不是「写了也白写」，而是「这一刻读不到组」——结论不该落在线程身上。
+///
+/// 为什么必须分开：规划层拿到 `None` 时按「组不限制」写全集（保守，正确），
+/// 归因层再把同一个 `None` 判成「被组裁小」，于是同一份信息缺失在两层里
+/// 变成了两个相反的结论，线程白背一次 30 秒退避
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CapVerdict {
+    /// 读回正好是「期望 ∩ 组上限」，组路径随附
+    Cap(String),
+    /// 组读到了，但读回不是组上限能解释的（离线核、外部写入）
+    NotCap,
+    /// 组归属或生效集合读不到：线程刚退出、/proc 竞态、组正在改写
+    Unknown,
+}
+
+impl CapVerdict {
+    fn path(self) -> Option<String> {
+        match self {
+            CapVerdict::Cap(p) => Some(p),
+            _ => None,
+        }
+    }
+}
+
+/// 纯判定：读回是不是「期望在所在组里能拿到的最大值」。
 ///
 /// 这不是「被裁」：系统把线程放进 /foreground，该组 `cpus` 只到 0-5，
 /// 规则要 4-6，内核求交只能给 4-5。**判据必须是「期望∩组上限」而不是
 /// 「读回==组上限」**——线程的亲和性是规则与组的交集，组自己是 0-5、
 /// 线程拿到的是 4-5，直接比 0-5 永远不相等，2.5.5 第一版就栽在这里
-fn cap_group(tid: i32, expect: &CpuSet, actual: &CpuSet) -> Option<String> {
-    let path = crate::cpuset::thread_cgroup(tid)?;
-    let eff = crate::cpuset::group_effective_cached(&path)?;
-    is_group_cap(expect, actual, &eff).then_some(path)
-}
-
-/// 纯判定：读回是不是「期望在所在组里能拿到的最大值」。抽出来能脱离
-/// /dev/cpuset 单测——这条判错一次，日志每分钟就会多出上百条「裁剪」
-fn is_group_cap(expect: &CpuSet, actual: &CpuSet, eff: &str) -> bool {
+///
+/// `eff` 缺失或解析不出核时返回 `Unknown` 而不是 `NotCap`：这条判错一次，
+/// 日志每分钟就会多出上百条「裁剪」，而其中真正该查的一条被埋掉
+fn classify_cap(expect: &CpuSet, actual: &CpuSet, eff: Option<&str>) -> CapVerdict {
+    let Some(eff) = eff.filter(|s| !s.is_empty() && *s != "读不到") else {
+        return CapVerdict::Unknown;
+    };
     let eff_set = crate::cpuset::parse_cpu_ranges(eff, None);
     if eff_set.count() == 0 {
-        return false;
+        return CapVerdict::Unknown;
     }
     let mut inter = *expect;
     inter.and(&eff_set);
-    inter.count() > 0 && inter == *actual
+    if inter.count() > 0 && inter == *actual {
+        CapVerdict::Cap(String::new())
+    } else {
+        CapVerdict::NotCap
+    }
+}
+
+/// 带上下文的判定：读线程所在组，再做三态归类。
+///
+/// **必须直读，不能走 5 秒缓存**。缓存里存的正是「桶刚收紧、内核还没更新」
+/// 那一刻的旧值（例如 /background 还写着 0-7），而同一份旧值在规划时会让
+/// `fit_rule` 认为「组不限制」、在这里又让交集算成 0-6 ≠ 读回 0-3——
+/// 一次缓存陈旧就同时制造了错写和误判。归因只在周期复核、且只在 `Trimmed`
+/// 时调用，每分钟至多几条，直读的成本可以忽略
+fn cap_verdict(tid: i32, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
+    let Some(path) = crate::cpuset::thread_cgroup(tid) else {
+        return CapVerdict::Unknown;
+    };
+    match classify_cap(expect, actual, crate::cpuset::group_effective(&path).as_deref()) {
+        CapVerdict::Cap(_) => CapVerdict::Cap(path),
+        other => other,
+    }
 }
 
 /// 「组上限」的统一记账：写入前校验（`note_drift`）与写后回读（`note_group_cap`）
@@ -763,15 +815,35 @@ fn count_cap(s: &mut Sink, comm: &str, path: &str) {
 /// 不落 STUCK 退避——退避会让线程在半分钟里彻底脱离策略，而那半分钟里
 /// 它其实只要按新组写一次就够了。
 ///
-/// 返回 false 表示读回不能由组上限解释（离线核、外部写入），调用方照旧处理
-pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> bool {
-    let Some(path) = cap_group(tid, expect, actual) else {
-        return false;
-    };
-    let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return true };
-    count_cap(s, comm, &path);
-    true
+/// 返回 `Unknown` 表示组读不到（线程刚退出、组正在改写）。这时同样不能
+/// 退避，但也不能记成「裁剪」——把它记进组未知，下一轮照常校验。
+pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
+    match cap_verdict(tid, expect, actual) {
+        CapVerdict::Cap(path) => {
+            let mut guard = sink();
+            if let Some(s) = guard.as_mut() {
+                count_cap(s, comm, &path);
+            }
+            CapVerdict::Cap(path)
+        }
+        CapVerdict::Unknown => {
+            let mut guard = sink();
+            if let Some(s) = guard.as_mut() {
+                s.stats.group_unknown += 1;
+                s.counters.group_unknown += 1;
+                if s.samples.group_unknown.is_none() {
+                    s.samples.group_unknown = Some((
+                        comm.to_string(),
+                        tid,
+                        expect.to_range_string(),
+                        actual.to_range_string(),
+                    ));
+                }
+            }
+            CapVerdict::Unknown
+        }
+        CapVerdict::NotCap => CapVerdict::NotCap,
+    }
 }
 
 /// 校验时读回与期望不一致：记录分类与现场样本。
@@ -790,7 +862,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     // 读回正好是所在组的天花板：这是系统组的稳态，不是这一轮的异常。
     // 单独成一类，否则每分钟几百条「裁剪」会把真正被改写的线程埋掉
     let capped = if kind == DriftKind::Clip {
-        cap_group(tid, expect, actual)
+        cap_verdict(tid, expect, actual).path()
     } else {
         None
     };
@@ -1550,6 +1622,8 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         .collect();
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
+    let unknown_n = std::mem::take(&mut s.counters.group_unknown);
+    let unknown_sample = s.samples.group_unknown.take();
     let stuck = std::mem::take(&mut s.counters.stuck);
     let retarget = std::mem::take(&mut s.counters.retarget);
     let group_fix = std::mem::take(&mut s.counters.group_fix);
@@ -1715,7 +1789,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         let segs: Vec<String> = cap_groups
             .iter()
             .map(|(path, n)| {
-                let eff = crate::cpuset::group_effective_cached(path)
+                let eff = crate::cpuset::group_effective(path)
                     .unwrap_or_else(|| "读不到".to_string());
                 format!("{} {} 次（该组可用 {}）", path, n, eff)
             })
@@ -1763,6 +1837,26 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 ),
             );
         }
+    }
+    if unknown_n > 0 {
+        // 不下结论，也不退避：下一轮按同一套逻辑再校验一次即可。写清
+        // 「为什么这次没有结论」，否则读者会把它当成新出现的一类故障
+        let who = match unknown_sample {
+            Some((comm, tid, expect, actual)) => {
+                format!("如 {comm}({tid}) 期望 {expect} 读回 {actual}；")
+            }
+            None => String::new(),
+        };
+        tag(
+            "周期",
+            &format!(
+                "组未知 {unknown_n} 次（近 {} 秒，累计 {}）：{who}回读不一致，但这一轮读不到\
+                 线程所在组的生效集合（线程刚退出、或组正在被系统改写），不判定为裁剪、\
+                 不落退避，下一轮照常校验",
+                SUMMARY_GAP.as_secs(),
+                s.stats.group_unknown
+            ),
+        );
     }
     if sysgroup > 0 {
         // 两个数必须各自标清来源：`sysgroup` 是判定次数之和（含 eBPF 新线程的
@@ -2329,25 +2423,47 @@ mod tests {
     /// 把真正被改写的线程埋掉。第一版用「读回==组上限」比，永远不成立
     #[test]
     fn group_cap_is_ceiling_not_failure() {
+        use CapVerdict::{Cap, NotCap, Unknown};
         // 规则 4-6，线程在 /foreground（0-5），读回 4-5：正是交集，也是该组能给的全部
-        assert!(is_group_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), "0-5"));
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("0-5")),
+            Cap(String::new())
+        );
         // 同组但读回只剩 4，还少一个，属于真裁剪
-        assert!(!is_group_cap(&set_of(&[4, 5, 6]), &set_of(&[4]), "0-5"));
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4]), Some("0-5")),
+            NotCap
+        );
         // 读回比交集还大：不是组上限能解释的
-        assert!(!is_group_cap(
-            &set_of(&[4, 5, 6]),
-            &set_of(&[4, 5, 6]),
-            "0-5"
-        ));
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5, 6]), Some("0-5")),
+            NotCap
+        );
         // 交集为空（后台组 0-3）时，任何非空读回都不是「组上限」
-        assert!(!is_group_cap(&set_of(&[4, 5, 6]), &set_of(&[0, 1]), "0-3"));
-        // 生效集合读不到或为空时不能倒推结论
-        assert!(!is_group_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), ""));
-        assert!(!is_group_cap(
-            &set_of(&[4, 5, 6]),
-            &set_of(&[4, 5]),
-            "读不到"
-        ));
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[0, 1]), Some("0-3")),
+            NotCap
+        );
+        // 生效集合读不到：**这是「不知道」，不是「不是组上限」**。
+        // 3.2.8 及之前把它判成 NotCap，于是「组一时读不出来」被记成
+        // 「写了也白写」，线程白停 30 秒
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), None),
+            Unknown
+        );
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("")),
+            Unknown
+        );
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("读不到")),
+            Unknown
+        );
+        // 有内容但一个核都解析不出来，同样是「不知道」
+        assert_eq!(
+            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("x")),
+            Unknown
+        );
     }
 
     /// 外部改写要一路走到事件环：Drift 构造 → 包名标注 → 差集描述。

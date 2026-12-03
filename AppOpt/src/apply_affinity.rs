@@ -750,9 +750,16 @@ pub fn affinity_apply(
                         // 白写」：系统刚把这批线程放进一个更窄的组（切后台、
                         // 厂商改桶），下一轮按新组规划就能对齐。落 30 秒退避
                         // 会让它在半分钟里彻底脱离策略
-                        if !diag::note_group_cap(tid, comm, cpus, &after) {
-                            stuck_mark(tid, cpus);
-                            diag::note_ineffective(tid, comm, cpus, &after);
+                        //
+                        // 组读不到时同样不退避，但也不记成裁剪：那可能是线程
+                        // 刚退出，也可能是组正在被改写。记进「组未知」，下一
+                        // 轮照常校验——用错误的结论换来静默，比多写一次更贵
+                        match diag::note_group_cap(tid, comm, cpus, &after) {
+                            diag::CapVerdict::NotCap => {
+                                stuck_mark(tid, cpus);
+                                diag::note_ineffective(tid, comm, cpus, &after);
+                            }
+                            diag::CapVerdict::Cap(_) | diag::CapVerdict::Unknown => {}
                         }
                     }
                     Readback::Stray => diag::note_ineffective(tid, comm, cpus, &after),

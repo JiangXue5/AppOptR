@@ -659,6 +659,12 @@ fn lambda_json() -> serde_json::Value {
     })
 }
 
+/// 比例数组 → 百分比（保留一位小数）。配额那一路有七八个同形状的字段，
+/// 每处各写一遍 `map` 只会让漏改的概率变大
+fn pct(v: [f64; 3]) -> Vec<f64> {
+    v.iter().map(|x| (x * 1000.0).round() / 10.0).collect()
+}
+
 fn status_json() -> String {
     let stats = lock_ignore_poison(&WEB_STATS).clone();
     let cfg = current_cfg();
@@ -1378,9 +1384,17 @@ fn diag_json() -> String {
                 "hints": a.hints,
                 "samples": a.samples,
                 // 受管线程按运行核的分布，与 got（整机核占用）并排看
-                "managed": a.managed.map(|g| g.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>()),
+                "managed": a.managed.map(pct),
                 "managed_n": a.managed_n,
                 "managed_unknown": a.managed_unknown,
+                // 自由线程（目标跨层、仍有层间选择权）的落点与匹配率。
+                // 它才是「分配是否合理」的判据；`fit` 仍是整机口径，仅供参考
+                "managed_free": a.managed_free.map(pct),
+                "fixed_n": a.fixed_n,
+                "fit_free": a.fit_free.map(|x| (x * 1000.0).round() / 10.0),
+                "reach": a.reach,
+                "want_reach": pct(a.want_reach),
+                "gap_free": a.gap_free.map(pct),
             })),
             // λmod：每层的影子价格与落层建议。同样只算不执行，
             // `share` 与 `rho` 都按「线程数占比」计，`cap_share` 才是算力加权
