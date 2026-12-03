@@ -767,15 +767,6 @@ pub enum CapVerdict {
     Unknown,
 }
 
-impl CapVerdict {
-    fn path(self) -> Option<String> {
-        match self {
-            CapVerdict::Cap(p) => Some(p),
-            _ => None,
-        }
-    }
-}
-
 /// 纯判定：读回是不是「期望在所在组里能拿到的最大值」。
 ///
 /// 这不是「被裁」：系统把线程放进 /foreground，该组 `cpus` 只到 0-5，
@@ -936,10 +927,13 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     let unreachable = kind == DriftKind::Shifted && unreachable_group(tid, expect);
     // 读回正好是所在组的天花板：这是系统组的稳态，不是这一轮的异常。
     // 单独成一类，否则每分钟几百条「裁剪」会把真正被改写的线程埋掉
+    // 三态必须完整保留：`Unknown` 是「那一刻读不到组」，不是「组不限制」。
+    // 以前只取 `.path()`，`Unknown` 和 `NotCap` 就合并成 `None`，一次读失败
+    // 直接落进裁剪，面板把一个 /proc 竞态当成了故障
     let capped = if kind == DriftKind::Clip {
-        cap_verdict(tid, expect, actual).path()
+        cap_verdict(tid, expect, actual)
     } else {
-        None
+        CapVerdict::NotCap
     };
     // 超集还有个常见来源：系统改桶 `cpus` 后，内核把组内线程的掩码直接
     // 设成新集合。此时「实际 == 组 cpus」是内核行为，不是外部组件在抢，
@@ -960,9 +954,27 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
         }
         return;
     }
-    if let Some(path) = capped {
-        count_cap(s, comm, &path);
-        return;
+    match capped {
+        CapVerdict::Cap(path) => {
+            count_cap(s, comm, &path);
+            return;
+        }
+        CapVerdict::Unknown => {
+            // 组归属或生效集合那一刻读不到：不下结论、不落退避，也不能
+            // 算进「被裁剪」——读失败不是线程的问题，下一轮照常校验
+            s.stats.group_unknown += 1;
+            s.counters.group_unknown += 1;
+            if s.samples.group_unknown.is_none() {
+                s.samples.group_unknown = Some((
+                    comm.to_string(),
+                    tid,
+                    expect.to_range_string(),
+                    actual.to_range_string(),
+                ));
+            }
+            return;
+        }
+        CapVerdict::NotCap => {}
     }
     if bucket_reset {
         s.counters.bucket_reset += 1;
@@ -2472,6 +2484,20 @@ mod tests {
         assert_eq!(after.writes - before.writes, 1);
         assert_eq!(after.noop - before.noop, 1);
         assert_eq!(after.gone - before.gone, 1);
+    }
+
+    /// 组读不到时不许算进「被裁剪」：读失败是 /proc 竞态，不是线程的事
+    #[test]
+    fn unreadable_group_is_not_counted_as_clip() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = snapshot().aff;
+        let expect = set_of(&[0, 1, 2, 3, 4, 5, 6]);
+        let actual = set_of(&[0, 1, 2, 3]);
+        // 这个 tid 不存在：thread_cgroup 必然返回 None，即 CapVerdict::Unknown
+        note_drift(2_000_000_001, "Ghost", &expect, &actual);
+        let after = snapshot().aff;
+        assert_eq!(after.group_unknown - before.group_unknown, 1);
+        assert_eq!(after.clip - before.clip, 0);
     }
 
     #[test]
