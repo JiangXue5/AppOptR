@@ -104,11 +104,19 @@ impl GroupSnap {
 
     /// 回读归类。判定只看这一份快照，写前写后同源
     pub fn verdict(&self, want: &CpuSet, actual: &CpuSet) -> SnapVerdict {
-        match self.narrow(want) {
-            None => SnapVerdict::NotCap,
-            Some(n) if n.count() == 0 => SnapVerdict::Empty,
-            Some(n) if n == *actual => SnapVerdict::Cap,
-            Some(_) => SnapVerdict::NotCap,
+        // `narrow()` 返回 None 有两种含义：组不限制，或者组根本读不到。
+        // 判定必须区分——前者是「自己写窄了」，后者是「不知道」
+        let Some(allowed) = self.allowed() else {
+            return SnapVerdict::Unknown;
+        };
+        let mut inter = *want;
+        inter.and(&allowed);
+        if inter.count() == 0 {
+            SnapVerdict::Empty
+        } else if inter == *actual {
+            SnapVerdict::Cap
+        } else {
+            SnapVerdict::NotCap
         }
     }
 

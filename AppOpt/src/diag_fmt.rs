@@ -50,6 +50,8 @@ pub(crate) struct Drift {
     /// 另一个时刻的 0-7，读者看到的就是一行自相矛盾的话
     pub cpus: Option<String>,
     pub eff: Option<String>,
+    /// 取样时的轮次。打印时与当前轮次比，就能看出「这是几轮前的现场」
+    pub tick: u64,
     /// 该 tid 就是进程主线程。主线程的 comm 被内核截到 15 字节，
     /// 日志里显示成包名残段，不标注会让读者以为出现了另一个进程
     pub is_main: bool,
@@ -140,6 +142,7 @@ pub(crate) fn drift_line(d: &Drift, now_cpus: Option<&str>, now_eff: Option<&str
         d.cpus.clone().unwrap_or_else(|| "读不到".to_string()),
         d.eff.clone().unwrap_or_else(|| "读不到".to_string())
     );
+    line.push_str(&format!(" 本轮 #{}", d.tick));
     if now_cpus != d.cpus.as_deref() || now_eff != d.eff.as_deref() {
         line.push_str(&format!(
             "（判定后组又变了：cpus={} effective={}）",
@@ -421,6 +424,7 @@ mod tests {
             cpuset: "/top-app".to_string(),
             cpus: Some("0-7".to_string()),
             eff: Some("0-7".to_string()),
+            tick: 7,
             is_main: true,
         };
         assert_eq!(sample_tag(&d), "主线程(13732)[com.tencent.tmgp.osgame]");
@@ -443,6 +447,7 @@ mod tests {
             cpuset: "/background".to_string(),
             cpus: Some("0-3".to_string()),
             eff: Some("0-3".to_string()),
+            tick: 12,
             is_main: false,
         };
         let same = drift_line(&d, Some("0-3"), Some("0-3"));

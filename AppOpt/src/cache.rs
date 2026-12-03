@@ -606,6 +606,8 @@ impl ProcCache {
     /// 传入整个配置而不是几个散装布尔：豁免名单、降档开关都是按包/按线程
     /// 生效的，散装参数会让调用方各自组装一遍，迟早出现口径不一致
     pub fn affinity_sync(&mut self, cfg: &AppConfig) -> Vec<i32> {
+        // 一轮校验的唯一入口：组快照在这里换代，本轮所有判定共用同一瞬间
+        crate::snap::begin_round();
         let topo = &cfg.topo;
         let respect = cfg.sysgroup_respect;
         let mut dead_tids: Vec<i32> = Vec::new();

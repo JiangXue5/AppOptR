@@ -785,38 +785,29 @@ pub enum CapVerdict {
 /// 「读回==组上限」**——线程的亲和性是规则与组的交集，组自己是 0-5、
 /// 线程拿到的是 4-5，直接比 0-5 永远不相等，2.5.5 第一版就栽在这里
 ///
-/// `eff` 缺失或解析不出核时返回 `Unknown` 而不是 `NotCap`：这条判错一次，
-/// 日志每分钟就会多出上百条「裁剪」，而其中真正该查的一条被埋掉
-fn classify_cap(expect: &CpuSet, actual: &CpuSet, eff: Option<&str>) -> CapVerdict {
-    let Some(eff) = eff.filter(|s| !s.is_empty() && *s != "读不到") else {
-        return CapVerdict::Unknown;
-    };
-    let eff_set = crate::cpuset::parse_cpu_ranges(eff, None);
-    if eff_set.count() == 0 {
-        return CapVerdict::Unknown;
-    }
-    let mut inter = *expect;
-    inter.and(&eff_set);
-    if inter.count() > 0 && inter == *actual {
-        CapVerdict::Cap(String::new())
-    } else {
-        CapVerdict::NotCap
+/// 判定只吃 `GroupSnap`：同样一份快照也供规划与重绑使用，不再各自读组。
+/// `Empty`（组与目标完全不相交）按 `NotCap` 处理——回读是别的集合，
+/// 不是「组把它裁到这么多」，不能记成组上限替配置冲突背锅
+fn classify_cap(snap: &crate::snap::GroupSnap, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
+    use crate::snap::SnapVerdict as V;
+    match snap.verdict(expect, actual) {
+        V::Cap => CapVerdict::Cap(String::new()),
+        V::NotCap | V::Empty => CapVerdict::NotCap,
+        V::Unknown => CapVerdict::Unknown,
     }
 }
 
-/// 带上下文的判定：读线程所在组，再做三态归类。
+/// 带上下文的判定：取本轮快照，再做三态归类。
 ///
-/// **必须直读，不能走 5 秒缓存**。缓存里存的正是「桶刚收紧、内核还没更新」
-/// 那一刻的旧值（例如 /background 还写着 0-7），而同一份旧值在规划时会让
-/// `fit_rule` 认为「组不限制」、在这里又让交集算成 0-6 ≠ 读回 0-3——
-/// 一次缓存陈旧就同时制造了错写和误判。归因只在周期复核、且只在 `Trimmed`
-/// 时调用，每分钟至多几条，直读的成本可以忽略
+/// 归因只在周期复核、且只在 `Trimmed` 时调用。用快照而不是临时直读，
+/// 是因为这一轮里规划、写前、写后、重绑已经各读过一次组——再读一次就
+/// 又会拿到第 N 个瞬间的世界（3.3.2 的「组写着 0-3 却说不是组上限」）
 fn cap_verdict(tid: i32, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
     let Some(path) = crate::cpuset::thread_cgroup(tid) else {
         return CapVerdict::Unknown;
     };
-    let eff = crate::cpuset::group_effective(&path);
-    match classify_cap(expect, actual, eff.as_deref()) {
+    let snap = crate::snap::of(&path);
+    match classify_cap(&snap, expect, actual) {
         CapVerdict::Cap(_) => CapVerdict::Cap(path),
         other => other,
     }
@@ -872,10 +863,12 @@ fn group_is_ceiling(tid: i32, actual: &CpuSet) -> bool {
     let Some(path) = crate::cpuset::thread_cgroup(tid) else {
         return false;
     };
-    let Some(eff) = crate::cpuset::group_effective(&path) else {
-        return false;
-    };
-    let set = crate::cpuset::parse_cpu_ranges(&eff, None);
+    let snap = crate::snap::of(&path);
+    // 优先比组自己的 `cpus`：桶重设的定义就是「掩码被直接设成新的组集合」，
+    // 拿父链求交的 eff 比会在祖先更宽时漏判
+    let raw = snap.cpus.as_deref().or(snap.eff.as_deref());
+    let Some(raw) = raw else { return false };
+    let set = crate::cpuset::parse_cpu_ranges(raw, None);
     set.count() > 0 && set == *actual
 }
 
@@ -1023,7 +1016,8 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
     // 打印阶段直接回放，不再重读（重读会把「判定时 0-7、打印时 0-3」印成
     // 一行自相矛盾的话）
     let cpuset = read_thread_cpuset(tid);
-    let (cpus, eff, _) = crate::cpuset::group_evidence(&cpuset);
+    // 证据直接取本轮快照：判定与证据同源，也不再为了一条样本多读一次组
+    let snap = crate::snap::of(&cpuset);
     let sample = Drift {
         tid,
         comm: comm.to_string(),
@@ -1032,8 +1026,9 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         expect: expect.to_range_string(),
         actual: actual.to_range_string(),
         cpuset,
-        cpus,
-        eff,
+        cpus: snap.cpus.clone(),
+        eff: snap.eff.clone(),
+        tick: snap.tick,
     };
     let key = format!("{}→{}", sample.expect, sample.actual);
     *s.samples
@@ -1282,7 +1277,7 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             .cloned()
             .unwrap_or_else(|| (String::new(), false));
         let cpuset = read_thread_cpuset(tid);
-        let (cpus, eff, _) = crate::cpuset::group_evidence(&cpuset);
+        let snap = crate::snap::of(&cpuset);
         s.samples.ineffective.push(Drift {
             tid,
             comm: comm.to_string(),
@@ -1291,8 +1286,9 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             expect: want.to_range_string(),
             actual: after.to_range_string(),
             cpuset,
-            cpus,
-            eff,
+            cpus: snap.cpus.clone(),
+            eff: snap.eff.clone(),
+            tick: snap.tick,
         });
     }
 }
@@ -2681,44 +2677,57 @@ mod tests {
     #[test]
     fn group_cap_is_ceiling_not_failure() {
         use CapVerdict::{Cap, NotCap, Unknown};
+        // 用例统一从「组现场」构造快照：判定只吃快照，不再接收裸 eff 字符串
+        let snap = |eff: Option<&str>| crate::snap::GroupSnap {
+            path: "/foreground".to_string(),
+            tick: 3,
+            cpus: eff.map(|s| s.to_string()),
+            eff: eff.map(|s| s.to_string()),
+            exported: eff.is_some(),
+            online: None,
+        };
         // 规则 4-6，线程在 /foreground（0-5），读回 4-5：正是交集，也是该组能给的全部
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("0-5")),
+            classify_cap(&snap(Some("0-5")), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
             Cap(String::new())
         );
         // 同组但读回只剩 4，还少一个，属于真裁剪
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4]), Some("0-5")),
+            classify_cap(&snap(Some("0-5")), &set_of(&[4, 5, 6]), &set_of(&[4])),
             NotCap
         );
         // 读回比交集还大：不是组上限能解释的
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5, 6]), Some("0-5")),
+            classify_cap(
+                &snap(Some("0-5")),
+                &set_of(&[4, 5, 6]),
+                &set_of(&[4, 5, 6])
+            ),
             NotCap
         );
         // 交集为空（后台组 0-3）时，任何非空读回都不是「组上限」
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[0, 1]), Some("0-3")),
+            classify_cap(&snap(Some("0-3")), &set_of(&[4, 5, 6]), &set_of(&[0, 1])),
             NotCap
         );
         // 生效集合读不到：**这是「不知道」，不是「不是组上限」**。
         // 3.2.8 及之前把它判成 NotCap，于是「组一时读不出来」被记成
         // 「写了也白写」，线程白停 30 秒
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), None),
+            classify_cap(&snap(None), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
             Unknown
         );
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("")),
+            classify_cap(&snap(Some("")), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
             Unknown
         );
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("读不到")),
+            classify_cap(&snap(Some("读不到")), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
             Unknown
         );
         // 有内容但一个核都解析不出来，同样是「不知道」
         assert_eq!(
-            classify_cap(&set_of(&[4, 5, 6]), &set_of(&[4, 5]), Some("x")),
+            classify_cap(&snap(Some("x")), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
             Unknown
         );
     }

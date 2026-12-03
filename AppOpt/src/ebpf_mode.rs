@@ -886,6 +886,8 @@ pub fn affinity_check(state: &mut EbpfState, cfg: &AppConfig) {
 
 /// 启动或配置更新时全量扫描 /proc
 pub fn full_scan(cfg: &AppConfig, state: &mut EbpfState) {
+    // 与周期同步同一条边界：一次全扫 = 一轮，快照随之换代
+    crate::snap::begin_round();
     state.cache.clear();
     state.last_fix.clear();
     applied_clear(&mut state.bpf);
