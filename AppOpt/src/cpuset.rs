@@ -625,8 +625,31 @@ pub fn invalidate_effective_of(tid: i32) {
 /// 这里再读缓存等于什么都没改。
 pub fn retarget_to_group(tid: i32, want: &CpuSet) -> Option<CpuSet> {
     let path = thread_cgroup(tid)?;
-    let eff = group_effective(&path)?;
-    retarget_pure(want, &eff)
+    let eff = group_effective(&path);
+    // 写 EINVAL 与读组之间可能正有一次 cgroup 迁移在收尾：首次读到的是旧组
+    // （`eff` 还是宽的），重读一次通常已落到新组。只重读一次，不加循环——
+    // 迁移失败时下一次 Sync 轮会再来
+    let second = match thread_cgroup(tid) {
+        Some(p2) if p2 != path => group_effective(&p2),
+        _ => None,
+    };
+    retarget_with(want, eff.as_deref(), second.as_deref())
+}
+
+/// `retarget_to_group` 的纯计算部分：两次读组的结果都摆在外面，脱离
+/// /dev/cpuset 可测。第一次能收窄就用第一次，收不到再用重读的那次
+fn retarget_with(want: &CpuSet, first: Option<&str>, second: Option<&str>) -> Option<CpuSet> {
+    if let Some(eff) = first
+        && let Some(fix) = retarget_pure(want, eff)
+    {
+        return Some(fix);
+    }
+    if let Some(eff2) = second
+        && Some(eff2) != first
+    {
+        return retarget_pure(want, eff2);
+    }
+    None
 }
 
 /// `retarget_to_group` 的纯计算部分，脱离 /dev/cpuset 可测
@@ -2388,5 +2411,17 @@ mod tests {
         assert_eq!(retarget_pure(&r("4-6"), ""), None);
         // 部分相交：只保留交集，不要整个组（多占小核没有意义）
         assert_eq!(retarget_pure(&r("4-6"), "0-5"), Some(r("4-5")));
+        // 首次读到旧组（eff 仍宽）→ 放弃；重读落到新组（0-3）→ 收窄成功
+        assert_eq!(
+            retarget_with(&r("4-6"), Some("0-7"), Some("0-3")),
+            Some(r("0-3"))
+        );
+        // 没有第二次读数（组没变）：仍然放弃，不猜
+        assert_eq!(retarget_with(&r("4-6"), Some("0-7"), None), None);
+        // 两次都宽：放弃
+        assert_eq!(
+            retarget_with(&r("4-6"), Some("0-7"), Some("0-7")),
+            None
+        );
     }
 }
