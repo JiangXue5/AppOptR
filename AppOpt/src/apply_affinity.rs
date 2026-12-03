@@ -666,7 +666,7 @@ fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backo
                 && want.set_affinity(tid).is_ok()
                 && CpuSet::get_affinity(tid).is_some_and(|now| now == *want)
             {
-                diag::note_rewiden(tid, comm, want, after);
+                diag::note_widen_residual(tid, comm, want, after);
                 return;
             }
             if may_backoff {

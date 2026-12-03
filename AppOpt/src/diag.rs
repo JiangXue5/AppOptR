@@ -119,9 +119,13 @@ pub struct AffinityStats {
     /// 系统改桶 `cpus` 后把组内线程设成新集合的累计次数。与 `reset` 分开：
     /// 面板上单列一格，才能和日志里的「桶重设 N」逐分钟对账
     pub bucket_reset: u64,
-    /// 写前读到子集、本轮已经写宽成功的累计次数。它必须 ≤ `clip`（T5 之后
-    /// 才成立），面板上单列一格就能一眼看出「大部分自愈」这件事
-    pub widen: u64,
+    /// 写前读到子集、本轮已经写宽成功的累计次数。它 ≤ `clip`，
+    /// 面板上单列一格就能一眼看出「大部分自愈」这件事
+    pub widen_heal: u64,
+    /// 「组允许完整目标、回读却是窄集」的累计次数（上一轮写窄的残留）。
+    /// 与 `widen_heal` 分开：它不是「写前不一致」的治愈，混在一起就会
+    /// 出现「已写宽 1474 > 写前不一致 860」这种子集大于全集
+    pub widen_residual: u64,
     /// 校验时读回空集（线程刚创建 / 正在迁组 / 已退出）。不是裁剪，
     /// 单列以免 `subset_of` 对空集恒真把它算进裁剪
     pub empty: u64,
@@ -181,7 +185,7 @@ struct Counters {
     ineffective: u64,
     /// 写前读到子集、本轮已经写宽成功的次数。它是「写前不一致」的其中：
     /// 只报前者会让读者以为这一分钟有 N 条没绑上，其实大部分当场就补了
-    widen: u64,
+    widen_heal: u64,
     /// 组允许完整目标、回读却是子集（上一轮写窄的残留或外部写入）：
     /// 本轮按目标重写成功。内核没有裁，记进「被裁剪」会误导
     rewiden: u64,
@@ -877,18 +881,17 @@ fn group_is_ceiling(tid: i32, actual: &CpuSet) -> bool {
 pub fn note_widen_done() {
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
-    s.counters.widen += 1;
-    s.stats.widen += 1;
+    s.counters.widen_heal += 1;
+    s.stats.widen_heal += 1;
 }
 
 /// 组允许完整目标，回读却是子集：那是上一轮写窄的残留（或别人写的），
 /// 本轮已按目标重写成功。单列一档，避免把「我们自己留下的旧值」算成故障
-pub fn note_rewiden(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet) {
+pub fn note_widen_residual(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet) {
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     s.counters.rewiden += 1;
-    s.counters.widen += 1;
-    s.stats.widen += 1;
+    s.stats.widen_residual += 1;
     let key = format!("{}>{}", tid, want.to_range_string());
     if !s.seen.retarget.insert(key) {
         return;
@@ -1781,7 +1784,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         .collect();
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
-    let widen = std::mem::take(&mut s.counters.widen);
+    let widen_heal = std::mem::take(&mut s.counters.widen_heal);
     let rewiden = std::mem::take(&mut s.counters.rewiden);
     let bucket_reset = std::mem::take(&mut s.counters.bucket_reset);
     let bucket_combo = std::mem::take(&mut s.samples.bucket_combo);
@@ -1933,8 +1936,8 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             // 这 212 次里绝大多数是「写入前读到旧值」，随后就写宽了：
             // 只报总数会与同一行的「一致 N」自相矛盾，把已写宽的部分
             // 放在括号里，读者一眼能对上
-            let healed = if widen > 0 {
-                format!("，其中已写宽 {}", widen)
+            let healed = if widen_heal > 0 {
+                format!("，其中已写宽 {}", widen_heal)
             } else {
                 String::new()
             };
@@ -1966,7 +1969,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             "周期",
             &format!(
                 "残留窄掩码 {} 次：组允许完整目标、回读却是子集（上一轮写窄的旧值），\
-                 已按目标写宽——不是被裁剪",
+                 已按目标写宽——不是被裁剪，也不计入「已写宽」",
                 rewiden
             ),
         );
@@ -2533,6 +2536,21 @@ mod tests {
         assert_eq!(after.writes - before.writes, 1);
         assert_eq!(after.noop - before.noop, 1);
         assert_eq!(after.gone - before.gone, 1);
+    }
+
+    /// 写宽必须拆两本账：治愈（写前不一致的自愈）与残留（上一轮写窄的旧值）。
+    /// 合在一起就会让「已写宽」超过它的分母「写前不一致」
+    #[test]
+    fn widen_is_split_into_heal_and_residual() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = snapshot().aff;
+        note_widen_done();
+        note_widen_done();
+        let want = set_of(&[4, 5, 6]);
+        note_widen_residual(2_000_000_003, "T", &want, &set_of(&[4, 5]));
+        let after = snapshot().aff;
+        assert_eq!(after.widen_heal - before.widen_heal, 2);
+        assert_eq!(after.widen_residual - before.widen_residual, 1);
     }
 
     /// 组读不到时不许算进「被裁剪」：读失败是 /proc 竞态，不是线程的事

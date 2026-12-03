@@ -1273,7 +1273,8 @@ fn diag_json() -> String {
             // 与日志里的「桶重设 / 已写宽」同名同义：面板这三格必须能和
             // 周期行逐个对上，否则用户看到 152 与 80 只能怀疑是 bug
             "bucket_reset": d.aff.bucket_reset,
-            "widen": d.aff.widen,
+            "widen_heal": d.aff.widen_heal,
+            "widen_residual": d.aff.widen_residual,
             "shifted": d.aff.shifted,
             "ineffective": d.aff.ineffective,
             "stuck_skip": d.aff.stuck_skip,
