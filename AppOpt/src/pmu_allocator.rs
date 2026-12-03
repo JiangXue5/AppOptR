@@ -75,12 +75,39 @@ pub struct ShadowPlan {
     pub hints: Vec<String>,
     /// 本窗口参与统计的样本数
     pub samples: usize,
+    /// 受管线程按**运行核**归簇的活动量份额。`None` = 没有可用的核信息
+    ///
+    /// 与 `got` 并排看才有意义：`got` 是整机核占用，含 surfaceflinger、
+    /// dex2oat、kernel worker 这些跟规则毫无关系的负载；这一路只统计受管
+    /// 线程，回答的是「规则把负载安排成了什么样」。两个数字差得远说明整机
+    /// 负载另有来源，差得近才说明偏载确实出在受管线程上
+    pub managed: Option<[f64; 3]>,
+    /// 参与 `managed` 的线程数
+    pub managed_n: usize,
+    /// 有样本但读不到运行核的线程数（旧内核没有 stat 字段 39）
+    pub managed_unknown: usize,
 }
 
 impl ShadowPlan {
     /// 日志一行。没有对照数据时只报分档，不硬凑
     pub fn log_text(&self) -> String {
         let mut s = format!("重 {} / 中 {} / 轻 {}", self.heavy, self.medium, self.light);
+        // 受管分布放在对照之前：它是「规则安排的结果」，对照组才是「整机
+        // 实际」。把整机数字放前面，读者第一眼会以为那是受管线程的分布
+        if let Some(m) = self.managed {
+            s.push_str(&format!(
+                " ｜ 受管 e{:.0} p{:.0} hp{:.0}（{} 线程{}）",
+                m[E] * 100.0,
+                m[P] * 100.0,
+                m[HP] * 100.0,
+                self.managed_n,
+                if self.managed_unknown > 0 {
+                    format!("，{} 条无核信息", self.managed_unknown)
+                } else {
+                    String::new()
+                }
+            ));
+        }
         let Some(got) = self.got else {
             s.push_str(" ｜ 暂无对照");
             return s;
@@ -143,6 +170,12 @@ fn compute(
         samples: samples.len(),
         ..Default::default()
     };
+    // 先算受管分布：它只依赖样本本身，与能不能读到整机忙时无关。
+    // 放在后面的 `got` 分支里会让「整机读不到」连带把这一路也丢掉
+    let (managed, managed_n, managed_unknown) = managed_share(samples, topo);
+    plan.managed = managed;
+    plan.managed_n = managed_n;
+    plan.managed_unknown = managed_unknown;
 
     // 按工作量降序，累计份额切三档。一个线程占掉六成活动量时，
     // 它自己就是「重」——这正是真机上 UnityMain 的形态
@@ -222,6 +255,48 @@ fn compute(
             .collect();
     }
     plan
+}
+
+/// 受管线程按运行核归簇、按活动量加权的份额。
+///
+/// 为什么不按亲和性归簇：规则允许跨簇（`all → 0-7`）时，绝大多数线程的
+/// 亲和性同时覆盖 e 和 p，按它归簇等于把线程随便塞进一簇，反而比不统计更
+/// 误导。运行核是「这一刻真的在哪个核上跑」，至少是事实。
+///
+/// 代价是窗口内迁移会被算到最后一核。作为观测足够——它要回答的是「大致
+/// 分布」，不是精确归因；真要精确得开 `PERF_SAMPLE_CPU`，每个样本多 8 字节
+/// 环形缓冲，且只在 PMU 模式可用（软件计时没有事件体）
+fn managed_share(samples: &[Sample], topo: &CpuTopology) -> (Option<[f64; 3]>, usize, usize) {
+    let mut w = [0f64; 3];
+    let mut n = 0usize;
+    let mut unknown = 0usize;
+    for s in samples {
+        let Some(k) = s.cpu.and_then(|c| cluster_of(topo, c)) else {
+            unknown += 1;
+            continue;
+        };
+        w[k] += s.weight().max(1) as f64;
+        n += 1;
+    }
+    let sum: f64 = w.iter().sum();
+    if sum <= 0.0 {
+        return (None, n, unknown);
+    }
+    (Some([w[0] / sum, w[1] / sum, w[2] / sum]), n, unknown)
+}
+
+/// 核号落在哪一簇。空簇（未分层）不参与，返回 None 而不是硬塞进 e-core
+fn cluster_of(topo: &CpuTopology, cpu: i32) -> Option<usize> {
+    let c = cpu as usize;
+    if topo.e_core.is_set(c) {
+        Some(E)
+    } else if topo.p_core.is_set(c) {
+        Some(P)
+    } else if topo.hp_core.is_set(c) {
+        Some(HP)
+    } else {
+        None
+    }
 }
 
 /// 按各簇总 capacity 分摊。某簇没有可用核时权重为 0，自然不参与分配
@@ -318,7 +393,74 @@ mod tests {
             misses: None,
             cpu_ns,
             window_ms: 5_000,
+            cpu: None,
         }
+    }
+
+    /// 受管分布按运行核归簇、按活动量加权。它与整机核占用是两回事：
+    /// 后者含 surfaceflinger / dex2oat / kernel worker，前者只算受管线程
+    #[test]
+    fn managed_share_groups_by_running_core() {
+        let mut topo = CpuTopology::empty();
+        for c in 0..4 {
+            topo.e_core.set(c);
+        }
+        for c in 4..8 {
+            topo.p_core.set(c);
+        }
+        let mut a = sample(100, 200, None);
+        a.cpu = Some(0);
+        let mut b = sample(300, 600, None);
+        b.cpu = Some(5);
+        let (m, n, unk) = managed_share(&[a, b], &topo);
+        let m = m.expect("两条都有核号");
+        assert!((m[E] - 0.25).abs() < 1e-9, "100 : 300 → e 占 25%");
+        assert!((m[P] - 0.75).abs() < 1e-9);
+        assert_eq!(n, 2);
+        assert_eq!(unk, 0);
+    }
+
+    /// 读不到核号（旧内核、线程刚起）要单独计数，不能按 0 号核混进 e-core
+    #[test]
+    fn managed_share_counts_unknown_cores() {
+        let mut topo = CpuTopology::empty();
+        topo.e_core.set(0);
+        let mut a = sample(100, 200, None);
+        a.cpu = Some(0);
+        let mut b = sample(100, 200, None);
+        b.cpu = Some(99); // 不在任何簇里
+        let (m, n, unk) = managed_share(&[a, b], &topo);
+        assert_eq!(n, 1);
+        assert_eq!(unk, 1);
+        assert!((m.unwrap()[E] - 1.0).abs() < 1e-9);
+    }
+
+    /// 一条可归簇的都没有时给 None，而不是 0/0/0——后者会被画成「都在 e 核」
+    #[test]
+    fn managed_share_is_none_without_cores() {
+        let topo = CpuTopology::empty();
+        let (m, n, unk) = managed_share(&[sample(1, 2, None)], &topo);
+        assert!(m.is_none());
+        assert_eq!(n, 0);
+        assert_eq!(unk, 1);
+    }
+
+    /// 观测行要能一眼看出「受管安排」与「整机实际」不是一回事
+    #[test]
+    fn log_text_reports_managed_share() {
+        let p = ShadowPlan {
+            managed: Some([0.6, 0.3, 0.1]),
+            managed_n: 42,
+            managed_unknown: 1,
+            ..Default::default()
+        };
+        let t = p.log_text();
+        assert!(
+            t.contains("受管 e60 p30 hp10（42 线程，1 条无核信息）"),
+            "受管分布没打出来：{t}"
+        );
+        // 没有对照数据时受管分布仍要在
+        assert!(t.contains("暂无对照"), "{t}");
     }
 
     /// 三种量纲各自分档，不能串：软件计时下 inst 恒 0，按 M/s 判会把

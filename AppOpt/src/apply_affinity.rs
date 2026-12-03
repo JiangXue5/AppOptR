@@ -284,6 +284,30 @@ pub(crate) fn reset_stuck() {
     }
 }
 
+/// 只让「目标与该区域相交」的退避失效。
+///
+/// 桶的 `cpus` 变了时，只有被这个桶限制过的线程才有理由重新试一次。整表清
+/// 会把别的桶攒下的退避一起丢掉——真机上桶核集合 1.2 秒改一次，退避阶梯
+/// 被抹平后，那些「确实写不进去」的线程就变成了每轮空转。
+///
+/// 判据用交集而不是组路径：退避记录里没有组路径，而「目标与桶有交集」是
+/// 必要条件（目标被这个桶裁过，交集必然非空）。代价是可能多清几条不相干
+/// 的记录，多试一次的代价远小于漏清后 5 分钟不动。
+pub(crate) fn reset_stuck_touching(area: &CpuSet) {
+    if area.count() == 0 {
+        return;
+    }
+    if let Ok(mut g) = STUCK.lock()
+        && let Some(m) = g.as_mut()
+    {
+        m.retain(|_, r| {
+            let mut inter = r.cpus;
+            inter.and(area);
+            inter.count() == 0
+        });
+    }
+}
+
 /// 被暂停重绑的线程数，Web 诊断展示用
 pub fn stuck_count() -> usize {
     let guard = lock_ignore_poison(&STUCK);
@@ -1017,6 +1041,36 @@ mod tests {
         reset_stuck();
         assert_eq!(stuck_count(), 0);
         assert!(!stuck_hit(990_002, &a));
+    }
+
+    /// 桶的 cpus 变了只该放开被这个桶限制过的线程。
+    /// 整表清会让别的桶「确实写不进去」的线程也每轮重试，正是 5.2 要修的
+    #[test]
+    fn reset_stuck_touching_spares_unrelated() {
+        let _g = lock_ignore_poison(&STUCK_LOCK);
+        reset_stuck();
+        stuck_mark(990_101, &set("0-3"));
+        stuck_mark(990_102, &set("4-6"));
+        reset_stuck_touching(&set("0-3"));
+        assert!(
+            stuck_hit(990_102, &set("4-6")),
+            "目标在大核的退避不该被小核桶的变更清掉"
+        );
+        assert!(
+            !stuck_hit(990_101, &set("0-3")),
+            "目标落在这个桶里的退避必须立刻放开"
+        );
+        reset_stuck();
+    }
+
+    /// 空区域（桶读不到生效集合）不该变成「全清」：那是旧行为，等于没改
+    #[test]
+    fn reset_stuck_touching_ignores_empty_area() {
+        let _g = lock_ignore_poison(&STUCK_LOCK);
+        reset_stuck();
+        stuck_mark(990_111, &set("0-3"));
+        reset_stuck_touching(&CpuSet::new());
+        assert!(stuck_hit(990_111, &set("0-3")));
     }
 
     /// 暂停只对「回读仍是目标的真子集」有效。

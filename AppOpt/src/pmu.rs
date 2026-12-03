@@ -136,6 +136,8 @@ pub struct Sample {
     /// 本样本覆盖的实际窗口长度（毫秒）。主循环是 2 秒一跳，采样窗口
     /// 实际会是 6 秒左右，用固定 5 秒算速率会系统性偏高
     pub window_ms: u64,
+    /// 本窗口最后一次运行的核。只有配额观测用，`None` 表示读不到
+    pub cpu: Option<i32>,
 }
 
 impl Sample {
@@ -252,6 +254,11 @@ struct Slot {
     fails: u8,
     pkg: String,
     comm: String,
+    /// 最后一次运行的核。来自 `/proc/<tid>/stat` 的 processor 字段，
+    /// 只给配额观测用：按它把线程归簇，才能回答「规则把负载安排到了哪、
+    /// 实际又落在哪」。它是一瞬间的快照，窗口内迁移多次会被算到最后一核，
+    /// 但长期按时间比例收敛，作为观测够用
+    cpu: Option<i32>,
 }
 
 impl Slot {
@@ -265,6 +272,7 @@ impl Slot {
             fails: 0,
             pkg,
             comm,
+            cpu: None,
         }
     }
 
@@ -584,6 +592,7 @@ pub fn tick(cfg: &AppConfig, cache: &ProcCache) {
         let delta = st.ticks.saturating_sub(slot.last_ticks);
         let grew = delta > 0;
         slot.last_ticks = st.ticks;
+        slot.cpu = st.cpu;
         if grew {
             busy += 1;
         }
@@ -1185,6 +1194,7 @@ fn read_sample(slot: &mut Slot, tid: i32, window_ms: u64, mode: Mode) -> ReadOut
         misses: (slot.fds[INDEX_MISS] >= 0).then_some(got[INDEX_MISS]),
         cpu_ns: (mode == Mode::Sw).then_some(got[INDEX_INST]),
         window_ms,
+        cpu: slot.cpu,
     };
     if s.is_active() {
         ReadOut::Got(s)
@@ -1311,6 +1321,9 @@ struct StatLine {
     /// utime + stime，单位 jiffies
     ticks: u64,
     starttime: u64,
+    /// 最后一次运行的核（字段 39）。3.19 之前的内核没有这个字段，
+    /// 缺失时给 None 而不是让整行解析失败——ticks 仍然有用
+    cpu: Option<i32>,
 }
 
 /// 读 `/proc/<tid>/stat`。comm 可能含空格与括号，必须从最后一个 `)` 之后解析
@@ -1323,9 +1336,12 @@ fn read_stat(tid: i32) -> Option<StatLine> {
     let stime: u64 = it.next()?.parse().ok()?;
     // starttime 是字段 22：stime(15) 之后还有 6 个字段
     let starttime: u64 = it.nth(6)?.parse().ok()?;
+    // processor 是字段 39：从字段 23 起再数 16 个
+    let cpu = it.nth(16).and_then(|t| t.parse::<i32>().ok());
     Some(StatLine {
         ticks: utime + stime,
         starttime,
+        cpu,
     })
 }
 
@@ -1343,6 +1359,7 @@ mod tests {
             misses: None,
             cpu_ns: None,
             window_ms: SAMPLE_WINDOW.as_millis() as u64,
+            cpu: None,
         }
     }
 

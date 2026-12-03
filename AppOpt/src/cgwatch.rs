@@ -21,44 +21,11 @@
 //! 而一轮 `affinity_sync` 对几百条线程做 `sched_getaffinity` 短路只要亚毫秒，
 //! 比「精确定位再单点重绑」省掉整条链路，也不会引入共享状态的并发问题。
 
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::sync::Once;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-/// 有未处理的桶写入（`tasks` / `cgroup.procs`），主循环应立即跑一轮对账
-static PENDING: AtomicBool = AtomicBool::new(false);
-/// 桶的 `cpus` 被改过：生效集合整体变了，跑这一轮之前必须先失效缓存
-static CPUS_CHANGED: AtomicBool = AtomicBool::new(false);
-static STARTED: Once = Once::new();
-/// 日志节流：桶写入可能成批出现，每条都打会刷屏
-static LAST_LOG: AtomicU64 = AtomicU64::new(0);
-
-/// 是否有待处理的系统桶写入
-pub fn pending() -> bool {
-    PENDING.load(Ordering::Relaxed)
-}
-
-/// 取走「有待处理写入」这个信号。
-///
-/// 必须在**跑这一轮之前**调用，而不是跑完之后清：清在跑之前，这一轮期间
-/// 新到的写入会重新置位，下一轮立刻再跑；清在跑之后，那几毫秒内到达的写入
-/// 会被一起吞掉，要退回周期对账（2–6 秒），正好抵消这里的作用
-pub fn take() -> bool {
-    PENDING.swap(false, Ordering::Relaxed)
-}
-
-/// 取走「桶的 cpus 被改过」这个一次性信号。调用方拿到 true 时必须先
-/// `cpuset::invalidate_effective_all()`，再跑这一轮对账：缓存里的旧生效集合
-/// （`EFF_TTL` 5 秒）会把写进去的合法集合判成 `Trimmed`，白白停 30 秒
-pub fn take_cpus_changed() -> bool {
-    CPUS_CHANGED.swap(false, Ordering::Relaxed)
-}
-
-/// 外部触发一轮（热插拔、组重建），与真实写入同等对待
-pub fn kick() {
-    PENDING.store(true, Ordering::Relaxed);
-}
 
 /// Android 自己维护的 cpuset 桶。
 ///
@@ -78,6 +45,72 @@ const FILES: &[&str] = &["tasks", "cgroup.procs", "cpus"];
 
 /// 桶 `cpus` 在内层数组里的下标：它同时要作废生效集合缓存，与另外两个不同
 const CPUS_IDX: usize = 2;
+
+/// inotify 事件掩码。写死数值而不是 `libc::IN_*`：它是内核 ABI，与平台
+/// 头文件版本无关，而且 `libc` 在不同目标上给的整数类型不一致，每次都要转
+const IN_MODIFY: u32 = 0x0000_0002;
+const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+const IN_IGNORED: u32 = 0x0000_8000;
+
+/// 全部桶的位图。事件溢出（`IN_Q_OVERFLOW`）时按「所有桶都变了」保守处理
+const ALL_BUCKETS: u32 = (1u32 << BUCKETS.len()) - 1;
+
+/// 有未处理的桶写入（`tasks` / `cgroup.procs`）。位图，每个 bit 对应一个桶
+static MOVED: AtomicU32 = AtomicU32::new(0);
+/// 桶的 `cpus` 被改过。位图，调用方据此只作废受影响的桶
+static CPUS_DIRTY: AtomicU32 = AtomicU32::new(0);
+static STARTED: Once = Once::new();
+/// 日志节流：桶写入可能成批出现，每条都打会刷屏
+static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+
+/// 是否有待处理的系统桶写入。
+///
+/// 只看 `MOVED`：`CPUS_DIRTY` 由主循环每轮开头单独取走，取走时会 `kick()`
+/// 补一个 `MOVED` 位。让 `pending()` 也看 `CPUS_DIRTY` 会出问题——主循环
+/// 中途的 `take()` 只清 `MOVED`，dirty 不清会让等待时间一直是 0，空转成死循环
+pub fn pending() -> bool {
+    MOVED.load(Ordering::Relaxed) != 0
+}
+
+/// 取走「有线程被搬动」这个信号，返回是否清掉了东西。
+///
+/// 必须在**跑这一轮之前**调用，而不是跑完之后清：清在跑之前，这一轮期间
+/// 新到的写入会重新置位，下一轮立刻再跑；清在跑之后，那几毫秒内到达的写入
+/// 会被一起吞掉，要退回周期对账（2–6 秒），正好抵消这里的作用。
+///
+/// **不清 `CPUS_DIRTY`**——它由每轮开头单独取走，在这里顺手清掉会把
+/// 「桶的核集合变了」这件事吞掉，缓存留到 TTL 过期才失效
+pub fn take() -> bool {
+    MOVED.swap(0, Ordering::Relaxed) != 0
+}
+
+/// 取走「哪些桶的 cpus 被改了」。调用方应对每个置位的桶作废生效集合缓存
+/// 并让受影响的退避失效：缓存里的旧生效集合（`EFF_TTL` 5 秒）会把写进去的
+/// 合法集合判成 `Trimmed`，白白停 30 秒
+pub fn take_cpus_dirty() -> u32 {
+    CPUS_DIRTY.swap(0, Ordering::Relaxed)
+}
+
+/// 位图里置位的桶名，给日志用
+pub fn names(mask: u32) -> Vec<&'static str> {
+    BUCKETS
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| mask & (1 << i) != 0)
+        .map(|(_, b)| *b)
+        .collect()
+}
+
+/// 外部触发一轮（热插拔、组重建），与真实写入同等对待。
+/// 热插拔是全局事件，这里把全部桶都标上，调用方仍会走全表作废
+pub fn kick() {
+    MOVED.store(ALL_BUCKETS, Ordering::Relaxed);
+}
+
+/// 下标记到桶：`watch_paths` 是「桶在外层、文件在内层」
+fn bucket_of(idx: usize) -> usize {
+    idx / FILES.len()
+}
 
 /// 幂等启动。cpuset 未启用时调用方不该调；重复调用只生效一次
 pub fn spawn() {
@@ -113,7 +146,8 @@ fn run(root: &str) {
     }
 
     // 先挂一次再进循环，否则第一次要等满 5 秒
-    let (ok, total) = rearm(&fds, root);
+    let mut map: [HashMap<i32, usize>; 3] = std::array::from_fn(|_| HashMap::new());
+    let (ok, total) = rearm(&fds, root, &mut map);
     if ok == 0 {
         crate::diag_warn!(
             "系统桶路径一个都挂不上（{} 个），系统迁移仍按周期对账",
@@ -124,11 +158,11 @@ fn run(root: &str) {
     let mut buf = [0u8; 4096];
     loop {
         // 每 5 秒无条件重挂一遍。`inotify_add_watch` 对同一路径是幂等的
-        // （返回同一个 wd，不会重复入队），所以不必维护 wd 表，也自然
-        // 兜住「组被删了又建」这种 watch 失效的情况
+        // （返回同一个 wd），所以重挂只是兜住「组被删了又建」这种情况；
+        // wd 变了说明 inode 换了，映射里旧的那条会由 IN_IGNORED 清掉
         if last_rearm.elapsed() >= Duration::from_secs(5) {
             last_rearm = Instant::now();
-            rearm(&fds, root);
+            rearm(&fds, root, &mut map);
         }
 
         let mut pfd: [libc::pollfd; 3] = std::array::from_fn(|i| libc::pollfd {
@@ -142,35 +176,77 @@ fn run(root: &str) {
         if n <= 0 {
             continue;
         }
-        let (mut hit_move, mut hit_cpus) = (false, false);
+        let (mut moved, mut dirty) = (0u32, 0u32);
         for i in 0..fds.len() {
             if pfd[i].revents & libc::POLLIN == 0 {
                 continue;
             }
-            // 非阻塞读完整个队列。不解析事件体：文件 watch 的事件没有 name，
-            // 条数也不重要，读到 EAGAIN 为止即可；IN_Q_OVERFLOW 同理，
-            // 溢出只丢条数，不代表没发生
-            for _ in 0..64 {
+            // 非阻塞读到 EAGAIN。事件体里的 wd 只在**单个 inotify 实例内**
+            // 唯一：三个 fd 各自从 1 开始编号，所以映射必须按 (fd, wd) 建，
+            // 只按 wd 查会把 `cpus` 变更认成 `tasks` 变更
+            loop {
                 let r = unsafe { libc::read(fds[i], buf.as_mut_ptr().cast(), buf.len()) };
                 if r <= 0 {
                     break;
                 }
-            }
-            if i == CPUS_IDX {
-                hit_cpus = true;
-            } else {
-                hit_move = true;
+                for (wd, mask) in parse_events(&buf[..r as usize]) {
+                    if mask & IN_Q_OVERFLOW != 0 {
+                        // 队列溢出只丢条数，但丢的那几条里可能有 cpus 变更。
+                        // 保守当「全都变了」——多作废一次缓存，比漏掉强
+                        moved |= ALL_BUCKETS;
+                        dirty |= ALL_BUCKETS;
+                        continue;
+                    }
+                    if mask & IN_IGNORED != 0 {
+                        // inode 没了（组被删/重建）：这条 watch 已经失效，
+                        // 重挂时会拿到新 wd 并重新入表
+                        map[i].remove(&wd);
+                        continue;
+                    }
+                    if mask & IN_MODIFY == 0 {
+                        continue;
+                    }
+                    let Some(&b) = map[i].get(&wd) else {
+                        continue;
+                    };
+                    if i == CPUS_IDX {
+                        dirty |= 1 << b;
+                    } else {
+                        moved |= 1 << b;
+                    }
+                }
             }
         }
-        // cpus 变更要单独记：它的语义是「生效集合变了」，光置 pending 不够
-        if hit_cpus {
-            CPUS_CHANGED.store(true, Ordering::Relaxed);
+        // 先置位再判断：两个位图都要在 take 之前写入，才不会被这一轮的
+        // `take()` 落下
+        if dirty != 0 {
+            CPUS_DIRTY.fetch_or(dirty, Ordering::Relaxed);
         }
-        if hit_move || hit_cpus {
-            PENDING.store(true, Ordering::Relaxed);
-            note_once();
+        if moved != 0 {
+            MOVED.fetch_or(moved, Ordering::Relaxed);
+        }
+        // 核集合变更不在这里打：主循环拿到位图后会打一行带桶名与核范围的
+        // 日志，两处都打就变成紧挨着的两条同义句
+        if moved != 0 {
+            note_once(moved);
         }
     }
+}
+
+/// inotify 事件头 16 字节：wd(i32) mask(u32) cookie(u32) len(u32) + name。
+/// 抽成纯函数，测试不用真开 inotify
+fn parse_events(buf: &[u8]) -> Vec<(i32, u32)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 16 <= buf.len() {
+        let wd = i32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let mask = u32::from_ne_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+        let len = u32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]])
+            as usize;
+        out.push((wd, mask));
+        off += 16 + len;
+    }
+    out
 }
 
 /// 一个桶要挂的全部路径。抽成纯函数，测试不用真开 inotify
@@ -184,7 +260,7 @@ fn watch_paths(root: &str) -> Vec<String> {
     out
 }
 
-fn rearm(fds: &[i32; 3], root: &str) -> (usize, usize) {
+fn rearm(fds: &[i32; 3], root: &str, map: &mut [HashMap<i32, usize>; 3]) -> (usize, usize) {
     let mut ok = 0;
     let mut total = 0;
     for (idx, path) in watch_paths(root).into_iter().enumerate() {
@@ -193,15 +269,20 @@ fn rearm(fds: &[i32; 3], root: &str) -> (usize, usize) {
             continue;
         };
         // 组或文件不存在返回 -1，正常：厂商裁剪过的系统没有 restricted
-        let fd = fds[idx % FILES.len()];
-        if unsafe { libc::inotify_add_watch(fd, c.as_ptr(), libc::IN_MODIFY) } >= 0 {
+        let fidx = idx % FILES.len();
+        let wd = unsafe { libc::inotify_add_watch(fds[fidx], c.as_ptr(), IN_MODIFY) };
+        if wd >= 0 {
             ok += 1;
+            map[fidx].insert(wd, bucket_of(idx));
         }
     }
     (ok, total)
 }
 
-fn note_once() {
+/// 日志节流：桶写入可能成批出现，每条都打会刷屏。这里按「哪些桶」说，
+/// 因为排查时最重要的问题是「谁在抖」——61 次/112 分钟全是同一个桶，
+/// 那是厂商在反复切性能档，AppOpt 只该跟随；分散在多个桶才是系统状态在变
+fn note_once(moved: u32) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -212,7 +293,13 @@ fn note_once() {
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        crate::diag::tag("事件", "系统 cpuset 桶被写入，提前跑一轮对账");
+        crate::diag::tag(
+            "事件",
+            &format!(
+                "系统 cpuset 桶被写入（{} 线程变动），提前跑一轮对账",
+                names(moved).join("/")
+            ),
+        );
     }
 }
 
@@ -257,8 +344,9 @@ mod tests {
     #[test]
     fn pending_roundtrip() {
         let _ = take();
+        let _ = take_cpus_dirty();
         assert!(!pending());
-        PENDING.store(true, Ordering::Relaxed);
+        MOVED.store(1, Ordering::Relaxed);
         assert!(pending());
         assert!(take(), "第一次取走应返回 true");
         assert!(!pending());
@@ -269,25 +357,72 @@ mod tests {
     #[test]
     fn write_during_round_is_not_swallowed() {
         let _ = take();
-        PENDING.store(true, Ordering::Relaxed);
+        MOVED.store(1, Ordering::Relaxed);
         assert!(take());
-        PENDING.store(true, Ordering::Relaxed); // 这一轮执行期间到达
+        MOVED.store(1, Ordering::Relaxed); // 这一轮执行期间到达
         assert!(pending(), "跑这一轮期间到达的写入不能被吞");
+        let _ = take();
     }
 
     #[test]
-    fn cpus_changed_is_one_shot() {
-        let _ = take_cpus_changed();
-        CPUS_CHANGED.store(true, Ordering::Relaxed);
-        assert!(take_cpus_changed());
-        assert!(!take_cpus_changed());
+    fn cpus_dirty_is_one_shot() {
+        let _ = take_cpus_dirty();
+        CPUS_DIRTY.store(0b101, Ordering::Relaxed);
+        assert_eq!(take_cpus_dirty(), 0b101);
+        assert_eq!(take_cpus_dirty(), 0);
     }
 
     #[test]
-    fn kick_marks_pending() {
+    fn kick_marks_every_bucket() {
         let _ = take();
         kick();
         assert!(pending());
-        assert!(take());
+        assert!(take(), "热插拔是全局事件，不能被当成「没有变动」");
+    }
+
+    /// 下标记到桶：watch_paths 是「桶外层、文件内层」，15 条里每 3 条同桶
+    #[test]
+    fn index_maps_to_bucket() {
+        assert_eq!(bucket_of(0), 0);
+        assert_eq!(bucket_of(2), 0);
+        assert_eq!(bucket_of(3), 1);
+        assert_eq!(bucket_of(14), 4);
+    }
+
+    /// 事件体里的 wd 必须能定位到具体桶，否则「按桶作废」无从谈起
+    #[test]
+    fn parse_events_reads_wd_and_mask() {
+        // 两条事件：wd=3 的 IN_MODIFY（无 name），wd=7 的 IN_IGNORED
+        let mut buf = Vec::new();
+        for (wd, mask) in [(3i32, IN_MODIFY), (7, IN_IGNORED)] {
+            buf.extend_from_slice(&wd.to_ne_bytes());
+            buf.extend_from_slice(&mask.to_ne_bytes());
+            buf.extend_from_slice(&0u32.to_ne_bytes()); // cookie
+            buf.extend_from_slice(&0u32.to_ne_bytes()); // len
+        }
+        let ev = parse_events(&buf);
+        assert_eq!(ev, vec![(3, IN_MODIFY), (7, IN_IGNORED)]);
+    }
+
+    /// 带 name 的事件要把 name 长度算进步进，否则后续事件全错位
+    #[test]
+    fn parse_events_skips_name_bytes() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&1i32.to_ne_bytes());
+        buf.extend_from_slice(&IN_MODIFY.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&8u32.to_ne_bytes()); // name 占 8 字节（含 NUL）
+        buf.extend_from_slice(b"tasks\0\0\0");
+        buf.extend_from_slice(&2i32.to_ne_bytes());
+        buf.extend_from_slice(&IN_MODIFY.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        assert_eq!(parse_events(&buf), vec![(1, IN_MODIFY), (2, IN_MODIFY)]);
+    }
+
+    #[test]
+    fn names_lists_only_set_bits() {
+        assert_eq!(names(0), Vec::<&str>::new());
+        assert_eq!(names(0b00110), vec!["foreground", "background"]);
     }
 }

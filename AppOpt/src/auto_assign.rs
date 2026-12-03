@@ -454,6 +454,7 @@ mod tests {
             misses: None,
             cpu_ns,
             window_ms: 5000,
+            cpu: None,
         }
     }
 

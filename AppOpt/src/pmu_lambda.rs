@@ -1409,6 +1409,7 @@ mod tests {
             misses: None,
             cpu_ns: None,
             window_ms: 5_000,
+            cpu: None,
         };
         let f = features(&[s], &[], &HashMap::new());
         assert!((f[0].c_llc - REF_MISS).abs() < 1e-9);
@@ -1524,6 +1525,7 @@ mod tests {
                 misses: Some(1),
                 cpu_ns: None,
                 window_ms: 5_000,
+                cpu: None,
             })
             .collect();
         update(&samples, &topo, &HashMap::new());
@@ -1576,6 +1578,7 @@ mod tests {
                 misses: Some(1),
                 cpu_ns: None,
                 window_ms: 5_000,
+                cpu: None,
             })
             .collect();
         // 全部固定在小核层：这就是「规则只准一层」的极端情形
@@ -1750,6 +1753,7 @@ mod tests {
                 misses: Some(20),
                 cpu_ns: None,
                 window_ms: 5_000,
+                cpu: None,
             })
             .collect();
         update(&samples, &topo, &HashMap::new());

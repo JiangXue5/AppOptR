@@ -729,11 +729,31 @@ fn main() {
         }
 
         // 桶的 cpus 被改过：内核当轮就把组内线程的掩码按新集合重设了，
-        // 而生效集合缓存还是 5 秒前的旧值。不先作废，这一轮会把写进去的
-        // 合法集合判成 Trimmed，白停 30 秒
-        if cgwatch::take_cpus_changed() {
-            crate::cpuset::invalidate_effective_all();
-            crate::diag::tag("事件", "系统桶 cpus 被改，生效集合已作废");
+        // 而生效集合缓存还是旧值。不先作废，这一轮会把写进去的合法集合
+        // 判成 Trimmed，白停 30 秒。
+        //
+        // 只作废真正被改过的桶（含子树），不再整表清：真机上桶核集合
+        // 1.2 秒改一次，整表清会把所有桶攒下的退避一起抹平，30/120/300
+        // 的阶梯从来没生效过
+        let dirty = cgwatch::take_cpus_dirty();
+        if dirty != 0 {
+            let names = cgwatch::names(dirty);
+            let mut area = crate::cpuset::CpuSet::new();
+            for b in &names {
+                area.or(&crate::cpuset::note_bucket_cpus_changed(&format!("/{b}")));
+            }
+            // 掩码已经被内核重设，等周期对账要 2–6 秒：补一个「有变动」
+            // 位，让本轮立刻跑一遍
+            cgwatch::kick();
+            let span = area.to_range_string();
+            crate::diag::tag(
+                "事件",
+                &format!(
+                    "系统桶 cpus 被改：{}；已按桶作废生效集合与退避（涉及 {}）",
+                    names.join(" "),
+                    if span.is_empty() { "—" } else { &span }
+                ),
+            );
         }
 
         if let Some(es) = ebpf_state.as_mut() {

@@ -518,6 +518,66 @@ pub fn invalidate_effective(path: &str) {
     crate::apply_affinity::reset_stuck();
 }
 
+/// 只作废一个桶及其子树的生效集合缓存，返回被作废的旧值。
+///
+/// 系统桶的 `cpus` 被改时，内核当轮就把组内线程的掩码按新集合重设。整表
+/// 作废是对的，但代价与频次不成比例：真机 112 分钟 61 次、中位间隔 1.2 秒，
+/// 每次都把「写进去也会被裁」的退避全清，30/120/300 的阶梯等于不存在。
+///
+/// 子树必须一起作废：`effective_cpus` 是逐级求交的，父桶收窄后子桶的值全部
+/// 过期（`/background/top` 这类厂商分层）。反过来子桶变了不影响父桶，
+/// 但按子树整片清最多多一次重读，比漏掉安全。
+///
+/// 返回旧值是为了判断退避：把它解析出来与本轮重读的新值求并，就是「曾被这个
+/// 桶限制过的核集合」，只有目标落在其中的线程才有理由重新试一次。
+pub fn invalidate_effective_subtree(root: &str) -> Vec<String> {
+    let r = root.trim_end_matches('/');
+    let pre = format!("{r}/");
+    let mut old = Vec::new();
+    if let Ok(mut g) = EFF_CACHE.write()
+        && let Some(m) = g.as_mut()
+    {
+        let keys: Vec<String> = m
+            .keys()
+            .filter(|k| key_under(k, r, &pre))
+            .cloned()
+            .collect();
+        for k in keys {
+            if let Some((_, Some(v))) = m.remove(&k) {
+                old.push(v);
+            }
+        }
+    }
+    old
+}
+
+/// 缓存键是否落在桶 `r` 的子树里。`pre` 是 `"{r}/"`。
+///
+/// `/background` 命中自己，`/dev/cpuset/background/top` 命中子树；
+/// `/system-background` 不会被 `/background/` 误伤——它前面是 `system-`，
+/// 没有斜杠，`contains` 不成立
+fn key_under(k: &str, r: &str, pre: &str) -> bool {
+    let kk = k.trim_end_matches('/');
+    kk == r || kk.contains(pre)
+}
+
+/// 系统桶的 `cpus` 被外部改过：作废该桶子树的缓存、让受影响的退避失效，
+/// 返回受影响的核集合（新旧并集）。
+///
+/// 把三步收在一处，是因为漏掉任何一步都会回到旧行为：只作废不作废退避，
+/// 线程仍要在 30 秒后才重试；只作废退避不重读，这一轮又按旧集合判成裁剪。
+pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
+    let mut area = CpuSet::new();
+    for s in invalidate_effective_subtree(bucket) {
+        area.or(&parse_cpu_ranges(&s, None));
+    }
+    if let Some(s) = group_effective(bucket) {
+        area.or(&parse_cpu_ranges(&s, None));
+    }
+    crate::apply_affinity::reset_stuck_touching(&area);
+    area
+}
+
 /// 作废某线程**所在组**的缓存。写入失败时连组路径都要重读：
 /// 线程可能刚被系统搬进另一个组，缓存的还是搬家前那个组的生效集合
 pub fn invalidate_effective_of(tid: i32) {
@@ -2271,6 +2331,23 @@ mod tests {
             EFF_MISS.load(Ordering::Relaxed) > miss0,
             "作废后必须重新求交，不能命中旧缓存"
         );
+    }
+
+    /// 按桶作废只清该桶子树：`/system-background` 与 `/background` 是两个
+    /// 独立桶，前者被误伤就意味着它的线程要多停一次 30 秒
+    #[test]
+    fn subtree_key_matching() {
+        let r = "/background";
+        let pre = "/background/";
+        assert!(key_under("/background", r, pre), "桶自己");
+        assert!(key_under("/background/", r, pre), "尾斜杠");
+        assert!(key_under("/background/top", r, pre), "子桶");
+        assert!(
+            key_under("/dev/cpuset/background/top", r, pre),
+            "绝对路径形态"
+        );
+        assert!(!key_under("/system-background", r, pre), "同后缀的另一个桶");
+        assert!(!key_under("/top-app", r, pre), "不相干的桶");
     }
 
     /// EINVAL 后的重算：交集非空取交集，空则整组接管，目标本来就在组内则不动

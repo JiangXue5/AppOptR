@@ -1377,6 +1377,10 @@ fn diag_json() -> String {
                 "source": a.source,
                 "hints": a.hints,
                 "samples": a.samples,
+                // 受管线程按运行核的分布，与 got（整机核占用）并排看
+                "managed": a.managed.map(|g| g.iter().map(|x| (x * 1000.0).round() / 10.0).collect::<Vec<_>>()),
+                "managed_n": a.managed_n,
+                "managed_unknown": a.managed_unknown,
             })),
             // λmod：每层的影子价格与落层建议。同样只算不执行，
             // `share` 与 `rho` 都按「线程数占比」计，`cap_share` 才是算力加权
