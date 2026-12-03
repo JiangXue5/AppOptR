@@ -116,6 +116,12 @@ pub struct AffinityStats {
     pub shifted: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
+    /// 系统改桶 `cpus` 后把组内线程设成新集合的累计次数。与 `reset` 分开：
+    /// 面板上单列一格，才能和日志里的「桶重设 N」逐分钟对账
+    pub bucket_reset: u64,
+    /// 写前读到子集、本轮已经写宽成功的累计次数。它必须 ≤ `clip`（T5 之后
+    /// 才成立），面板上单列一格就能一眼看出「大部分自愈」这件事
+    pub widen: u64,
     /// 校验时读回空集（线程刚创建 / 正在迁组 / 已退出）。不是裁剪，
     /// 单列以免 `subset_of` 对空集恒真把它算进裁剪
     pub empty: u64,
@@ -879,6 +885,7 @@ pub fn note_widen_done() {
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     s.counters.widen += 1;
+    s.stats.widen += 1;
 }
 
 /// 组允许完整目标，回读却是子集：那是上一轮写窄的残留（或别人写的），
@@ -888,6 +895,7 @@ pub fn note_rewiden(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet) {
     let Some(s) = guard.as_mut() else { return };
     s.counters.rewiden += 1;
     s.counters.widen += 1;
+    s.stats.widen += 1;
     let key = format!("{}>{}", tid, want.to_range_string());
     if !s.seen.retarget.insert(key) {
         return;
@@ -985,6 +993,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
     }
     if bucket_reset {
         s.counters.bucket_reset += 1;
+        s.stats.bucket_reset += 1;
         *s.samples
             .bucket_combo
             .entry((1u8, format!("{}→{}", expect.to_range_string(), actual.to_range_string())))
@@ -1882,6 +1891,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 Some(crate::lifecycle::managed_count()),
                 rewrites,
                 s.blocked_note.as_ref(),
+                s.stats.clip,
             );
             // 组归属回读次数跟在总账尾部：它是「短路有没有生效」的直接证据。
             // 受管 200、回读 3 说明稳态几乎不碰 /proc；回读 200 则说明
@@ -2654,7 +2664,13 @@ mod tests {
         );
         note_drift(2_000_000_000, "T", &expect, &set_of(&[0, 1]));
         let after = snapshot().aff;
-        assert!(after.clip > before.clip, "子集应计为裁剪");
+        // 这个 tid 不存在，组必然读不到：子集这一档按 T2 记「未定」，
+        // 不许落进「被裁剪」——读失败不是线程的问题
+        assert_eq!(after.clip, before.clip, "组读不到时不许记裁剪");
+        assert!(
+            after.group_unknown > before.group_unknown,
+            "子集且组读不到应记未定"
+        );
         assert!(after.reset > before.reset, "超集应计为重置");
         assert!(after.shifted > before.shifted, "互不包含应计为挪簇");
     }

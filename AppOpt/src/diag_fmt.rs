@@ -193,6 +193,9 @@ pub(crate) fn tally_line(
     ledger: Option<usize>,
     rewrites: u64,
     blocked_note: Option<&(SysGroup, String)>,
+    // 进程累计的「写前不一致」：它 ≥ 已打出窗口之和，两者相等只可能出现在
+    // 窗口正好闭合时——这一格正是用来和面板对账的
+    clip_total: u64,
 ) -> String {
     // 主数字必须是「一致」，不能只给「符合」。真机上出现过
     // `受管 1 个线程 —— 符合 0、本轮重绑 1`，用户盯着那个 0 问「是不是没绑上」，
@@ -234,6 +237,11 @@ pub(crate) fn tally_line(
     }
     if rewrites > 0 {
         parts.push(format!("本周期改写 {}", rewrites));
+    }
+    // 累计数放在最后：前面的都是「这一轮」，只有它是「从头到现在」。
+    // 面板上的「写前不一致」就是它，读者拿这一格对不上时才知道差在哪
+    if clip_total > 0 {
+        parts.push(format!("累计 写前不一致 {}", clip_total));
     }
     parts.join(" ｜ ")
 }
@@ -467,7 +475,7 @@ mod tests {
             blocked: 0,
             stuck: 0,
         };
-        let line = tally_line(t, None, 171, None);
+        let line = tally_line(t, None, 171, None, 0);
         assert!(line.contains("受管 173"), "{}", line);
         assert!(line.contains("一致 173"), "{}", line);
         let state = line.find("一致 173").unwrap();
@@ -476,7 +484,7 @@ mod tests {
         assert!(!line.contains("组上限"), "明细不该挤进总账：{}", line);
 
         // 一次都没被改过时不要提「本周期改写 0」
-        assert!(!tally_line(t, None, 0, None).contains("改写"));
+        assert!(!tally_line(t, None, 0, None, 0).contains("改写"));
 
         // 全部线程都是本轮重绑的：主数字仍必须是「一致 1」
         let rebound = tally_line(
@@ -491,6 +499,7 @@ mod tests {
             None,
             1,
             None,
+            0,
         );
         assert!(rebound.contains("一致 1"), "{}", rebound);
         assert!(rebound.contains("重绑 1"), "{}", rebound);
@@ -510,9 +519,43 @@ mod tests {
             None,
             0,
             Some(&hint),
+            0,
         );
         assert!(blocked.contains("被组限制 170（确实没绑"), "{}", blocked);
         assert!(blocked.contains("后台组可用 0-3"), "{}", blocked);
+
+        // 累计数必须能和面板对上：面板「写前不一致」就是这一格
+        let total = tally_line(
+            SyncTally {
+                total: 12,
+                ok: 12,
+                rebound: 0,
+                failed: 0,
+                blocked: 0,
+                stuck: 0,
+            },
+            None,
+            0,
+            None,
+            152,
+        );
+        assert!(total.contains("累计 写前不一致 152"), "{}", total);
+        // 为 0 时不打这一格，避免每行都挂一个「累计 0」
+        assert!(!tally_line(
+            SyncTally {
+                total: 12,
+                ok: 12,
+                rebound: 0,
+                failed: 0,
+                blocked: 0,
+                stuck: 0,
+            },
+            None,
+            0,
+            None,
+            0
+        )
+        .contains("累计"));
     }
 
     /// 同一线程反复被改要单独成行：偶发一次与「一分钟十几次」处置方式相反

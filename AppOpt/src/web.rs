@@ -1270,6 +1270,10 @@ fn diag_json() -> String {
             "cpuset_paused": crate::apply_affinity::cpuset_paused(),
             "clip": d.aff.clip,
             "reset": d.aff.reset,
+            // 与日志里的「桶重设 / 已写宽」同名同义：面板这三格必须能和
+            // 周期行逐个对上，否则用户看到 152 与 80 只能怀疑是 bug
+            "bucket_reset": d.aff.bucket_reset,
+            "widen": d.aff.widen,
             "shifted": d.aff.shifted,
             "ineffective": d.aff.ineffective,
             "stuck_skip": d.aff.stuck_skip,
