@@ -230,6 +230,14 @@ impl LambdaPlan {
             .map(|t| format!("{:.0}", t.rho * 100.0))
             .collect::<Vec<_>>()
             .join("/");
+        // 容量为 0 的层没有任何线程能落到：写出来，读者才不会去追那个缺口
+        let unreachable: Vec<String> = self
+            .tiers
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.rho <= 0.0)
+            .map(|(i, _)| format!("第{}层", i + 1))
+            .collect();
         // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。
         // 样本不足时连误差也不报：分母是这一窗的样本，样本不够时
         // 算出来的 596% 只是噪声——真机日志里满屏「误差 596.4% ｜ 样本不足」，
@@ -239,12 +247,17 @@ impl LambdaPlan {
         // 按在一个层上」，不是模型算错。报「—」并让状态说话，否则每一行都像
         // 算法崩了
         let frozen = self.state == "样本不足" || self.state == "全被固定";
+        let unreach_note = if unreachable.is_empty() {
+            String::new()
+        } else {
+            format!("（{} 不可达）", unreachable.join("、"))
+        };
         let assign = if frozen || self.share.is_empty() {
-            format!("分配 — → 容量 {rho}%")
+            format!("分配 — → 容量 {rho}%{unreach_note}")
         } else {
             // 标「平滑」：这是 5 窗 EMA，不是单窗口快照。读者拿它跟
             // 同一行的受管线程数对不上时，得知道对不上是设计如此
-            format!("分配 {sh}%（平滑） → 容量 {rho}%")
+            format!("分配 {sh}%（平滑） → 容量 {rho}%{unreach_note}")
         };
         let err_text = if frozen {
             "—".to_string()
@@ -355,7 +368,12 @@ pub fn hint(tid: i32) -> Option<Hint> {
 /// - 固定线程**仍占容量**：它们确实占了那些核，s 里必须计入，否则自由线程
 ///   会以为自己能用到整层。
 pub fn update(samples: &[Sample], topo: &CpuTopology, pinned: &HashMap<i32, CpuSet>) {
-    let tiers = build_tiers(topo);
+    let mut tiers = build_tiers(topo);
+    // 容量只在「有线程能落到」的层上归一：hp 没有规则可达时，它那 12% 是
+    // 结构性缺口。模型把 s 的 30% 记到一个永远到不了的层上，误差就永远
+    // 收不下来（真机 36 个窗口只收敛 3 次，其余全是 200% 级），
+    // 而只要「未收敛」，裁决就不会采纳 λ 的建议
+    apply_reach(&mut tiers, pinned);
     if tiers.len() < 2 {
         // 单层设备没有「分配到哪一层」可言。不要硬凑一个解出来
         *lock_ignore_poison(&LAMBDA) = None;
@@ -832,6 +850,42 @@ fn same_tiers(a: &[TierInfo], b: &[TierInfo]) -> bool {
 
 /// 按实测拓扑构造层。在线核裁剪后为空的层直接丢掉（整层热下线），
 /// 相同核集只留一份（单层设备的 e/p/hp 三档全等，留三份会让 λ 互相对打）
+/// 把「没有任何线程目标覆盖到的层」的容量置零，其余层按核数重新归一。
+///
+/// 与 `pmu_allocator::reach_of` 同一判据，只是这里按层集合直接判交集，
+/// 不依赖层数组的顺序（`build_tiers` 会按在线情况合并、去重）。
+fn apply_reach(tiers: &mut [TierInfo], targets: &HashMap<i32, CpuSet>) {
+    if targets.is_empty() || tiers.len() < 2 {
+        return;
+    }
+    let reach: Vec<bool> = tiers
+        .iter()
+        .map(|t| {
+            targets.values().any(|x| {
+                let mut inter = *x;
+                inter.and(&t.cpus);
+                inter.count() > 0
+            })
+        })
+        .collect();
+    if !reach.iter().any(|r| *r) {
+        // 还没扫到任何目标：保持旧的核数占比，不要把容量清零
+        return;
+    }
+    let total: f64 = tiers
+        .iter()
+        .zip(&reach)
+        .filter(|(_, r)| **r)
+        .map(|(t, _)| t.cpus.count() as f64)
+        .sum();
+    if total <= 0.0 {
+        return;
+    }
+    for (t, r) in tiers.iter_mut().zip(&reach) {
+        t.rho = if *r { t.cpus.count() as f64 / total } else { 0.0 };
+    }
+}
+
 fn build_tiers(topo: &CpuTopology) -> Vec<TierInfo> {
     let online = online_cpus().unwrap_or(topo.present_cpus);
     let src: Vec<CpuSet> = if topo.all_tiers.is_empty() {

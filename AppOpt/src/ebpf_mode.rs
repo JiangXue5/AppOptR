@@ -767,7 +767,19 @@ fn affinity_apply_task(
     };
     let outcome = affinity_apply(tid, cpus, cpuset_dir, &cfg.topo, reason, comm, verify_group).0;
     if outcome != AffinityOutcome::Gone {
-        applied_set(bpf, tid, cpus);
+        // APPLIED_MAP 的期望值必须是「内核真正接受的集合」：组把 0-6 裁成
+        // 0-3 时，若这里还写 0-6，内核探针每次看到别人写 0-7 都会改回 0-6、
+        // 再被组裁成 0-3——一个组不允许的期望值会制造持续的对撞
+        // 只在可能真写过的那两类事件上回读：已一致短路时不会发生裁剪，
+        // 多读一次只是把事件路径的 syscall 翻倍
+        let expect = if verify_group || recheck {
+            CpuSet::get_affinity(tid)
+                .filter(|cur| cur.count() > 0 && cur.subset_of(cpus) && *cur != *cpus)
+                .unwrap_or(*cpus)
+        } else {
+            *cpus
+        };
+        applied_set(bpf, tid, &expect);
     }
     outcome
 }

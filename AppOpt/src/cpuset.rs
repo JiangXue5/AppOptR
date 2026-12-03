@@ -486,6 +486,30 @@ fn eff_make_room(m: &mut EffCache, now: Instant) {
     }
 }
 
+/// 强制直读一次并回填缓存（read-through）。规划路径必须走这条。
+///
+/// 只靠 5 秒 TTL 不够：系统桶改 `cpus` 后内核当轮就把组内线程的掩码按新
+/// 集合重设，而缓存里可能还留着改之前的宽集合。作废与回填发生在两个线程上
+/// 时尤其明显——主循环读完旧值、cgwatch 恰好插进来作废、主循环再把旧值写回，
+/// 这条「新鲜的旧值」会存活整整一个 TTL。
+///
+/// 也不能「只在首次绑定或目标变更时直读」：那几轮线程的亲和性刚被系统改写，
+/// `reuse` 判据（组为 Own 且回读等于上轮落点）恰好为假，正是最热的路径。
+///
+/// 每次都真读，但把结果写回缓存：同一轮里同组的其余线程仍然命中，
+/// open 次数与原来同阶（每组每轮一次，而不是每线程一次）
+pub fn group_effective_fresh(path: &str) -> Option<String> {
+    let now = Instant::now();
+    EFF_MISS.fetch_add(1, Ordering::Relaxed);
+    let v = group_effective(path);
+    if let Ok(mut g) = EFF_CACHE.write() {
+        let m = g.get_or_insert_with(HashMap::new);
+        eff_make_room(m, now);
+        m.insert(path.to_string(), (now, v.clone()));
+    }
+    v
+}
+
 pub fn group_effective_cached(path: &str) -> Option<String> {
     let now = Instant::now();
     if let Ok(g) = EFF_CACHE.read()

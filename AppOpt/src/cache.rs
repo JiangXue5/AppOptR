@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::apply_affinity::{AffinityOutcome, ApplyReason, affinity_apply};
 use crate::config::AppConfig;
@@ -35,6 +36,71 @@ pub struct TaskEntry {
     /// 当前目标由谁定：规则 / S7 落点 / 后台降档。
     /// 只在来源变化时打一行日志，用于回答「这个线程什么时候被降档了」
     pub source: PolicySource,
+    /// 回读观测到的「组实际允许的上界」。
+    ///
+    /// 写 0-6、内核裁成 0-3 时记 (0-3, 时刻)：规划层拿它当 eff 的上界，
+    /// 下一轮不再写一个注定被裁的集合，账本也不会记一个没生效的目标。
+    /// 只在「真写过且回读比目标小」时落，读到一致即清——组放宽后自然恢复
+    pub cap_hint: Option<(CpuSet, Instant)>,
+}
+
+/// `cap_hint` 的有效期。桶 `cpus` 变更通常在秒级，30 秒足够跨过一轮
+/// 抖动窗口；再长会把「组已经放宽」的线程白白按小集合压半分钟
+const CAP_HINT_TTL: Duration = Duration::from_secs(30);
+
+/// 规划用的 eff：缓存值 ∩ 回读上界。
+///
+/// 两者各缺一角：缓存可能在桶刚变更的那几秒里偏宽，回读上界可能在组放宽
+/// 后偏窄（有 TTL 兜底）。交集既不会写出被裁的目标，也不会在组放宽后
+/// 一直停在小核上
+fn plan_eff(eff: Option<String>, hint: Option<(CpuSet, Instant)>) -> Option<String> {
+    let hint = hint
+        .filter(|(c, at)| c.count() > 0 && at.elapsed() < CAP_HINT_TTL)
+        .map(|(c, _)| c);
+    let parsed = eff
+        .as_deref()
+        .map(|s| crate::cpuset::parse_cpu_ranges(s, None))
+        .filter(|s| s.count() > 0);
+    match (parsed, hint) {
+        (Some(e), Some(h)) => {
+            let mut inter = e;
+            inter.and(&h);
+            // 交集为空说明两个来源都对不上（组刚换桶）：用回读值，
+            // 它至少是内核真实接受过的集合
+            Some(if inter.count() == 0 { h } else { inter }.to_range_string())
+        }
+        (Some(e), None) => Some(e.to_range_string()),
+        (None, Some(h)) => Some(h.to_range_string()),
+        // 两边都没有才交给 fit_rule 判 Open，由它按「不猜」处理
+        (None, None) => None,
+    }
+}
+
+/// 把回读结果落到账本：写成功却与目标不一致时，`cpus` 记内核实际接受的
+/// 集合，`cap_hint` 记其上界；回读一致就清上界（组已经放宽，没有理由继续
+/// 把它压在小集合上）。
+///
+/// 只存规划值的话，一次「写 0-6 被裁成 0-3」会让账本永远停在 0-6：配额把
+/// 它算成自由线程、算出 p 层可达，报出「p-core 偏空 57 点」，λ 又把这个
+/// 不可达的容量算进 rho——一个错误喂给三条链路
+fn apply_readback(e: &mut TaskEntry, target: &CpuSet, tid: i32) {
+    let Some(cur) = CpuSet::get_affinity(tid) else {
+        return;
+    };
+    if cur.count() == 0 {
+        return;
+    }
+    if cur == *target {
+        e.cap_hint = None;
+        return;
+    }
+    if cur.subset_of(target) {
+        e.cap_hint = Some((cur, Instant::now()));
+    } else {
+        // 跑到目标之外：不是组裁剪，是别人在写。上界不可外推，清掉
+        e.cap_hint = None;
+    }
+    e.cpus = cur;
 }
 
 /// Own 组短路的定期复核周期（按周期同步轮次计）。
@@ -330,8 +396,9 @@ impl ProcCache {
             crate::cpuset::group_effective_cached(&own_dir_path(&result.cpuset_dir))
         } else {
             path.as_deref()
-                .and_then(crate::cpuset::group_effective_cached)
+                .and_then(crate::cpuset::group_effective_fresh)
         };
+        let eff = plan_eff(eff, prev.and_then(|p| p.cap_hint));
         // 组生效集合留一份给 S7：它在 `decide` 里另选簇，不能只靠 `blocked`
         // （那是按规则目标算的）。空串解析成空集会让所有迁移被误判成越界，
         // 所以 count==0 一律当「组不限制」
@@ -443,6 +510,7 @@ impl ProcCache {
                     group_eff,
                     blocked: true,
                     source: target.source,
+                    cap_hint: None,
                 },
             );
             return true;
@@ -498,8 +566,17 @@ impl ProcCache {
                 group_eff,
                 blocked: false,
                 source: target.source,
+                cap_hint: None,
             },
         );
+        // 真写过才回读：短路（本来就在目标上）不需要再读一次。
+        // 回读比目标小说明组把目标裁了，账本必须记实际集合，否则
+        // 「被裁过的目标」会被当作可达层喂给配额与 λ
+        if changed && outcome == AffinityOutcome::Set {
+            if let Some(e) = self.tasks.get_mut(&tid) {
+                apply_readback(e, &target.cpus, tid);
+            }
+        }
         true
     }
 
@@ -533,6 +610,9 @@ impl ProcCache {
         let respect = cfg.sysgroup_respect;
         let mut dead_tids: Vec<i32> = Vec::new();
         let mut blocked_now = 0usize;
+        // 本轮直读的组生效集合。只在「非 reuse」路径填，同组线程共用一次 open：
+        // 组配置以秒级稳定，一轮之内不必为几百条线程各读一遍
+        let mut eff_memo: HashMap<String, Option<String>> = HashMap::new();
         // 被挡线程集中在哪个组、该组可用哪几个核：交给总账解释「为什么一致 0」
         let mut blocked_hint: Option<(SysGroup, String)> = None;
         // 本轮结束时的状态分布，摘要要直接回答「此刻绑上没有」。
@@ -594,9 +674,23 @@ impl ProcCache {
             let eff = if reuse {
                 crate::cpuset::group_effective_cached(&own_dir_path(&e.cpuset_dir))
             } else {
+                // 同一轮里同组的线程共用一次直读：桶刚改 `cpus` 的那几秒，
+                // 缓存里的旧值会让这一批线程一起写 0-6、一起被裁成 0-3
                 path.as_deref()
-                    .and_then(crate::cpuset::group_effective_cached)
+                    .map(|p| {
+                        eff_memo
+                            .entry(p.to_string())
+                            .or_insert_with(|| crate::cpuset::group_effective_fresh(p))
+                            .clone()
+                    })
+                    .flatten()
             };
+            let eff = plan_eff(eff, e.cap_hint);
+            // S7 换簇要按「真实可达」判，缓存值同样不能信
+            e.group_eff = eff
+                .as_deref()
+                .map(|s| crate::cpuset::parse_cpu_ranges(s, None))
+                .filter(|s| s.count() > 0);
             // 豁免包只写亲和性：迁组会跟 LKT/Uperf 这类同样管 cpuset 的模块
             // 抢归属，两边互相覆盖比谁都不管更糟
             let exempt = cfg.is_exempt(&e.pkg);
@@ -732,6 +826,11 @@ impl ProcCache {
                 e.applied = true;
                 rebind_now += 1;
             }
+            // 只在真写过之后回读：稳态线程本来就在目标上，再读一次等于把
+            // 「已一致」短路省下的 syscall 又还回去，一轮几百条就是几百次
+            if wrote && outcome == AffinityOutcome::Set {
+                apply_readback(e, &target.cpus, *tid);
+            }
             // 接管成功才记账。失败时保留旧账：线程还在我们组里，只是这一轮
             // 没写成，规则一删仍然要能还回去。
             // 只有写成功（或首次登记）才动账本：稳态每轮都加锁是白费
@@ -789,6 +888,37 @@ mod tests {
 
     fn set_of(spec: &str) -> CpuSet {
         crate::cpuset::parse_cpu_ranges(spec, None)
+    }
+
+    /// 回读上界必须参与规划：写 0-6 被裁成 0-3 后，下一轮不能还按 0-6 规划。
+    /// 这是「被裁剪归零、但配额偏空 57 点」那条链路的断点
+    #[test]
+    fn cap_hint_bounds_plan_eff() {
+        let now = Instant::now();
+        let hint = Some((set_of("0-3"), now));
+        // 缓存还是旧值 0-7：取交得到 0-3
+        assert_eq!(
+            plan_eff(Some("0-7".to_string()), hint).as_deref(),
+            Some("0-3")
+        );
+        // 读不到 eff 时用上界，不能再当「组不限制」
+        assert_eq!(plan_eff(None, hint).as_deref(), Some("0-3"));
+        // 没有上界就保持原值，交给 fit_rule
+        assert_eq!(
+            plan_eff(Some("0-7".to_string()), None).as_deref(),
+            Some("0-7")
+        );
+        // 上界过期后不再压着小集合，否则组放宽了线程永远回不来
+        let stale = Some((set_of("0-3"), now - CAP_HINT_TTL - Duration::from_secs(1)));
+        assert_eq!(
+            plan_eff(Some("0-7".to_string()), stale).as_deref(),
+            Some("0-7")
+        );
+        // 交集为空（组刚换桶）退回上界，而不是让 fit_rule 判成 Open
+        assert_eq!(
+            plan_eff(Some("4-7".to_string()), Some((set_of("0-3"), now))).as_deref(),
+            Some("0-3")
+        );
     }
 
     /// 自有组路径必须是 cgroup 相对形式：`group_effective*` 内部会拼
@@ -894,6 +1024,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: PolicySource::UserRule,
+                cap_hint: None,
             },
         );
         // 目标就是当前亲和性：affinity_apply 会短路，不会真的改测试线程
@@ -973,6 +1104,7 @@ mod tests {
             group_eff: None,
             blocked: false,
             source: PolicySource::UserRule,
+            cap_hint: None,
         };
         assert_eq!(
             resolve_group(Some("/background"), Some(&old)),
@@ -1009,6 +1141,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: PolicySource::UserRule,
+                cap_hint: None,
             },
         );
 

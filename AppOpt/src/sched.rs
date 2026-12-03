@@ -1372,6 +1372,7 @@ mod tests {
             group_eff: None,
             blocked: false,
             source: crate::policy::PolicySource::UserRule,
+            cap_hint: None,
         }
     }
 
@@ -1831,6 +1832,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
+                cap_hint: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::Shadow);
@@ -2001,6 +2003,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
+                cap_hint: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::Shadow);
@@ -2289,6 +2292,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
+                cap_hint: None,
             },
         );
         let mut st = state_for(&cache, SchedMode::On);

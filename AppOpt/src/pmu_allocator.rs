@@ -105,6 +105,12 @@ pub struct ShadowPlan {
     pub gap_free: Option<[f64; 3]>,
     /// 自由线程的匹配度 0–1。`None` = 这一窗口没有自由线程可判
     pub fit_free: Option<f64>,
+    /// 参与判定的自由线程数
+    pub free_n: usize,
+    /// 样本太薄：采样不足 10 条或自由线程不足 5 条时，匹配率只是几个
+    /// 线程的二元取值（0/100），不能当结论。计算照做（面板与测试要用），
+    /// 只在日志里隐去数字，并说明原因
+    pub thin: bool,
 }
 
 impl ShadowPlan {
@@ -134,6 +140,21 @@ impl ShadowPlan {
         }
         // 自由线程的对照排在整机之前：它是「分配是否合理」唯一站得住的判据。
         // 只列可达层：目标里出现一个拿不到的层，读的人会去追那个缺口
+        if self.thin && self.managed_free.is_some() {
+            // 样本太薄：把数字藏起来，只交代「为什么不判」。否则 43%/57%
+            // 这种二元值会被当成结论，读者再去追一个并不存在的偏空
+            s.push_str(&format!(
+                " ｜ 样本不足（采样 {}，自由 {}）：本窗口不判，目标/自由仅列形状",
+                self.managed_n, self.free_n
+            ));
+            if let (Some(free), Some(target)) = (self.managed_free, Some(self.want_reach)) {
+                s.push_str(&format!(
+                    " ｜ 目标(可达) {} → 自由 {}",
+                    tiers(target, self.reach),
+                    tiers(free, self.reach)
+                ));
+            }
+        } else {
         match (self.managed_free, self.fit_free) {
             (Some(free), Some(fit)) => {
                 s.push_str(&format!(
@@ -150,6 +171,7 @@ impl ShadowPlan {
             }
             _ => {}
         }
+        }
         let Some(got) = self.got else {
             s.push_str(" ｜ 暂无整机对照");
             return s;
@@ -159,7 +181,9 @@ impl ShadowPlan {
             tiers(got, [true, true, true]),
             self.source,
         ));
-        if let Some(i) = self.starved {
+        // 薄样本连偏空也不报：一条线程落在 e 核就是 43–57 个点，
+        // 那不是失衡，是样本数不够
+        if let Some(i) = self.starved.filter(|_| !self.thin) {
             // 「空」容易被读成没有线程，这里说清是「比该承担的少」
             let gap = self.gap_free.map_or(self.gap[i], |g| g[i]);
             s.push_str(&format!(
@@ -207,6 +231,13 @@ fn tiers(v: [f64; 3], show: [bool; 3]) -> String {
         segs.join(" ")
     }
 }
+
+/// 判匹配率的最小样本：少于此数，几条线程的落点就能把百分比推满，
+/// 43%/57% 这种读数只是「一条线程落在哪」的算术结果
+const MIN_JUDGE_THREADS: usize = 10;
+/// 自由线程的最小条数。自由线程少于一掌之数时，一个线程换核就是 10 个点，
+/// 匹配率随调度抖动，不构成对分配的判断
+const MIN_FREE_THREADS: usize = 5;
 
 static SNAPSHOT: Mutex<Option<ShadowPlan>> = Mutex::new(None);
 
@@ -258,6 +289,8 @@ fn compute(
     plan.managed_n = split.n;
     plan.fixed_n = split.fixed;
     plan.managed_unknown = split.unknown;
+    plan.free_n = split.free_n;
+    plan.thin = split.n < MIN_JUDGE_THREADS || split.free_n < MIN_FREE_THREADS;
 
     // 按工作量降序，累计份额切三档。一个线程占掉六成活动量时，
     // 它自己就是「重」——这正是真机上 UnityMain 的形态
@@ -408,7 +441,10 @@ fn managed_split(
         out.n += 1;
         match targets.get(&s.tid) {
             Some(t) if sole_tier(t, topo).is_some() => out.fixed += 1,
-            _ => free[k] += w,
+            _ => {
+                out.free_n += 1;
+                free[k] += w;
+            }
         }
     }
     out.all = normalize(all);
@@ -427,6 +463,8 @@ struct ManagedSplit {
     free: Option<[f64; 3]>,
     n: usize,
     fixed: usize,
+    /// 真正参与判定的自由线程数（有运行核、目标跨层）
+    free_n: usize,
     unknown: usize,
 }
 
@@ -728,6 +766,39 @@ mod tests {
         assert!(plan.managed_free.is_none());
         assert!(plan.fit_free.is_none());
         assert!(plan.log_text().contains("无自由线程可比"));
+    }
+
+    /// 样本太薄时不给匹配结论：3 条线程的自由分布只能是 0/33/67，
+    /// 报成「匹配 43%」会被当成结论。形状照列，数字隐去
+    #[test]
+    fn thin_window_hides_match_rate() {
+        let mut topo = CpuTopology::empty();
+        for c in 0..4 {
+            topo.e_core.set(c);
+        }
+        for c in 4..7 {
+            topo.p_core.set(c);
+        }
+        let mut targets = HashMap::new();
+        let mut all = CpuSet::new();
+        for c in 0..7 {
+            all.set(c);
+        }
+        let mut samples = Vec::new();
+        for tid in 1..=3 {
+            let mut a = sample(100, 200, None);
+            a.tid = tid;
+            a.cpu = Some(tid - 1);
+            targets.insert(tid, all);
+            samples.push(a);
+        }
+        let plan = compute(&samples, &topo, None, Some([1.0, 0.0, 0.0]), &targets);
+        assert!(plan.thin, "3 条线程必须判成薄样本");
+        let text = plan.log_text();
+        assert!(text.contains("样本不足"), "{text}");
+        assert!(!text.contains("匹配 "), "薄样本不能报匹配率：{text}");
+        assert!(!text.contains("偏空"), "薄样本不能报偏空：{text}");
+        assert!(text.contains("自由"), "形状仍要列出来：{text}");
     }
 
     /// 三种量纲各自分档，不能串：软件计时下 inst 恒 0，按 M/s 判会把

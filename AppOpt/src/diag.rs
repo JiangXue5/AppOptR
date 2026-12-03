@@ -116,6 +116,9 @@ pub struct AffinityStats {
     pub shifted: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
+    /// 校验时读回空集（线程刚创建 / 正在迁组 / 已退出）。不是裁剪，
+    /// 单列以免 `subset_of` 对空集恒真把它算进裁剪
+    pub empty: u64,
     /// 回读不一致但组读不到（线程刚退出、组正在改写）。与 `ineffective`
     /// 分开：这一档不下结论，也不落退避
     pub group_unknown: u64,
@@ -189,6 +192,8 @@ struct Counters {
     rule_hit_repeat: u64,
     /// 漂移分类计数：裁剪 / 重置 / 挪簇
     kinds: [u64; 3],
+    /// 读回空集的次数，见 `Stats::empty`
+    empty: u64,
 }
 
 /// 已经解释过一次的东西。这些集合跨周期保留，用来压掉重复播报
@@ -850,6 +855,16 @@ pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) ->
 /// 校验时读回与期望不一致：记录分类与现场样本。
 /// 分类比数字有用——「实际是期望的子集」和「实际变回全核」是两种完全不同的故障
 pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
+    // 读回空集不是「被裁小」。`subset_of` 对空集恒真，不拦这一条就会被
+    // 归进 Clip，还会配一句「内核没有理由自己收窄」——空掩码通常出现在线程
+    // 刚 fork、正被 attach 到 cpuset 组、或正在退出的过渡态，内核并没收窄
+    if actual.count() == 0 {
+        if let Some(s) = sink().as_mut() {
+            s.stats.empty += 1;
+            s.counters.empty += 1;
+        }
+        return;
+    }
     let kind = if actual.subset_of(expect) {
         DriftKind::Clip
     } else if expect.subset_of(actual) {
@@ -1614,6 +1629,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     let unreach = std::mem::take(&mut s.counters.unreachable);
     let unreach_sample = s.samples.unreachable.take();
     let kinds = std::mem::take(&mut s.counters.kinds);
+    let empties = std::mem::take(&mut s.counters.empty);
     let combo = std::mem::take(&mut s.samples.combo);
     let reset_hits = std::mem::take(&mut s.samples.reset_hits);
     let caps = std::mem::take(&mut s.counters.cap);
@@ -1778,6 +1794,16 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         }
         tag("周期", &format!("改写明细 {}", segs.join(" ｜ ")));
     }
+    if empties > 0 {
+        // 空掩码是过渡态，不是裁剪：写清三种成因，否则用户会去查组配置
+        tag(
+            "周期",
+            &format!(
+                "读回空集 {}（线程刚创建 / 正在迁组 / 已退出，非裁剪；不计入退避）",
+                empties
+            ),
+        );
+    }
     if caps > 0 {
         // 组上限是系统组的稳态，不是失败：给组名、次数、天花板，一句结论。
         // 结论必须跟着组名走——`/foreground` 的 0-5 里还有中核，「系统有意
@@ -1827,14 +1853,20 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             ),
         );
         for d in ineff {
+            // 被裁剪必须给可核对的现场：只打 cpuset 路径，读者无法分清
+            // 「组本身只有 0-3」「组是 0-7 但被别人写成 0-3」还是「我们上一轮
+            // 自己降档写了 0-3 而这一轮仍按旧目标校验」
+            let (gcpus, geff, _) = crate::cpuset::group_evidence(&d.cpuset);
             tag(
                 "裁剪",
                 &format!(
-                    "{} 期望 {} 实际 {} cpuset={}",
+                    "{} 期望 {} 实际 {} cpuset={}（组 cpus={} effective={}）",
                     sample_tag(&d),
                     d.expect,
                     d.actual,
-                    d.cpuset
+                    d.cpuset,
+                    gcpus.unwrap_or_else(|| "读不到".to_string()),
+                    geff.unwrap_or_else(|| "读不到".to_string())
                 ),
             );
         }
@@ -2560,6 +2592,7 @@ mod tests {
                 group_eff: None,
                 blocked: false,
                 source: crate::policy::PolicySource::UserRule,
+                            cap_hint: None,
             },
         );
         let mut s = JankSampler::new();

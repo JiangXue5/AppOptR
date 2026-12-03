@@ -1065,6 +1065,7 @@ mod tests {
             group_eff: None,
             blocked: false,
             source: crate::policy::PolicySource::UserRule,
+            cap_hint: None,
         }
     }
 

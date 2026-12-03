@@ -37,6 +37,52 @@ const APP_CACHE_CAP: usize = 64;
 
 static APP_CACHE: Mutex<Option<HashMap<i32, (Instant, bool)>>> = Mutex::new(None);
 
+/// 前后台判定要保持多久才允许翻转。
+///
+/// 系统桶的 `cpus` 与 stune 组在息屏/亮屏、抬腕、AOD 之间会连着抖几秒：
+/// 真机日志里 24 次息屏紧跟着 24 次点亮，其中 8 次间隔不到 30 秒。每抖一次
+/// 就整批线程在 0-3 与 0-6 之间搬一遍，写入量成百上千，绑核结果却什么都没变。
+/// 让「后台」这个结论站住 8 秒再翻，短抖动就被整段吃掉
+const FLIP_HOLD: Duration = Duration::from_secs(8);
+
+/// pid → (已确认的稳定状态, 与它不一致的原始值首次出现的时刻)。
+/// 第一个字段才是对外的结论，第二个字段只在翻转窗口里有意义
+static APP_STABLE: Mutex<Option<HashMap<i32, (bool, Option<Instant>)>>> = Mutex::new(None);
+
+/// 原始判定加滞回：与已确认状态不一致的读数必须连续出现 `FLIP_HOLD`，
+/// 才允许翻转。首次见到的进程直接以原始值为准，不额外等 8 秒
+fn with_hysteresis(pid: i32, raw: bool, now: Instant) -> bool {
+    let mut guard = lock_ignore_poison(&APP_STABLE);
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() >= APP_CACHE_CAP {
+        map.retain(|_, (_, since)| since.is_some_and(|t| now.saturating_duration_since(t) < FLIP_HOLD));
+    }
+    match map.get_mut(&pid) {
+        None => {
+            map.insert(pid, (raw, None));
+            raw
+        }
+        Some((stable, pending)) => {
+            if *stable == raw {
+                *pending = None;
+                return *stable;
+            }
+            match pending {
+                Some(at) if now.saturating_duration_since(*at) >= FLIP_HOLD => {
+                    *stable = raw;
+                    *pending = None;
+                    raw
+                }
+                Some(_) => *stable,
+                None => {
+                    *pending = Some(now);
+                    *stable
+                }
+            }
+        }
+    }
+}
+
 /// 读 `oom_score_adj`。读不到返回 `None`，调用方按「不知道」处理，不猜
 pub fn oom_score_adj(tid: i32) -> Option<i32> {
     fs::read_to_string(format!("/proc/{tid}/oom_score_adj"))
@@ -61,7 +107,7 @@ pub fn app_background(pid: i32) -> Option<bool> {
             return Some(bg);
         }
     }
-    let bg = probe_background(pid)?;
+    let bg = with_hysteresis(pid, probe_background(pid)?, now);
     let mut guard = lock_ignore_poison(&APP_CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= APP_CACHE_CAP {
@@ -175,6 +221,23 @@ mod tests {
     fn floor_is_none_when_degraded() {
         let t = topo(&[0, 1, 2, 3], &[0, 1, 2, 3], &[0, 1, 2, 3], true);
         assert_eq!(floor_of(&t), None);
+    }
+
+    /// 短抖动要被吃掉：3 秒的「后台」读数不能翻转，8 秒后必须翻转；
+    /// 回到前台同理。息屏/抬腕抖动是 0-3↔0-6 反复搬运的主要来源
+    #[test]
+    fn background_flip_needs_hold() {
+        let t0 = Instant::now();
+        assert!(!with_hysteresis(7701, false, t0), "首次见到直接以原始值为准");
+        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(1)), "1 秒不够");
+        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(3)), "3 秒不够");
+        // 中途回到前台：待定计时清零，不能累计
+        assert!(!with_hysteresis(7701, false, t0 + Duration::from_secs(4)));
+        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(8)), "重新计时");
+        assert!(with_hysteresis(7701, true, t0 + Duration::from_secs(17)));
+        // 翻转后同样要站住 8 秒才能回前台
+        assert!(with_hysteresis(7701, false, t0 + Duration::from_secs(18)));
+        assert!(!with_hysteresis(7701, false, t0 + Duration::from_secs(26)));
     }
 
     #[test]
