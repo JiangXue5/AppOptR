@@ -632,15 +632,48 @@ pub fn apply_and_verify(
     };
     let readback = classify_readback(cpus, &actual);
     if readback == Readback::Trimmed {
-        // 合法裁剪也要留现场：同一个线程反复被裁，说明目标本来就不在
-        // 可达集合里，用户需要看到「要 4-7、实际 4-5」
-        diag::note_ineffective(tid, comm, cpus, &actual);
+        // 事件路径（降档翻转、规则变更）过去在这里直接记「被裁剪」，
+        // 而周期同步路径同样的物理事件记「组上限」——两条路径口径不一致，
+        // 面板上就留下一条永远解释不清的「被裁剪 1」
+        handle_trimmed(tid, comm, cpus, &actual, false);
     }
     ApplyReport {
         outcome,
         wrote,
         readback: Some(readback),
         actual: Some(actual),
+    }
+}
+
+/// 写成功、但回读是目标的真子集时的统一处理。
+///
+/// 两条路径（周期同步的回读、事件写入后的 verify）过去各写一套，同一种
+/// 物理事件被记成「组上限」或「被裁剪」，面板上于是长期挂一条无法解释的
+/// 「被裁剪 1」。这里统一：
+///
+/// - 回读正好是所在组上限：不是失败，记「组上限」，下一轮按新组规划；
+/// - 组允许完整目标、回读却是子集：内核没有裁，是上一轮写窄的残留
+///   （或别人写的）。当场按目标重写一次，成功记「已写宽」；
+/// - 重写失败或读不到组：才落退避与「被裁剪」。
+fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backoff: bool) {
+    match diag::note_group_cap(tid, comm, want, after) {
+        // 组上限：内核按组求交，再写也不会变，不记故障
+        diag::CapVerdict::Cap(_) => {}
+        diag::CapVerdict::Unknown => {}
+        diag::CapVerdict::NotCap => {
+            // 组允许完整目标 → 不是组裁的，重写一次就能恢复
+            if after.subset_of(want)
+                && want.set_affinity(tid).is_ok()
+                && CpuSet::get_affinity(tid).is_some_and(|now| now == *want)
+            {
+                diag::note_rewiden(tid, comm, want, after);
+                return;
+            }
+            if may_backoff {
+                stuck_mark(tid, want);
+            }
+            diag::note_ineffective(tid, comm, want, after);
+        }
     }
 }
 
@@ -679,6 +712,9 @@ pub fn affinity_apply(
     // 但「掩码对」不等于「接管成功」：线程可能仍在 top-app，系统下一次状态
     // 变化就会把亲和性收敛回组允许集合。verify_group 为真时补一次组归属
     let mut mask_same = false;
+    // 写前读到与目标不一致：本次若写宽成功，就把它记成「其中已写宽」，
+    // 否则「写前不一致 N」会与同一行的「一致 N」自相矛盾
+    let mut pre_drift = false;
     if let Some(curr) = curr_now.as_ref() {
         if *curr == *cpus {
             if !verify_group {
@@ -689,6 +725,7 @@ pub fn affinity_apply(
         } else if reason == ApplyReason::Sync {
             // 只有真的不一致才叫漂移：补组时掩码本来是对的，
             // 记成漂移会让人以为系统在改写
+            pre_drift = true;
             diag::note_drift(tid, comm, cpus, curr);
         }
     }
@@ -744,23 +781,13 @@ pub fn affinity_apply(
                 && let Some(after) = CpuSet::get_affinity(tid)
             {
                 match classify_readback(cpus, &after) {
-                    Readback::Exact => {}
-                    Readback::Trimmed => {
-                        // 回读正好是「目标 ∩ 所在组上限」时，这不是「写了也
-                        // 白写」：系统刚把这批线程放进一个更窄的组（切后台、
-                        // 厂商改桶），下一轮按新组规划就能对齐。落 30 秒退避
-                        // 会让它在半分钟里彻底脱离策略
-                        //
-                        // 组读不到时同样不退避，但也不记成裁剪：那可能是线程
-                        // 刚退出，也可能是组正在被改写。记进「组未知」，下一
-                        // 轮照常校验——用错误的结论换来静默，比多写一次更贵
-                        match diag::note_group_cap(tid, comm, cpus, &after) {
-                            diag::CapVerdict::NotCap => {
-                                stuck_mark(tid, cpus);
-                                diag::note_ineffective(tid, comm, cpus, &after);
-                            }
-                            diag::CapVerdict::Cap(_) | diag::CapVerdict::Unknown => {}
+                    Readback::Exact => {
+                        if pre_drift {
+                            diag::note_widen_done();
                         }
+                    }
+                    Readback::Trimmed => {
+                        handle_trimmed(tid, comm, cpus, &after, true);
                     }
                     Readback::Stray => diag::note_ineffective(tid, comm, cpus, &after),
                 }

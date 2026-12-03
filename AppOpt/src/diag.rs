@@ -173,6 +173,15 @@ struct Counters {
     sysgroup: u64,
     unreachable: u64,
     ineffective: u64,
+    /// 写前读到子集、本轮已经写宽成功的次数。它是「写前不一致」的其中：
+    /// 只报前者会让读者以为这一分钟有 N 条没绑上，其实大部分当场就补了
+    widen: u64,
+    /// 组允许完整目标、回读却是子集（上一轮写窄的残留或外部写入）：
+    /// 本轮按目标重写成功。内核没有裁，记进「被裁剪」会误导
+    rewiden: u64,
+    /// 系统改桶 `cpus` 后把组内线程设成新集合的次数。与「外部改写」分开：
+    /// 前者下一轮写回就恢复，后者才要查写入方
+    bucket_reset: u64,
     stuck: u64,
     /// EINVAL 后按组重算并写成功的次数。单列：它不是失败，也不该混进
     /// 「改写」（那是外部动的手），混了就看不出「规划过期」这件事发生过
@@ -240,10 +249,13 @@ struct Seen {
 /// 计数与样本分开存：计数回答「几次」，样本回答「哪种、谁」
 #[derive(Default)]
 struct Samples {
-    /// 「期望→实际」组合的精确计数：(是否超集, "a→b") → 次数。
-    /// 不能用样例去凑：真机上 7 次改写只留了 4 条样例，明细写成
-    /// 「多核写入 7（4-6→4-7 ×4）」，另外 3 次凭空消失
-    combo: HashMap<(bool, String), u32>,
+    /// 「期望→实际」组合的精确计数：(种类, "a→b") → 次数。
+    /// 种类 0 子集 / 1 超集 / 2 互不包含，与 `DriftKind` 对齐——只用
+    /// 「是否超集」二分时，挪簇会被算进子集那张表，明细之和就比表头多
+    combo: HashMap<(u8, String), u32>,
+    /// 被系统改桶 `cpus` 后重设的次数（超集的一种）。与「外部改写」
+    /// 分开：前者是内核行为，写回一次就恢复，不该算成故障
+    bucket_combo: HashMap<(u8, String), u32>,
     /// 同一线程本周期被反复改写：tid → 汇总（含改名前的 comm）
     reset_hits: HashMap<i32, RewriteHit>,
     /// 被系统改动最多的线程名，只给前三个，不带 tid
@@ -852,6 +864,53 @@ pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) ->
     }
 }
 
+/// 线程当前所在组的 cpus 是否正好等于回读。用来区分「内核按桶重设」
+/// 与「外部组件写宽」：前者下一轮写回即恢复，后者要查写入方
+fn group_is_ceiling(tid: i32, actual: &CpuSet) -> bool {
+    let Some(path) = crate::cpuset::thread_cgroup(tid) else {
+        return false;
+    };
+    let Some(eff) = crate::cpuset::group_effective(&path) else {
+        return false;
+    };
+    let set = crate::cpuset::parse_cpu_ranges(&eff, None);
+    set.count() > 0 && set == *actual
+}
+
+/// 写前读到子集、本轮写宽成功。只加「其中已写宽」这一个数，不改分类：
+/// `kinds[0]` 仍然是「写前不一致」的总数，两个数并排才读得出「大部分自愈」
+pub fn note_widen_done() {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.counters.widen += 1;
+}
+
+/// 组允许完整目标，回读却是子集：那是上一轮写窄的残留（或别人写的），
+/// 本轮已按目标重写成功。单列一档，避免把「我们自己留下的旧值」算成故障
+pub fn note_rewiden(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.counters.rewiden += 1;
+    s.counters.widen += 1;
+    let key = format!("{}>{}", tid, want.to_range_string());
+    if !s.seen.retarget.insert(key) {
+        return;
+    }
+    let name = if comm.is_empty() {
+        format!("tid {}", tid)
+    } else {
+        format!("{}({})", comm, tid)
+    };
+    let line = format!(
+        "{} 读到 {} → 已写宽到 {}（组允许完整目标，旧值是上一轮写窄留下的）",
+        name,
+        before.to_range_string(),
+        want.to_range_string()
+    );
+    tag("写宽", &line);
+    push_event(s, line);
+}
+
 /// 校验时读回与期望不一致：记录分类与现场样本。
 /// 分类比数字有用——「实际是期望的子集」和「实际变回全核」是两种完全不同的故障
 pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
@@ -882,6 +941,10 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     } else {
         None
     };
+    // 超集还有个常见来源：系统改桶 `cpus` 后，内核把组内线程的掩码直接
+    // 设成新集合。此时「实际 == 组 cpus」是内核行为，不是外部组件在抢，
+    // 下一轮写回就恢复——单列一档，否则 114 次「重置」会被读成绑定被冲掉
+    let bucket_reset = kind == DriftKind::Reset && group_is_ceiling(tid, actual);
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     if unreachable {
@@ -899,6 +962,14 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     }
     if let Some(path) = capped {
         count_cap(s, comm, &path);
+        return;
+    }
+    if bucket_reset {
+        s.counters.bucket_reset += 1;
+        *s.samples
+            .bucket_combo
+            .entry((1u8, format!("{}→{}", expect.to_range_string(), actual.to_range_string())))
+            .or_insert(0) += 1;
         return;
     }
     match kind {
@@ -932,7 +1003,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     let key = format!("{}→{}", sample.expect, sample.actual);
     *s.samples
         .combo
-        .entry((kind == DriftKind::Reset, key))
+        .entry((kind as u8, key))
         .or_insert(0) += 1;
     // 裁剪的第一条现场必须回答「少的那几个核去哪了」。这台设备的 cpuset 连
     // effective_cpus 都没导出、父链交集又是全集，唯一能解释的实际是内核把
@@ -1143,10 +1214,10 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
                 hit.to_range_string()
             ),
             None => format!(
-                "期望 {} 实际 {}（校验时读回，本轮尚未写入）；{} 里的核都在线，{}({}，{}) \
-                 也包含它们，内核没有理由自己收窄——要么 cpu_active 还没跟上（收核/热插拔的\
-                 瞬间，下一轮会恢复），要么是别的组件在给这条线程写亲和性（厂商 boost/HAL）。\
-                 同一线程反复出现就按「改写」查写入方，改规则没有用",
+                "期望 {} 实际 {}（校验时读回）；{} 里的核都在线，{}({}，{}) 也包含它们，\
+                 所以不是组裁的。最常见的是上一轮在更窄的组里写过、掩码留成了子集\
+                 （残留窄掩码）——本进程会按目标写宽；若同一线程反复出现，再按「改写」\
+                 查外部写入方（厂商 boost/HAL）",
                 expect, actual, expect, gpath, cpus_note, eff_note
             ),
         }
@@ -1639,6 +1710,10 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         .collect();
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
+    let widen = std::mem::take(&mut s.counters.widen);
+    let rewiden = std::mem::take(&mut s.counters.rewiden);
+    let bucket_reset = std::mem::take(&mut s.counters.bucket_reset);
+    let bucket_combo = std::mem::take(&mut s.samples.bucket_combo);
     let unknown_n = std::mem::take(&mut s.counters.group_unknown);
     let unknown_sample = s.samples.group_unknown.take();
     let stuck = std::mem::take(&mut s.counters.stuck);
@@ -1779,20 +1854,50 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             segs.push(format!(
                 "多核写入 {}（{}）",
                 kinds[1],
-                combo_list(&combo, true)
+                combo_list(&combo, 1)
             ));
         }
         if kinds[0] > 0 {
+            // 这 212 次里绝大多数是「写入前读到旧值」，随后就写宽了：
+            // 只报总数会与同一行的「一致 N」自相矛盾，把已写宽的部分
+            // 放在括号里，读者一眼能对上
+            let healed = if widen > 0 {
+                format!("，其中已写宽 {}", widen)
+            } else {
+                String::new()
+            };
             segs.push(format!(
-                "被裁小 {}（{}）",
+                "写前不一致 {}（{}{}）",
                 kinds[0],
-                combo_list(&combo, false)
+                combo_list(&combo, 0),
+                healed
             ));
         }
         if kinds[2] > 0 {
             segs.push(format!("挪簇 {}", kinds[2]));
         }
         tag("周期", &format!("改写明细 {}", segs.join(" ｜ ")));
+    }
+    if bucket_reset > 0 {
+        tag(
+            "周期",
+            &format!(
+                "桶重设 {}（{}）：系统改桶 cpus 后把组内线程设成新集合，下一轮按目标写回；\
+                 不是外部组件抢绑定",
+                bucket_reset,
+                combo_list(&bucket_combo, 1)
+            ),
+        );
+    }
+    if rewiden > 0 {
+        tag(
+            "周期",
+            &format!(
+                "残留窄掩码 {} 次：组允许完整目标、回读却是子集（上一轮写窄的旧值），\
+                 已按目标写宽——不是被裁剪",
+                rewiden
+            ),
+        );
     }
     if empties > 0 {
         // 空掩码是过渡态，不是裁剪：写清三种成因，否则用户会去查组配置
@@ -1844,12 +1949,18 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         }
     }
     if ineff_n > 0 {
+        // 退避只在真的落了 STUCK 时才有：`stuck` 为 0 却写「按 30/120/300 秒
+        // 退避」，读者会以为线程被搁置半分钟，实际下一轮就重算
+        let how = if stuck > 0 {
+            format!("按 30/120/300 秒退避，本轮跳过 {} 次", stuck)
+        } else {
+            "未落退避，下一轮按所在组重新规划".to_string()
+        };
         tag(
             "裁剪",
             &format!(
-                "{} 个线程写入返回成功但回读仍不一致（组把它裁掉），按 30/120/300 秒退避，本轮跳过 {} 次",
-                ineff_n,
-                stuck
+                "{} 个线程写入返回成功但回读仍不一致（不是组的上限），{}",
+                ineff_n, how
             ),
         );
         for d in ineff {

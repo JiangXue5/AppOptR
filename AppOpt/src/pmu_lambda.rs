@@ -567,10 +567,18 @@ impl Lambda {
     /// 分配占比与容量的最大相对误差。收敛判定、日志与面板共用这一个式子，
     /// 小样本冻结时也要靠它展示「此刻偏了多少」，所以单独抽出来
     fn rel_err(&self, s: &[f64]) -> f64 {
-        self.tiers.iter().zip(s).fold(0.0f64, |acc, (t, &v)| {
-            let cap = t.rho.max(FLOAT_EPS);
-            acc.max((v - cap).abs() / cap)
-        })
+        // 不可达层（rho=0）不参与：它的分母只能是 FLOAT_EPS，hp 上
+        // 5.4e-4 的占用会被放大成 5.4e8（5.36×10¹⁰%），误差永远高于
+        // 采纳线，λ 学到的值一次也采纳不了。容量已经是 0 的层，
+        // 讨论「偏了多少」没有意义
+        self.tiers
+            .iter()
+            .zip(s)
+            .filter(|(t, _)| t.rho > 0.0)
+            .fold(0.0f64, |acc, (t, &v)| {
+                let cap = t.rho;
+                acc.max((v - cap).abs() / cap)
+            })
     }
 
     /// 迭代一次 λ。上游原式 `λ = max(0, λ + γ·η·(s-rho))` 线性无界，这里在
@@ -585,6 +593,10 @@ impl Lambda {
         let gamma = self.gamma;
         for (r, &sv) in s.iter().enumerate().take(self.m()) {
             let cap = self.capacity(r);
+            // 不可达层没有容量，推它只会让 λ 空转
+            if cap <= 0.0 {
+                continue;
+            }
             let raw = sv - cap;
             let rel = raw.abs() / cap.max(FLOAT_EPS);
             if rel <= ERR_DEAD {
@@ -1184,6 +1196,25 @@ mod tests {
             (s2[0] - 0.724).abs() < 1e-9,
             "第二窗起按 SHARE_EMA 吸收：{s2:?}"
         );
+    }
+
+    /// 不可达层（rho=0）不能参与相对误差：真机上 hp 只要有一点点占用，
+    /// 分母 1e-12 就会把误差放大到 5.4×10⁸（5.36×10¹⁰%），λ 永远「未收敛」、
+    /// 一次也采纳不了。容量为 0 的层讨论「偏了多少」没有意义
+    #[test]
+    fn unreachable_tier_does_not_inflate_error() {
+        let lm = solver(vec![
+            tier(&[0, 1], 256.0, 0.57),
+            tier(&[2, 3], 256.0, 0.43),
+            tier(&[7], 256.0, 0.0),
+        ]);
+        // hp 上有微量占用（系统把桶放开到 0-7 时）
+        let s = vec![0.5, 0.4995, 0.0005];
+        let err = lm.rel_err(&s);
+        assert!(err < 0.2, "不可达层不应放大误差，实得 {err}");
+        // 可达层的偏差仍然要报出来
+        let s2 = vec![0.2, 0.8, 0.0];
+        assert!(lm.rel_err(&s2) > 0.8, "可达层偏差不能被漏掉");
     }
 
     /// 真机上的交替模式：两个窗口轮流占满不同簇，瞬时误差 +80%/-80% 翻转。

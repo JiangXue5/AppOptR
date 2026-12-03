@@ -123,15 +123,17 @@ pub(crate) fn sample_tag(d: &Drift) -> String {
 }
 
 /// 本周期「期望→实际」组合，按次数排序后给前三种。
-/// `resets` 为真取超集（被外部改大），否则取子集（被裁小）。
+/// `kind` 与 `DriftKind` 一一对应：0 子集（被裁小）、1 超集（被改大）、
+/// 2 互不包含（挪簇）。
 ///
-/// 计数在采集层逐次累加，不依赖样例数组：真机上 7 次改写只留了 4 条样例，
-/// 明细写成「7（4-6→4-7 ×4）」，另外 3 次凭空消失，读者最先怀疑统计本身。
-/// 种类多于三种时把剩下的合并成「另 N 种 ×M」，保证列出的次数之和 = 总数
-pub(crate) fn combo_list(combo: &HashMap<(bool, String), u32>, resets: bool) -> String {
+/// 过去这里只用「是否超集」二分，`Shifted` 被划进「子集」那一侧，于是
+/// 「被裁小 16（0-6→2-3 ×8、0-6→0-3 ×6、0-6→4-6 ×2，另 1 种 ×2）」
+/// 的明细之和比表头多 2——那 2 次其实是挪簇，已经单独记在「挪簇 2」里。
+/// 按三种分开，明细之和才等于表头。
+pub(crate) fn combo_list(combo: &HashMap<(u8, String), u32>, kind: u8) -> String {
     let mut v: Vec<(&String, u32)> = combo
         .iter()
-        .filter(|((is_reset, _), _)| *is_reset == resets)
+        .filter(|((k, _), _)| *k == kind)
         .map(|((_, k), n)| (k, *n))
         .collect();
     if v.is_empty() {
@@ -344,29 +346,29 @@ mod tests {
 
     #[test]
     fn combo_totals_add_up_to_the_kind_count() {
-        let mut m: HashMap<(bool, String), u32> = HashMap::new();
+        let mut m: HashMap<(u8, String), u32> = HashMap::new();
         for (k, n) in [("4-6→4-7", 4), ("4-6→0-7", 2), ("7→4-7", 1)] {
-            *m.entry((true, k.to_string())).or_insert(0) += n;
+            *m.entry((1, k.to_string())).or_insert(0) += n;
         }
-        let line = combo_list(&m, true);
+        let line = combo_list(&m, 1);
         assert!(line.contains("4-6→4-7 ×4"), "{}", line);
         assert!(line.contains("4-6→0-7 ×2"), "{}", line);
         assert!(line.contains("7→4-7 ×1"), "{}", line);
 
         // 种类超过上限时合并成「另 N 种 ×M」，不能丢
         for i in 0..4 {
-            *m.entry((true, format!("1-{}→0-7", i))).or_insert(0) += 1;
+            *m.entry((1, format!("1-{}→0-7", i))).or_insert(0) += 1;
         }
         assert!(
-            combo_list(&m, true).contains("另 4 种 ×4"),
+            combo_list(&m, 1).contains("另 4 种 ×4"),
             "{}",
-            combo_list(&m, true)
+            combo_list(&m, 1)
         );
 
         // 子集（被裁小）不能混进超集（被改大）的明细
-        *m.entry((false, "1-7→0-3".to_string())).or_insert(0) += 5;
-        assert!(combo_list(&m, true).contains("4-6→4-7 ×4"));
-        let clip = combo_list(&m, false);
+        *m.entry((0, "1-7→0-3".to_string())).or_insert(0) += 5;
+        assert!(combo_list(&m, 1).contains("4-6→4-7 ×4"));
+        let clip = combo_list(&m, 0);
         assert!(clip.contains("1-7→0-3 ×5"), "{}", clip);
         assert!(!clip.contains("4-6→4-7"), "{}", clip);
     }
