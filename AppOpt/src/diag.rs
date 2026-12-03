@@ -71,7 +71,9 @@ pub fn uptime() -> f64 {
 /// 的绑定错误」，不必逐行读叙述。标签集合是封闭的：
 /// `启动 环境 配置 规则 策略 组件 就绪`（启动块）+ `改写 裁剪 跳过 失败 周期 事件 警告`（运行块）
 pub fn tag(tag: &str, line: &str) {
-    eprintln!("[+{:.1}s] {} {}", uptime(), tag, line);
+    // 薄封装：147 处调用点一行不改就拿到级别能力；格式仍是
+    // `[+Xs] INF <两字标签> <正文>`，老 grep 全部继续命中
+    crate::log::emit(crate::log::Level::Info, tag, line)
 }
 
 /// 组件级信息行（eBPF / Web / RT / inotify）。做成宏是为了不重新排格式串的
@@ -1725,7 +1727,6 @@ fn push_event(s: &mut Sink, line: String) {
 /// ```
 ///
 /// 单个日志文件的上限。与 `module/daemon.sh` 的 `LOG_MAX_KB` 保持一致
-const LOG_MAX_BYTES: u64 = 1024 * 1024;
 
 /// 运行期轮转。`daemon.sh` 只在启动时查一次大小，模块连续跑几小时就能
 /// 把日志写到几十 MB——`/data` 是用户分区，占满的后果比丢日志严重得多。
@@ -1733,52 +1734,11 @@ const LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// 认「fd 2 现在指向哪个文件」而不是读某个固定路径：`mv` 之后旧路径已经
 /// 指向新 inode，用路径判断会在并发 rename 时轮转错文件（比如把用户刚
 /// 导出的日志改名）
-fn rotate_log() {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::unix::io::AsRawFd;
-
-    let Ok(target) = fs::read_link("/proc/self/fd/2") else {
-        return;
-    };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(libc::STDERR_FILENO, &mut st) } != 0 {
-        return;
-    }
-    // 终端、管道、/dev/null：没有「大小」这回事
-    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
-        return;
-    }
-    // 路径此刻必须仍指向 fd 2 那个文件，否则说明已经被别人改名/替换过
-    let Ok(md) = fs::metadata(&target) else { return };
-    if md.ino() != st.st_ino || (st.st_size as u64) <= LOG_MAX_BYTES {
-        return;
-    }
-    let old = target.with_extension("log.1");
-    if fs::rename(&target, &old).is_err() {
-        return;
-    }
-    let Ok(f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&target)
-    else {
-        // 新文件建不出来：把旧的改回去，宁可继续写大文件也别断日志
-        let _ = fs::rename(&old, &target);
-        return;
-    };
-    // 换掉 fd 2。fd 1 仍指向旧文件，但运行期只有 eprintln 在写，
-    // 帮助信息那几行 println 只在启动时出现，不受影响
-    unsafe { libc::dup2(f.as_raw_fd(), libc::STDERR_FILENO) };
-    std::mem::forget(f); // 所有权已经交给 2，不能在这里关掉
-    tag("警告", &format!("日志超过 {} KB，已轮转到 {}", LOG_MAX_BYTES / 1024, old.display()));
-}
-
 /// 总账第一项永远是「此刻受管多少、一致多少」，明细跟在后面。上一版把
 /// 「近 60 秒被改了 N 次」放在最前，被真机读成「一直没绑上」，这一条
 /// 在 2.5.4~2.5.7 反复出现过三次，不能再靠措辞补救，只能靠布局
 pub fn periodic_summary(current: &SchedSnapshot) {
-    rotate_log();
+    crate::log::rotate();
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     let fails = std::mem::take(&mut s.counters.fail);

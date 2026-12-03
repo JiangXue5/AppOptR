@@ -15,6 +15,7 @@ mod diag_fmt;
 mod ebpf_mode;
 mod lifecycle;
 mod load;
+mod log;
 mod pmu;
 mod pmu_allocator;
 mod pmu_lambda;

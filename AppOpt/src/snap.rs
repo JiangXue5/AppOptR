@@ -30,6 +30,7 @@ const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Clone, Default, Debug)]
 pub struct GroupSnap {
     /// 组路径，如 `/background`
+    #[allow(dead_code)] // 证据行不贴路径（面板截断），保留给调试打印
     pub path: String,
     /// 取样时的轮次
     pub tick: u64,
@@ -204,6 +205,7 @@ pub fn of(path: &str) -> GroupSnap {
 }
 
 /// 读盘次数（单测用）
+#[allow(dead_code)] // /api/diag 读数统计在 C6 接
 pub fn reads() -> u64 {
     READS.load(Ordering::Relaxed)
 }

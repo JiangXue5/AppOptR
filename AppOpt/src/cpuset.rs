@@ -445,10 +445,12 @@ pub fn isolated_cpus() -> Option<CpuSet> {
 /// 生效集合的短时缓存。校验一轮要遍历几百个线程，同一组会被反复求交
 /// （`/foreground` 上 172 个线程就是 344 次 open + 按父链求交）。
 /// 组配置以秒级稳定，5 秒缓存既跟得上真实变更，也不会把这份开销摊到每个线程
+#[allow(dead_code)] // 规划已改吃快照；缓存仍供 /api/diag 命中率统计与手动排查
 const EFF_TTL: Duration = Duration::from_secs(5);
 /// 硬容量上限。TTL 只保证「旧的不被读」，不保证表不会长：
 /// 短时间内遍历到大量不同组路径时，过期项还没被清掉就会继续插入。
 /// Android 的 cpuset 目录数量有限，128 条足够覆盖，超了就淘汰最早的一条
+#[allow(dead_code)]
 const EFF_CACHE_CAP: usize = 128;
 /// 组路径 → (读取时刻, 生效集合)。`None` 表示读不到，同样缓存：
 /// 读不到时按父链求交会连撞几次失败，没必要每个线程重来一遍
@@ -481,6 +483,7 @@ pub fn eff_cache_stat() -> EffCacheStat {
 /// 插入前的容量整理：先清过期，仍然满就淘汰最早写入的一条。
 /// 这里不引入 LRU：缓存只有一百多条，线性扫一遍比维护链表便宜，
 /// 也不会因为顺序字段写错而误淘汰刚写进去的热点
+#[allow(dead_code)]
 fn eff_make_room(m: &mut EffCache, now: Instant) {
     if m.len() < EFF_CACHE_CAP {
         return;
@@ -512,6 +515,7 @@ fn eff_make_room(m: &mut EffCache, now: Instant) {
 ///
 /// 每次都真读，但把结果写回缓存：同一轮里同组的其余线程仍然命中，
 /// open 次数与原来同阶（每组每轮一次，而不是每线程一次）
+#[allow(dead_code)]
 pub fn group_effective_fresh(path: &str) -> Option<String> {
     let now = Instant::now();
     EFF_MISS.fetch_add(1, Ordering::Relaxed);
@@ -524,6 +528,7 @@ pub fn group_effective_fresh(path: &str) -> Option<String> {
     v
 }
 
+#[allow(dead_code)]
 pub fn group_effective_cached(path: &str) -> Option<String> {
     let now = Instant::now();
     if let Ok(g) = EFF_CACHE.read()

@@ -674,3 +674,54 @@ mod tests {
         assert!(empty_state_hint(Some(SyncTally::default()), true).contains("没有受管线程"));
     }
 }
+
+/// 变量一律 `key=value`，值含空格、引号或非 ASCII 时加引号并对内部引号转义。
+/// 纯函数，放在这里是为了能脱离日志出口单测
+#[allow(dead_code)] // 宏化调用点在 L2 接入
+pub fn kv(pairs: &[(&str, String)]) -> String {
+    let mut out = String::new();
+    for (k, v) in pairs {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(k);
+        out.push('=');
+        let need = v.is_empty()
+            || v.chars().any(|c| c.is_whitespace() || c == '"' || !c.is_ascii());
+        if need {
+            out.push('"');
+            for c in v.chars() {
+                if c == '"' {
+                    out.push_str("\\\"");
+                } else {
+                    out.push(c);
+                }
+            }
+            out.push('"');
+        } else {
+            out.push_str(v);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod kv_tests {
+    use super::kv;
+
+    /// 值里的空格/引号必须转义，否则一行会被切成两行变量
+    #[test]
+    fn kv_escapes() {
+        let s = kv(&[
+            ("tid", "13019".to_string()),
+            ("comm", "DartWorker".to_string()),
+            ("group", "/background".to_string()),
+            ("note", "a b".to_string()),
+            ("q", "say \"hi\"".to_string()),
+        ]);
+        assert_eq!(
+            s,
+            "tid=13019 comm=DartWorker group=/background note=\"a b\" q=\"say \\\"hi\\\"\""
+        );
+    }
+}
