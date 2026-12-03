@@ -2058,11 +2058,20 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     }
     if unreach > 0 {
         let body = match unreach_sample {
-            Some((comm, tid, expect, cpuset)) => format!(
-                "{} 个线程的目标集合与所在组无交集（累计 {}），如 {}({}) 期望 {} 位置 {}；\
-                 内核会同时拒绝迁组与绑核，已跳过——改规则为组内集合，或切「强制绑核」把线程搬进 AppOpt 组",
-                unreach, s.stats.unreachable, comm, tid, expect, cpuset
-            ),
+            Some((comm, tid, expect, cpuset)) => {
+                // 自家组无交集改规则/切接管都无效：说清是谁的问题，
+                // 否则用户会去开一个已经开着的开关（3.3.6 真机 204 条都这么写）
+                let own = cpuset.starts_with(&crate::cpuset::base_cpuset());
+                let how = if own {
+                    "属本模块自建组与目标不一致，改规则或切接管都无效——请附日志"
+                } else {
+                    "改规则为组内集合，或切「强制绑核」把线程搬进 AppOpt 组"
+                };
+                format!(
+                    "{} 个线程的目标集合与所在组无交集（累计 {}），如 {}({}) 期望 {} 位置 {}；{}",
+                    unreach, s.stats.unreachable, comm, tid, expect, cpuset, how
+                )
+            }
             None => format!(
                 "另有 {} 个线程的目标集合与所在组无交集（累计 {}），已跳过",
                 unreach, s.stats.unreachable
@@ -2197,6 +2206,10 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         let all_bg = cap_groups
             .iter()
             .all(|(path, _)| path.contains("background") || path.contains("restricted"));
+        // 自家组的「上限」是我们自己写的 cpus，不是系统收窄：把它写成系统
+        // 行为，用户会去查省电策略而查不到任何东西（3.3.6 真机 786 次/分钟）
+        let base = crate::cpuset::base_cpuset();
+        let all_own = cap_groups.iter().all(|(path, _)| path.starts_with(&base));
         let segs: Vec<String> = cap_groups
             .iter()
             .map(|(path, n)| {
@@ -2210,7 +2223,9 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             &format!(
                 "组上限 {caps} 次（同一线程每轮各计一次）：{list}；规则集合超出该组\
                  可用集合，respect 下按交集就地绑定、不再往自有组搬——{}，不是绑定失败",
-                if all_bg {
+                if all_own {
+                    "组是本模块自建的，上限来自模块自己而不是系统——这是缺陷，请附日志"
+                } else if all_bg {
                     "系统有意把后台线程压在小核"
                 } else {
                     "系统把该组收窄了（省电/热管理），线程下一轮按新集合规划"
@@ -3091,6 +3106,7 @@ mod tests {
                 cpus: CpuSet::new(),
                 cpuset_dir: String::new(),
                 is_thread_rule: false,
+                unmatched: false,
                 comm: "RenderThread".into(),
                 applied: true,
                 group: crate::cpuset::SysGroup::Unknown,

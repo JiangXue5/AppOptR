@@ -17,6 +17,8 @@ pub struct TaskEntry {
     pub cpus: CpuSet,
     pub cpuset_dir: String,
     pub is_thread_rule: bool,
+    /// `@unmatched=all` 兜出来的线程：只写掩码，不迁组
+    pub unmatched: bool,
     /// 线程名。S7 判定角色、RT 匹配模式都要用，不再回读 /proc
     pub comm: String,
     /// 本进程是否成功把该线程写到过目标集合。为 false 时读回不一致是
@@ -142,13 +144,56 @@ fn own_dir_path(dir: &str) -> String {
     }
 }
 
-/// 组目录必须由**本轮最终目标**派生：组 `cpus` 就是这一轮要写的集合。
-/// 用规则集合派生，降档后就会出现「目标 0-3、组 4-6」→ EINVAL
-fn dir_for_target(take_group: bool, target: &CpuSet, fallback: &str) -> String {
-    if take_group && target.count() > 0 {
-        target.to_range_string()
+/// 连续包络：把集合补成 `min..max`。组的 `cpus` 用它而不是精确并集，
+/// 组名才可以是一段连续范围（`0-3,4-6` 这种目录名虽然合法，但难读、难核对）
+fn envelope(set: &CpuSet) -> CpuSet {
+    let mut env = CpuSet::new();
+    let Some(lo) = (0..crate::cpuset::CPU_SETSIZE).find(|i| set.is_set(*i)) else {
+        return env;
+    };
+    let hi = (0..crate::cpuset::CPU_SETSIZE)
+        .rev()
+        .find(|i| set.is_set(*i))
+        .unwrap_or(lo);
+    for c in lo..=hi {
+        env.set(c);
+    }
+    env
+}
+
+/// 组目录 = **包络(规则 ∪ 降档 ∪ 本轮目标)**。
+///
+/// 组是长期容器，不是一次性决策：3.3.6 拿 `target.cpus` 当目录，前后台翻转
+/// 就要把整包线程搬进搬出（真机一次翻转 200 个线程）。并上降档集合后，
+/// 降档只改掩码、回前台也只改掩码，翻转零迁移。
+/// 第三个集合是 λmod/S7 把目标推到包络外的兜底：越界时并进去，仍是一个组。
+///
+/// 返回 `(目录名, 是否因越界扩过)`，后者只用于播报。
+fn dir_for_group(
+    take_group: bool,
+    rule: &CpuSet,
+    floor: Option<&CpuSet>,
+    target: &CpuSet,
+    fallback: &str,
+) -> (String, bool) {
+    if !take_group {
+        return (fallback.to_string(), false);
+    }
+    let mut base = *rule;
+    if let Some(f) = floor {
+        base.or(f);
+    }
+    let base_env = envelope(&base);
+    let mut expanded = false;
+    if target.count() > 0 && !target.subset_of(&base_env) {
+        base.or(target);
+        expanded = true;
+    }
+    let out = envelope(&base);
+    if out.count() == 0 {
+        (fallback.to_string(), false)
     } else {
-        fallback.to_string()
+        (out.to_range_string(), expanded)
     }
 }
 
@@ -238,6 +283,34 @@ pub struct ProcCache {
     /// 周期同步轮次，只用于 Own 组短路的定期复核。由 `affinity_sync` 推进：
     /// 事件驱动路径不推进它，否则事件密集时复核周期会被压到几秒
     round: u64,
+}
+
+/// 同一线程两次迁组的最小间隔。远小于「前后台翻转」的间隔，
+/// 正常使用不会触发；只在规则热改/名单抖动时起作用
+const MIG_GAP: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 迁组限流表。放全局而不是 `ProcCache` 里：两条落地路径（事件与周期）
+/// 在不同位置持有 `&mut self`，方法调用会撞借用
+static MIG: std::sync::Mutex<Option<HashMap<i32, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// 该线程是否在 5 秒内刚迁过组。调用即记账：不论这次迁组成功与否，
+/// 都要等满 5 秒——组间迁移失败的 EINVAL 重试同样有成本
+fn mig_recent(tid: i32) -> bool {
+    let now = std::time::Instant::now();
+    let mut g = crate::lock_ignore_poison(&MIG);
+    let map = g.get_or_insert_with(HashMap::new);
+    if let Some(t) = map.get(&tid)
+        && now.duration_since(*t) < MIG_GAP
+    {
+        return true;
+    }
+    // 线程号复用会让表缓慢增长；超过上限整表清空，代价只是少限一次流
+    if map.len() > 4096 {
+        map.clear();
+    }
+    map.insert(tid, now);
+    false
 }
 
 impl ProcCache {
@@ -465,7 +538,8 @@ impl ProcCache {
         // respect 下后台组不抢归属。规则要 0-6、系统把线程压在 /background(0-3)
         // 时，交集是 0-3；把它搬进 /AppOpt/0-3 只是换个地方待着，系统下一次
         // 改组又搬回来。真机日志里这是「补写组归属 157 次/分钟」的主来源
-        let take_group = should_take_group(cfg.sysgroup_respect, group, pinned);
+        // `@unmatched=all` 的线程没有归属诉求：迁组只会和系统反复对攻
+        let take_group = should_take_group(cfg.sysgroup_respect, group, pinned) && !result.unmatched;
         // 规划读数与归因、重绑必须同源：都取本轮快照。3.3.2 里规划走 EFF_CACHE
         // 而证据走直读，两条路径落在不同瞬间，才会出现「日志自证组是 0-3，
         // 结论却说不是组的上限」
@@ -547,7 +621,29 @@ impl ProcCache {
             self.sched.remove(&tid);
         }
         // 目录跟最终目标走（plan 之后）：这是 F1 的核心
-        let dir = dir_for_target(take_group, &target.cpus, &result.cpuset_dir);
+        let (dir, expanded) = dir_for_group(
+            take_group,
+            &result.cpus,
+            floor.as_ref(),
+            &target.cpus,
+            &result.cpuset_dir,
+        );
+        if expanded {
+            crate::diag::tag(
+                "组",
+                &format!(
+                    "目标 {} 超出组包络，扩展到 {}（同一条规则共用，不会再新建目录）",
+                    target.cpus.to_range_string(),
+                    dir
+                ),
+            );
+        }
+        // 迁组限流：5 秒内只换一次组。命中时本轮整轮不写（掩码也不动），
+        // 下一轮再来——目标留在 prev 里不会丢
+        if !dir.is_empty() && dir != result.cpuset_dir && mig_recent(tid) {
+            crate::diag::tag("限流", &format!("{} 5 秒内二次迁组，本轮推迟", comm));
+            return true;
+        }
         if let Some(eff) = &target.clipped {
             crate::diag::note_group_clip(group, &result.cpus, &target.cpus, eff);
         }
@@ -585,6 +681,7 @@ impl ProcCache {
                     cpus: target.cpus,
                     cpuset_dir: dir.clone(),
                     is_thread_rule: result.is_thread_rule,
+                    unmatched: result.unmatched,
                     comm: comm.to_string(),
                     applied: false,
                     group,
@@ -642,6 +739,7 @@ impl ProcCache {
                 cpus: target.cpus,
                 cpuset_dir: dir,
                 is_thread_rule: result.is_thread_rule,
+                unmatched: result.unmatched,
                 comm: comm.to_string(),
                 applied,
                 group,
@@ -775,7 +873,7 @@ impl ProcCache {
             let migrate = can_migrate && !exempt;
             // 与 task_apply 同一条判据；pin 命中时无视 respect 的后台例外
             let pinned = cfg.pin_hit(&e.pkg, &e.comm) && !exempt_for_pin;
-            let take_group = should_take_group(cfg.sysgroup_respect, group, pinned);
+            let take_group = should_take_group(cfg.sysgroup_respect, group, pinned) && !e.unmatched;
             // Auto Assign 的观察必须跟着周期同步走。`task_apply` 在 eBPF
             // 模式下只在「新线程 / 改名 / 被外部改写」时执行，名字稳定的
             // 线程一辈子只被观察一次，`fg_secs` 不增长，60 秒门槛永远到不了——
@@ -832,7 +930,22 @@ impl ProcCache {
                 crate::arbiter::note_applied(*tid, std::time::Instant::now());
             }
             // 目录跟最终目标走：与 task_apply 同一条规则
-            let dir = dir_for_target(take_group, &target.cpus, &e.cpuset_dir);
+            let (dir, expanded) =
+                dir_for_group(take_group, &e.want, floor.as_ref(), &target.cpus, &e.cpuset_dir);
+            if !dir.is_empty() && dir != e.cpuset_dir && mig_recent(*tid) {
+                // 本轮跳过这一条：下一轮再迁，避免规则热改时整包同时换组
+                continue;
+            }
+            if expanded {
+                crate::diag::tag(
+                    "组",
+                    &format!(
+                        "目标 {} 超出组包络，扩展到 {}（同一条规则共用，不会再新建目录）",
+                        target.cpus.to_range_string(),
+                        dir
+                    ),
+                );
+            }
             e.cpuset_dir = dir.clone();
             if keep.is_none() && landings.contains_key(tid) {
                 // 落点已不可达（切后台、组收紧、规则改小）：接管作废
@@ -1026,17 +1139,51 @@ mod tests {
         assert_eq!(pin_target(&want, Some(&online)).to_range_string(), "0-6");
     }
 
-    /// F1：目录必须等于本轮最终目标。规则 binder→4-6、后台降档到 0-3 时，
-    /// 组名若还写 4-6，内核判「无交集」直接 EINVAL，且每轮重复
+    /// G1：组目录 = 包络(规则 ∪ 降档)。`4-6` 规则 + `0-3` 降档 → `0-6`，
+    /// 降档只改掩码，回前台也只改掩码，前后台翻转零迁移
     #[test]
-    fn dir_follows_final_target() {
-        let target = crate::cpuset::parse_cpu_ranges("0-3", None);
-        assert_eq!(dir_for_target(true, &target, "4-6"), "0-3");
-        // 不接管就保留原目录（豁免 / respect 后台）
-        assert_eq!(dir_for_target(false, &target, "4-6"), "4-6");
-        // 空目标不建组：空目录名等于迁到 AppOpt 基组
+    fn dir_is_envelope_of_rule_and_floor() {
+        let rule = set_of("4-6");
+        let floor = set_of("0-3");
+        let target = set_of("0-3");
+        let (dir, expanded) = dir_for_group(true, &rule, Some(&floor), &target, "4-6");
+        assert_eq!(dir, "0-6", "包络必须覆盖降档集合");
+        assert!(!expanded, "目标在包络内，不算越界");
+
+        // 不接管就保留原目录（豁免 / respect 后台 / mask）
+        let (dir, _) = dir_for_group(false, &rule, Some(&floor), &target, "4-6");
+        assert_eq!(dir, "4-6");
+
+        // 规则本身就是 0-3、没有降档：仍按规则建组
+        let (dir, _) = dir_for_group(true, &floor, None, &floor, "x");
+        assert_eq!(dir, "0-3");
+    }
+
+    /// G1：λmod/S7 把目标推到包络外时并进去，而不是新建一条「扩组」路径
+    #[test]
+    fn dir_expands_for_out_of_envelope_target() {
+        let rule = set_of("4-6");
+        let target = set_of("7");
+        let (dir, expanded) = dir_for_group(true, &rule, None, &target, "4-6");
+        assert_eq!(dir, "4-7", "越界目标要并进包络");
+        assert!(expanded, "越界必须能被播报出来");
+        // 空目标不建空组名
         let empty = crate::cpuset::parse_cpu_ranges("", None);
-        assert_eq!(dir_for_target(true, &empty, "4-6"), "4-6");
+        let (dir, _) = dir_for_group(true, &empty, None, &empty, "4-6");
+        assert_eq!(dir, "4-6");
+    }
+
+    /// G1：同一规则下，降档前后的目录必须一致——否则每次翻转都要整包迁移
+    #[test]
+    fn demote_flip_does_not_migrate() {
+        let rule = set_of("0-6");
+        let floor = set_of("0-3");
+        let down = set_of("0-3");
+        let up = set_of("0-6");
+        let (a, _) = dir_for_group(true, &rule, Some(&floor), &down, "x");
+        let (b, _) = dir_for_group(true, &rule, Some(&floor), &up, "x");
+        assert_eq!(a, b, "降档/恢复必须落在同一个组：{a} vs {b}");
+        assert_eq!(a, "0-6");
     }
 
     /// F1 对齐：`@group=mask` 承诺只写 sched_setaffinity，必须不迁组
@@ -1072,10 +1219,9 @@ mod tests {
             owned_lambda: false,
         });
         assert_eq!(target.cpus.to_range_string(), "0-3", "后台 floor 必须生效");
-        assert_eq!(
-            dir_for_target(true, &target.cpus, &rule.to_range_string()),
-            "0-3"
-        );
+        // 组仍然按「规则 ∪ 降档」建，不跟着 floor 缩成 0-3：缩了就在 4-6 里装不下
+        let (dir, _) = dir_for_group(true, &rule, Some(&floor), &target.cpus, "0-7");
+        assert_eq!(dir, "0-7");
     }
 
     #[test]
@@ -1172,6 +1318,7 @@ mod tests {
                 cpus: cur,
                 cpuset_dir: "own-test".into(),
                 is_thread_rule: false,
+                unmatched: false,
                 comm: "own-test".into(),
                 applied: true,
                 group: SysGroup::Own,
@@ -1253,6 +1400,7 @@ mod tests {
             cpus: set_of("4-6"),
             cpuset_dir: "4-6".into(),
             is_thread_rule: false,
+            unmatched: false,
             comm: "T".into(),
             applied: true,
             group: SysGroup::TopApp,
@@ -1291,6 +1439,7 @@ mod tests {
                 cpus,
                 cpuset_dir: "4-6".into(),
                 is_thread_rule: true,
+                unmatched: false,
                 comm: "RenderThread".into(),
                 applied: true,
                 group: SysGroup::Own,

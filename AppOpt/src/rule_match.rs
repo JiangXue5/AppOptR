@@ -17,6 +17,9 @@ pub struct AffinityResult<'a> {
     /// 命中的最高档里第一条规则的原 pattern，仅用于日志。
     /// 指向 `cfg.rules`，不额外分配
     pub hit_pattern: Option<&'a str>,
+    /// `@unmatched=all` 兜出来的「没规则、放开全核」。这类线程没有归属诉求，
+    /// 迁组只会和系统反复对攻，所以只写掩码
+    pub unmatched: bool,
 }
 
 /// 线程规则匹配：先取最高具体度，再在**同档内**取并集。
@@ -107,6 +110,7 @@ pub fn thread_affinity<'a>(
                 spec: MatchSpecificity::PackageFallback,
                 hits: 0,
                 hit_pattern: None,
+                unmatched: true,
             });
         }
         None
@@ -118,6 +122,7 @@ pub fn thread_affinity<'a>(
             spec,
             hits,
             hit_pattern,
+            unmatched: false,
         })
     }
 }

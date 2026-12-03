@@ -1059,6 +1059,7 @@ mod tests {
             cpus: cpus(cores),
             cpuset_dir: String::new(),
             is_thread_rule: false,
+            unmatched: false,
             comm: comm.to_string(),
             applied: true,
             group: crate::cpuset::SysGroup::Unknown,
