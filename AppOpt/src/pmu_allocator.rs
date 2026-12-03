@@ -184,7 +184,6 @@ impl ShadowPlan {
             format!("；{} 无规则可达", names.join("/"))
         }
     }
-
 }
 
 /// `e40 p60 hp0` 这种三段式，只列 `show` 为真的层。空簇（未分层）不占位，
@@ -219,11 +218,7 @@ static SNAPSHOT: Mutex<Option<ShadowPlan>> = Mutex::new(None);
 /// ② 哪些层根本没有任何线程能到达（hp 没有规则可达时，它的建议份额是
 /// 结构性缺口，算进匹配率就是把一个不可能的目标记成失败）。
 /// 只做一次 HashMap 查表，不新增任何 IO。
-pub fn update(
-    samples: &[Sample],
-    topo: &CpuTopology,
-    targets: &HashMap<i32, CpuSet>,
-) {
+pub fn update(samples: &[Sample], topo: &CpuTopology, targets: &HashMap<i32, CpuSet>) {
     // `mode == 0` 是 S7 关闭。关掉之后快照还留着最后一次的负载，
     // 拿它当「实际分布」对照会得出过期结论，宁可不比
     let s7 = lock_ignore_poison(&SCHED_SNAPSHOT)
@@ -446,10 +441,7 @@ fn sole_tier(cpus: &CpuSet, topo: &CpuTopology) -> Option<usize> {
 }
 
 /// 至少被一条线程的目标覆盖到的层
-fn reach_of(
-    targets: &HashMap<i32, CpuSet>,
-    topo: &CpuTopology,
-) -> [bool; 3] {
+fn reach_of(targets: &HashMap<i32, CpuSet>, topo: &CpuTopology) -> [bool; 3] {
     let tiers = [&topo.e_core, &topo.p_core, &topo.hp_core];
     let mut reach = [false; 3];
     for cpus in targets.values() {
@@ -861,7 +853,6 @@ mod tests {
         assert!(plan.got.is_none());
     }
 
-
     /// S7 有数据时优先用 S7：它才是实际决策方
     #[test]
     fn s7_wins_over_own_load() {
@@ -876,4 +867,3 @@ mod tests {
         assert_eq!(plan.heavy, 1);
     }
 }
-

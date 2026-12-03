@@ -796,7 +796,8 @@ fn cap_verdict(tid: i32, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
     let Some(path) = crate::cpuset::thread_cgroup(tid) else {
         return CapVerdict::Unknown;
     };
-    match classify_cap(expect, actual, crate::cpuset::group_effective(&path).as_deref()) {
+    let eff = crate::cpuset::group_effective(&path);
+    match classify_cap(expect, actual, eff.as_deref()) {
         CapVerdict::Cap(_) => CapVerdict::Cap(path),
         other => other,
     }
