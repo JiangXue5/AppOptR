@@ -909,7 +909,9 @@ pub fn note_rewiden(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet) {
 
 /// 校验时读回与期望不一致：记录分类与现场样本。
 /// 分类比数字有用——「实际是期望的子集」和「实际变回全核」是两种完全不同的故障
-pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
+/// 返回值 = 是否计入 `kinds[0]`（「写前不一致」）。四条早退都不算：
+/// 调用方据此决定「本轮已写宽」能不能记，否则 `其中已写宽` 会大于总数
+pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> bool {
     // 读回空集不是「被裁小」。`subset_of` 对空集恒真，不拦这一条就会被
     // 归进 Clip，还会配一句「内核没有理由自己收窄」——空掩码通常出现在线程
     // 刚 fork、正被 attach 到 cpuset 组、或正在退出的过渡态，内核并没收窄
@@ -918,7 +920,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
             s.stats.empty += 1;
             s.counters.empty += 1;
         }
-        return;
+        return false;
     }
     let kind = if actual.subset_of(expect) {
         DriftKind::Clip
@@ -945,7 +947,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
     // 下一轮写回就恢复——单列一档，否则 114 次「重置」会被读成绑定被冲掉
     let bucket_reset = kind == DriftKind::Reset && group_is_ceiling(tid, actual);
     let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return };
+    let Some(s) = guard.as_mut() else { return false };
     if unreachable {
         s.stats.unreachable += 1;
         s.counters.unreachable += 1;
@@ -957,12 +959,12 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
                 read_thread_cpuset(tid),
             ));
         }
-        return;
+        return false;
     }
     match capped {
         CapVerdict::Cap(path) => {
             count_cap(s, comm, &path);
-            return;
+            return false;
         }
         CapVerdict::Unknown => {
             // 组归属或生效集合那一刻读不到：不下结论、不落退避，也不能
@@ -977,7 +979,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
                     actual.to_range_string(),
                 ));
             }
-            return;
+            return false;
         }
         CapVerdict::NotCap => {}
     }
@@ -987,7 +989,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
             .bucket_combo
             .entry((1u8, format!("{}→{}", expect.to_range_string(), actual.to_range_string())))
             .or_insert(0) += 1;
-        return;
+        return false;
     }
     match kind {
         DriftKind::Clip => {
@@ -1104,6 +1106,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
             }
         }
     }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2538,6 +2541,24 @@ mod tests {
         let after = snapshot().aff;
         assert_eq!(after.group_unknown - before.group_unknown, 1);
         assert_eq!(after.clip - before.clip, 0);
+    }
+
+    /// 返回值就是「有没有计入写前不一致」：早退（空集/组上限/组未知/桶重设）
+    /// 一律 false。只有它为 true 时，调用方才该记一次「已写宽」
+    #[test]
+    fn note_drift_returns_whether_it_counted() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let expect = set_of(&[0, 1, 2, 3]);
+        // 空集：过渡态，早退
+        assert!(!note_drift(2_000_000_002, "Ghost", &expect, &set_of(&[])));
+        // 超集（重置）：走到底，要算
+        assert!(note_drift(
+            2_000_000_002,
+            "Ghost",
+            &expect,
+            &set_of(&[0, 1, 2, 3, 7])
+        ));
+        assert!(snapshot().aff.empty > 0);
     }
 
     #[test]

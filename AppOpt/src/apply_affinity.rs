@@ -725,8 +725,9 @@ pub fn affinity_apply(
         } else if reason == ApplyReason::Sync {
             // 只有真的不一致才叫漂移：补组时掩码本来是对的，
             // 记成漂移会让人以为系统在改写
-            pre_drift = true;
-            diag::note_drift(tid, comm, cpus, curr);
+            // 返回值 = 这次有没有真的计入「写前不一致」：被组上限/桶重设
+            // 吃掉的那些不能算，否则同一行会出现「其中已写宽 30 > 总数 29」
+            pre_drift = diag::note_drift(tid, comm, cpus, curr);
         }
     }
     // None 表示这条路径明确不碰 cpuset（S7 迁移）。cgroup 迁移比
