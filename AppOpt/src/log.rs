@@ -51,6 +51,9 @@ impl Level {
 /// 门槛用原子量而不是 OnceLock：面板与配置改写可以运行期调整
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static INIT: OnceLock<()> = OnceLock::new();
+/// 级别从哪来：0 默认、1 环境变量、2 配置文件。UI 要显示这个，
+/// 否则用户设了 `@log.level` 却被环境变量覆盖，会以为配置没生效
+static SOURCE: AtomicU8 = AtomicU8::new(0);
 
 fn init_from_env() {
     INIT.get_or_init(|| {
@@ -58,6 +61,7 @@ fn init_from_env() {
             && let Some(l) = Level::parse(&v)
         {
             LEVEL.store(l as u8, Ordering::Relaxed);
+            SOURCE.store(1, Ordering::Relaxed);
         }
     });
 }
@@ -73,10 +77,40 @@ pub fn threshold() -> Level {
     }
 }
 
-#[allow(dead_code)] // 面板与配置改写入口，L2 才会接
+/// 配置文件里的 `@log.level` 生效时调用
 pub fn set_level(level: Level) {
     init_from_env();
     LEVEL.store(level as u8, Ordering::Relaxed);
+    SOURCE.store(2, Ordering::Relaxed);
+}
+
+/// 配置里没写 `@log.level` 时回落到环境变量：只在启动时读一次，
+/// 运行期改环境变量不会生效（进程环境本就不可靠）
+pub fn fallback_to_env() {
+    init_from_env();
+    if SOURCE.load(Ordering::Relaxed) == 2 {
+        SOURCE.store(0, Ordering::Relaxed);
+        // 环境变量可能在启动时设过，重新按它算一次
+        if let Ok(v) = std::env::var("APPOPT_LOG_LEVEL")
+            && let Some(l) = Level::parse(&v)
+        {
+            LEVEL.store(l as u8, Ordering::Relaxed);
+            SOURCE.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn source_label() -> &'static str {
+    init_from_env();
+    match SOURCE.load(Ordering::Relaxed) {
+        2 => "配置",
+        1 => "环境变量",
+        _ => "默认",
+    }
+}
+
+pub fn current() -> Level {
+    threshold()
 }
 
 /// 过滤放在格式串展开**之前**：未过级别时连 `format!` 都不做，

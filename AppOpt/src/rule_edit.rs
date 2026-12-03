@@ -666,6 +666,10 @@ pub enum BehaviorKey {
     PmuAlloc,
     /// λmod 层配额是否参与绑核。默认 shadow：照算、采纳结论但不执行
     Lambda,
+    /// 显式接管：命中 `@pin.app` 的线程无视 respect 后台例外
+    Pin,
+    /// 跟随外部集合（默认关）
+    Follow,
 }
 
 impl BehaviorKey {
@@ -678,6 +682,8 @@ impl BehaviorKey {
             BehaviorKey::Pmu => "pmu",
             BehaviorKey::PmuAlloc => "pmu_alloc",
             BehaviorKey::Lambda => "lambda",
+            BehaviorKey::Pin => "pin",
+            BehaviorKey::Follow => "follow",
         }
     }
 
@@ -704,6 +710,8 @@ impl BehaviorKey {
             // `@lambda=per_app` 与 `@lambda.app`，走 lambda_set/lambda_app_set
             (BehaviorKey::Lambda, true) => "global",
             (BehaviorKey::Lambda, false) => "off",
+            (BehaviorKey::Pin | BehaviorKey::Follow, true) => "on",
+            (BehaviorKey::Pin | BehaviorKey::Follow, false) => "off",
         }
     }
 }
@@ -852,6 +860,80 @@ pub fn lambda_app_set(path: &str, pkg: &str, on: bool) -> RuleEdit {
     file_write(path, &lines)
 }
 
+/// 增删「名单类」指令里的一个包：`@blacklist=`、`@exempt=`。
+///
+/// 与 `lambda_app_set` 同一套累加语义：多行同名指令合并成一行写回，
+/// 顺序排序保证同一份名单每次写出来一字节不变（用户会拿 sha256 对比）
+pub fn names_set(path: &str, key: &str, pkg: &str, on: bool) -> RuleEdit {
+    let _guard = crate::lock_ignore_poison(&WRITE_LOCK);
+    let Ok(mut lines) = read_conf(path) else {
+        return RuleEdit::IoErr;
+    };
+    let mut names: Vec<String> = Vec::new();
+    for l in lines.iter() {
+        if let Some((k, v)) = directive_parts(l)
+            && k == key
+        {
+            for n in v.split([',', ' ', '\t']) {
+                let n = n.trim();
+                if !n.is_empty() && !n.starts_with('#') && !names.iter().any(|x| x == n) {
+                    names.push(n.to_string());
+                }
+            }
+        }
+    }
+    names.retain(|n| n != pkg);
+    if on {
+        names.push(pkg.to_string());
+    }
+    names.sort();
+    let spec = (!names.is_empty()).then(|| names.join(","));
+    directive_put(&mut lines, key, spec.as_deref());
+    file_write(path, &lines)
+}
+
+/// 增删 `@pin.app=<包名> [线程名]`。`thread` 为空表示整包。
+/// 显式接管是危险项：名单越长，被搬进 AppOpt 组的线程越多，所以
+/// 每条单独占一行，WebUI 可以逐条删除
+pub fn pin_app_set(path: &str, pkg: &str, thread: &str, on: bool) -> RuleEdit {
+    let _guard = crate::lock_ignore_poison(&WRITE_LOCK);
+    let Ok(mut lines) = read_conf(path) else {
+        return RuleEdit::IoErr;
+    };
+    let want = format!("{} {}", pkg, thread).trim().to_string();
+    let mut found = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(("pin.app", v)) = directive_parts(&lines[i]) {
+            let cur = v.split_whitespace().collect::<Vec<_>>().join(" ");
+            if cur == want {
+                if on && !found {
+                    found = true;
+                } else {
+                    lines.remove(i);
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    if on && !found {
+        insert_directive(&mut lines, format!("@pin.app={want}"));
+    }
+    file_write(path, &lines)
+}
+
+/// 写 `@log.level=err|wrn|inf|dbg|trc`。`None` 表示删掉该键，
+/// 运行期回落到环境变量
+pub fn log_set(path: &str, level: Option<&str>) -> RuleEdit {
+    let _guard = crate::lock_ignore_poison(&WRITE_LOCK);
+    let Ok(mut lines) = read_conf(path) else {
+        return RuleEdit::IoErr;
+    };
+    directive_put(&mut lines, "log.level", level);
+    file_write(path, &lines)
+}
+
 /// 是否还存在启用的 `@rt.app=` 条目。省略状态时与解析一致按 on 处理
 fn any_rt_enabled(lines: &[String]) -> bool {
     lines
@@ -877,6 +959,63 @@ fn rt_app_state(line: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// W1：名单端点只改自己那一行，注释、规则行、行序逐字节保留
+    #[test]
+    fn names_edit_keeps_other_lines() {
+        let dir = format!("/tmp/appopt_names_{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = format!("{}/applist.conf", dir);
+        let head = "# 头注释\n@log.level=dbg\n@exempt=com.a\ncom.a=0-3 # 规则注释\n";
+        fs::write(&conf, head).unwrap();
+
+        assert!(matches!(names_set(&conf, "exempt", "com.b", true), RuleEdit::Ok));
+        let out = fs::read_to_string(&conf).unwrap();
+        assert!(out.contains("@exempt=com.a,com.b"), "{out}");
+        assert!(out.contains("# 头注释"), "{out}");
+        assert!(out.contains("com.a=0-3 # 规则注释"), "{out}");
+        assert!(out.contains("@log.level=dbg"), "{out}");
+
+        assert!(matches!(names_set(&conf, "exempt", "com.a", false), RuleEdit::Ok));
+        assert!(matches!(names_set(&conf, "exempt", "com.b", false), RuleEdit::Ok));
+        let out = fs::read_to_string(&conf).unwrap();
+        assert!(!out.contains("@exempt="), "删空后整行消失: {out}");
+    }
+
+    /// W1：pin.app 支持「包 + 线程名」两条，重复添加不写第二行
+    #[test]
+    fn pin_app_add_and_remove() {
+        let dir = format!("/tmp/appopt_pinapp_{}", std::process::id());
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let conf = format!("{}/applist.conf", dir);
+        fs::write(&conf, "@pin=on\n").unwrap();
+
+        assert!(matches!(
+            pin_app_set(&conf, "com.x", "RenderThread", true),
+            RuleEdit::Ok
+        ));
+        assert!(matches!(
+            pin_app_set(&conf, "com.y", "", true),
+            RuleEdit::Ok
+        ));
+        assert!(matches!(
+            pin_app_set(&conf, "com.x", "RenderThread", true),
+            RuleEdit::Ok
+        ));
+        let out = fs::read_to_string(&conf).unwrap();
+        assert_eq!(out.matches("@pin.app=com.x RenderThread").count(), 1, "{out}");
+        assert!(out.contains("@pin.app=com.y\n"), "{out}");
+
+        assert!(matches!(
+            pin_app_set(&conf, "com.x", "RenderThread", false),
+            RuleEdit::Ok
+        ));
+        let out = fs::read_to_string(&conf).unwrap();
+        assert!(!out.contains("RenderThread"), "{out}");
+        assert!(out.contains("@pin.app=com.y"), "别的条目不能被动: {out}");
+    }
 
     /// 行为开关只改自己那一个键：规则、注释、其它指令都要原样留着。
     /// 另外 `group` 的 on/off 映射到 `own`/`mask` 是反直觉的（on=own），

@@ -313,6 +313,8 @@ pub struct AppConfig {
     pub pin_apps: Vec<(String, Option<String>)>,
     /// 跟随：pin 的线程被反复复位时，把目标并上外部集合（默认关，费电）
     pub follow: bool,
+    /// `@log.level`：None 表示没写，运行期沿用环境变量 / 默认 inf
+    pub log_level: Option<crate::log::Level>,
     /// 接管组归属：掩码已正确、但线程还在系统组里时补写一次 cpuset。
     /// `@group=mask` 可退回 2.6.1 的行为（只写 sched_setaffinity）。
     ///
@@ -456,6 +458,7 @@ impl AppConfig {
             pin: false,
             pin_apps: Vec::new(),
             follow: false,
+            log_level: None,
             sched_scope: SchedScope::default(),
             sched_pkgs: HashSet::new(),
             sched: SchedMode::Off,
@@ -1503,6 +1506,8 @@ fn load_config_with(
     let mut pin = false;
     let mut pin_apps: Vec<String> = Vec::new();
     let mut follow = false;
+    // 日志门槛：None = 沿用环境变量（`APPOPT_LOG_LEVEL`）或默认 inf
+    let mut log_level: Option<crate::log::Level> = None;
     // 动态调度默认全关，配置里不写就与 2.3.0 行为一致
     let mut sched = SchedMode::Off;
     // 息屏放松默认关：默认行为必须与 2.6.1 完全一致
@@ -1565,6 +1570,14 @@ fn load_config_with(
                 ("pin.app", v) if !v.is_empty() => pin_apps.push(v.to_string()),
                 ("follow", "on") => follow = true,
                 ("follow", "off") => follow = false,
+                // 日志门槛：没写这个键时用环境变量，写了就以文件为准
+                ("log.level", v) => {
+                    if let Some(l) = crate::log::Level::parse(v) {
+                        log_level = Some(l);
+                    } else {
+                        fails.hit(no, line, "`@log.level` 只能是 err/wrn/inf/dbg/trc");
+                    }
+                }
                 ("sysgroup", "respect" | "keep") => sysgroup_respect = true,
                 ("sysgroup", "takeover" | "ignore" | "force") => sysgroup_respect = false,
                 ("sched", "off") => sched = SchedMode::Off,
@@ -2201,6 +2214,7 @@ fn load_config_with(
         pin,
         pin_apps: pin_list,
         follow,
+        log_level,
         sched_scope: scope,
         sched_pkgs,
         sched,
@@ -2357,6 +2371,12 @@ fn config_reload(last_mtime: &mut i64) {
         return;
     };
     {
+        // 日志门槛跟配置走：配置里写了就是权威，删掉该键回落到环境变量。
+        // 放在发布点而不是解析点，避免「解析了但配置被判无效」时也改了全局状态
+        match new_cfg.log_level {
+            Some(l) => crate::log::set_level(l),
+            None => crate::log::fallback_to_env(),
+        }
         let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
         *guard = Some(Arc::new(new_cfg));
     }

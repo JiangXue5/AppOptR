@@ -594,6 +594,16 @@ impl Sink {
     }
 }
 
+/// 谁在限制：自家组还是系统组。把自家缺陷写成「系统分组限制」会让用户
+/// 去改规则，方向就错了
+fn limit_owner(path: &str) -> &'static str {
+    if crate::cpuset::classify_group(path) == SysGroup::Own {
+        "属本模块自建组与目标不一致（应为缺陷，请附日志反馈）"
+    } else {
+        "属系统分组限制"
+    }
+}
+
 /// 线程「绑不上」的系统侧原因：所在 cgroup 的生效集合与目标没有交集时，
 /// 内核会同时拒绝 cgroup 迁移与 sched_setaffinity，改规则之外没有别的出路
 fn unreachable_note(tid: i32, want: &CpuSet) -> Option<String> {
@@ -610,10 +620,11 @@ fn unreachable_note(tid: i32, want: &CpuSet) -> Option<String> {
     }
     let group = crate::cpuset::classify_group(&path);
     Some(format!(
-        "原因: 线程在 {}({})，与目标 {} 无交集，属系统分组限制；要绑到大核必须先把线程迁出该组",
+        "原因: 线程在 {}({})，与目标 {} 无交集，{}；要绑到大核必须先把线程迁出该组",
         path,
         eff,
-        want.to_range_string()
+        want.to_range_string(),
+        limit_owner(&path)
     ))
     .map(|s| format!("{}（{}）", s, group.label()))
 }
@@ -1501,6 +1512,18 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
         (false, false) => format!("{}({})[{}]", comm, tid, pkg),
     };
     let eff = eff.filter(|s| !s.is_empty()).unwrap_or("未知");
+    // 自家组被跳过是模块缺陷，不是系统限制：这句必须与系统组区分
+    if group == SysGroup::Own {
+        let line = format!(
+            "{} 在本模块组（可用 {}），规则 {} 不在该组内 ｜ 属自建组与规则不一致，请附日志反馈；改规则或切接管都无效",
+            name,
+            eff,
+            want.to_range_string()
+        );
+        tag("跳过", &line);
+        push_event(s, line);
+        return;
+    }
     // label 自带「组」字（后台组 / 其他组），模板里不能再补一个
     let line = format!(
         "{} 在 {}（可用 {}），规则 {} 不在该组内，内核必然拒绝绑定 ｜ 来源：eBPF 新线程 \
@@ -1817,8 +1840,9 @@ pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, why: crate::cpu
         Retarget::Empty => (
             "交集为空",
             format!(
-                "（目标 {} 与组可用集合无交集）",
-                want.to_range_string()
+                "（目标 {} 与组可用集合无交集，{}）",
+                want.to_range_string(),
+                limit_owner(&path)
             ),
         ),
         Retarget::NoGroup => ("组读不到", String::new()),

@@ -142,6 +142,22 @@ fn own_dir_path(dir: &str) -> String {
     }
 }
 
+/// 组目录必须由**本轮最终目标**派生：组 `cpus` 就是这一轮要写的集合。
+/// 用规则集合派生，降档后就会出现「目标 0-3、组 4-6」→ EINVAL
+fn dir_for_target(take_group: bool, target: &CpuSet, fallback: &str) -> String {
+    if take_group && target.count() > 0 {
+        target.to_range_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// `@group=mask` 的承诺是「只写 sched_setaffinity」：它必须同时关掉迁组，
+/// 不能只关组归属校验
+fn migrates(group_own: bool, exempt: bool, take_group: bool) -> bool {
+    group_own && !exempt && take_group
+}
+
 /// 是否该把线程迁进自己的组。pin 命中时无视 respect 的后台例外——
 /// 那是「外部再写也不生效」的唯一手段
 fn should_take_group(respect: bool, group: SysGroup, pinned: bool) -> bool {
@@ -438,8 +454,8 @@ impl ProcCache {
                 }
             }
             if narrow.count() > 0 {
+                // 只改「规则要什么」；目录等到 target 出来再定，避免循环依赖
                 result.cpus = narrow;
-                result.cpuset_dir = narrow.to_range_string();
                 crate::diag::note_pin(comm);
                 if followed {
                     crate::diag::note_follow(comm);
@@ -453,8 +469,11 @@ impl ProcCache {
         // 规划读数与归因、重绑必须同源：都取本轮快照。3.3.2 里规划走 EFF_CACHE
         // 而证据走直读，两条路径落在不同瞬间，才会出现「日志自证组是 0-3，
         // 结论却说不是组的上限」
+        // 「读组」必须读线程此刻所在的组，不能读本轮目标组：目标目录还没建，
+        // 读它只会拿到 None，plan 会以为组不限制，裁小归因整块失效
         let eff = if reuse {
-            crate::snap::of(&own_dir_path(&result.cpuset_dir)).eff_str()
+            prev.map(|p| crate::snap::of(&own_dir_path(&p.cpuset_dir)).eff_str())
+                .flatten()
         } else {
             path.as_deref().map(|p| crate::snap::of(p).eff_str()).flatten()
         };
@@ -527,6 +546,8 @@ impl ProcCache {
         if keep.is_none() {
             self.sched.remove(&tid);
         }
+        // 目录跟最终目标走（plan 之后）：这是 F1 的核心
+        let dir = dir_for_target(take_group, &target.cpus, &result.cpuset_dir);
         if let Some(eff) = &target.clipped {
             crate::diag::note_group_clip(group, &result.cpus, &target.cpus, eff);
         }
@@ -539,8 +560,8 @@ impl ProcCache {
         let changed =
             !prev.is_some_and(|old| old.applied) || prev.is_some_and(|old| old.cpus != target.cpus);
         let verify_group = need_verify_group(
-            migrate && cfg.group_own && take_group,
-            &result.cpuset_dir,
+            migrates(cfg.group_own, exempt, take_group),
+            &dir,
             changed,
             reuse,
             path.as_deref(),
@@ -562,7 +583,7 @@ impl ProcCache {
                     pkg: pkg.to_string(),
                     want: result.cpus,
                     cpus: target.cpus,
-                    cpuset_dir: result.cpuset_dir,
+                    cpuset_dir: dir.clone(),
                     is_thread_rule: result.is_thread_rule,
                     comm: comm.to_string(),
                     applied: false,
@@ -581,7 +602,7 @@ impl ProcCache {
         let outcome = apply_fn(
             tid,
             &target.cpus,
-            cpuset_arg(exempt || !take_group, &result.cpuset_dir),
+            cpuset_arg(exempt || !take_group || !cfg.group_own, &dir),
             recheck,
             verify_group,
         );
@@ -599,7 +620,7 @@ impl ProcCache {
         // 就会去释放一个我们从没动过的线程
         if outcome == AffinityOutcome::Set {
             if prev_applied {
-                crate::lifecycle::note_applied(tid, &target.cpus, &result.cpuset_dir);
+                crate::lifecycle::note_applied(tid, &target.cpus, &dir);
             } else {
                 crate::lifecycle::note_managed(
                     tid,
@@ -607,7 +628,7 @@ impl ProcCache {
                     comm,
                     original,
                     &target.cpus,
-                    &result.cpuset_dir,
+                    &dir,
                 );
             }
         }
@@ -619,7 +640,7 @@ impl ProcCache {
                 pkg: pkg.to_string(),
                 want: result.cpus,
                 cpus: target.cpus,
-                cpuset_dir: result.cpuset_dir,
+                cpuset_dir: dir,
                 is_thread_rule: result.is_thread_rule,
                 comm: comm.to_string(),
                 applied,
@@ -810,6 +831,9 @@ impl ProcCache {
             if matches!(target.source, PolicySource::Lambda) && e.cpus != target.cpus {
                 crate::arbiter::note_applied(*tid, std::time::Instant::now());
             }
+            // 目录跟最终目标走：与 task_apply 同一条规则
+            let dir = dir_for_target(take_group, &target.cpus, &e.cpuset_dir);
+            e.cpuset_dir = dir.clone();
             if keep.is_none() && landings.contains_key(tid) {
                 // 落点已不可达（切后台、组收紧、规则改小）：接管作废
                 stale.push(*tid);
@@ -837,7 +861,7 @@ impl ProcCache {
             e.group = group;
             e.cpus = target.cpus;
             e.blocked = target.blocked;
-            if e.blocked {
+            if e.blocked && !pinned {
                 blocked_now += 1;
                 if blocked_hint.is_none() {
                     blocked_hint = Some((group, eff.clone().unwrap_or_default()));
@@ -860,8 +884,8 @@ impl ProcCache {
             // 掩码对但组不对时补写一次组归属。短路复用组时不必校验：
             // 那一轮的组本来就记着 Own
             let verify_group = need_verify_group(
-                migrate && cfg.group_own && take_group,
-                &e.cpuset_dir,
+                migrates(cfg.group_own, exempt, take_group),
+                &dir,
                 changed,
                 reuse,
                 path.as_deref(),
@@ -874,7 +898,7 @@ impl ProcCache {
                 // 豁免包必须与 task_apply 同口径传 None：这里过去无条件传
                 // Some，导致「只写亲和性」的承诺在周期同步里被推翻——线程
                 // 会被迁进 AppOpt 组，与 LKT/Uperf 互相覆盖
-                cpuset_arg(exempt || !take_group, &e.cpuset_dir),
+                cpuset_arg(exempt || !take_group || !cfg.group_own, &dir),
                 topo,
                 reason,
                 &e.comm,
@@ -1000,6 +1024,58 @@ mod tests {
         let online = crate::cpuset::parse_cpu_ranges("0-6", None);
         let want = crate::cpuset::parse_cpu_ranges("0-6", None);
         assert_eq!(pin_target(&want, Some(&online)).to_range_string(), "0-6");
+    }
+
+    /// F1：目录必须等于本轮最终目标。规则 binder→4-6、后台降档到 0-3 时，
+    /// 组名若还写 4-6，内核判「无交集」直接 EINVAL，且每轮重复
+    #[test]
+    fn dir_follows_final_target() {
+        let target = crate::cpuset::parse_cpu_ranges("0-3", None);
+        assert_eq!(dir_for_target(true, &target, "4-6"), "0-3");
+        // 不接管就保留原目录（豁免 / respect 后台）
+        assert_eq!(dir_for_target(false, &target, "4-6"), "4-6");
+        // 空目标不建组：空目录名等于迁到 AppOpt 基组
+        let empty = crate::cpuset::parse_cpu_ranges("", None);
+        assert_eq!(dir_for_target(true, &empty, "4-6"), "4-6");
+    }
+
+    /// F1 对齐：`@group=mask` 承诺只写 sched_setaffinity，必须不迁组
+    #[test]
+    fn mask_does_not_migrate() {
+        assert!(migrates(true, false, true));
+        assert!(!migrates(false, false, true), "@group=mask 不能迁组");
+        assert!(!migrates(true, true, true), "豁免不迁组");
+        assert!(!migrates(true, false, false), "respect 后台不迁组");
+    }
+
+    /// F2：takeover 只决定「迁不迁」，不决定「迁到哪」。后台 floor 必须
+    /// 压过规则集合，否则 binder 被搬到大核组，与降档目标打架
+    #[test]
+    fn takeover_keeps_background_floor() {
+        let rule = set_of("0-7");
+        let floor = set_of("0-3");
+        let (target, _) = plan(&Entry {
+            rule: &rule,
+            landing: None,
+            group: SysGroup::Background,
+            eff: Some("0-3"),
+            respect: false,
+            migrate: true,
+            floor: Some(&floor),
+            hard_floor: true,
+            hint: None,
+            lambda_apply: false,
+            rt: false,
+            movable: false,
+            cooling_ok: true,
+            current: None,
+            owned_lambda: false,
+        });
+        assert_eq!(target.cpus.to_range_string(), "0-3", "后台 floor 必须生效");
+        assert_eq!(
+            dir_for_target(true, &target.cpus, &rule.to_range_string()),
+            "0-3"
+        );
     }
 
     #[test]

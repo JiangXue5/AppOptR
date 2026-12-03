@@ -1,5 +1,29 @@
 # AppOptR 变更记录
 
+## 3.3.6（2026-12-04）
+
+**强制绑核下后台限制不再打架，WebUI 补齐接管与名单**
+
+- **组目录跟最终目标走（核心修复）**：组名从规则集合派生改为本轮 `target.cpus`
+  派生。此前 `binder` 规则 `4-6` + 后台降档到 `0-3` 时被迁进 `/AppOpt/4-6`，
+  内核判「无交集」→ 每秒一批 EINVAL，retarget 也 `Empty`，每轮重复。
+  真机实测两个窗口 572 + 454 次重写全部来自这一对自相矛盾
+- **读组永远读旧的**：`eff` 在 `reuse` 时取上一轮所在组，不取本轮目标组
+  （目标目录还没建，读它必然拿到空，裁小归因会整块失效）
+- **`@group=mask` 真的不迁组**：`cpuset_arg` 加 `group_own`。文档承诺「只写
+  sched_setaffinity」，此前只关组归属校验、迁移照旧
+- **接管不再压过后台 floor**：`takeover` 只决定「迁不迁」，不决定「迁到哪」。
+  新增 `takeover_keeps_background_floor` / `dir_follows_final_target` /
+  `mask_does_not_migrate` 三条单测
+- **EINVAL 兜底打「迁组」日志**：`4-6 → 0-3（EINVAL 兜底：原组与目标无交集）`，
+  不再让用户以为是别的模块抢归属
+- **归因分「谁的组」**：`unreachable_note`、`note_retarget_giveup`、
+  `note_sysgroup_skip` 三处不再一律写「属系统分组限制」；自家组判成缺陷并提示附日志
+- **WebUI 补 6 个键**：`@pin` / `@follow` 进「接管与跟随」区，`@pin.app` 标签
+  增删，`@blacklist` / `@exempt` 进「名单」区（累加语义、排序稳定），
+  `@log.level` 五档可调并显示「当前来自配置 / 环境变量 / 默认」
+- 全部走 `rule_edit` 单键写入：配置文件其它行（注释、规则、行序）逐字节不变
+
 ## 3.3.5（2026-12-04）
 
 **补齐 6 处缺口，并把「外部加核」变成可屏蔽（默认关）**

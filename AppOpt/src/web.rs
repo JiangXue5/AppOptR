@@ -25,7 +25,8 @@ use crate::diag;
 use crate::ebpf_mode::ebpf_probe;
 use crate::rt;
 use crate::rule_edit::{
-    BehaviorKey, RuleEdit, adv_configure, behavior_set, lambda_app_set, lambda_set, rt_app_set,
+    BehaviorKey, RuleEdit, adv_configure, behavior_set, lambda_app_set, lambda_set, log_set,
+    names_set, pin_app_set, rt_app_set,
     rt_configure, rule_delete, rule_delete_pkg, rule_rename, rule_upsert, sched_set,
 };
 use crate::sched::SCHED_SNAPSHOT;
@@ -575,6 +576,9 @@ fn dispatch(out: &mut TcpStream, req: &Request) {
         ("POST", "/api/lambda/app") => lambda_app_api(req),
         ("POST", "/api/sched") => sched_api(req),
         ("POST", "/api/behavior") => behavior_api(req),
+        ("POST", "/api/pin/app") => pin_app_api(req),
+        ("POST", "/api/names") => names_api(req),
+        ("POST", "/api/log") => log_api(req),
         ("POST", "/api/adv") => adv_api(req),
         ("POST", "/api/suggest") => suggest_api(req),
         ("POST", "/api/candidate/accept") => candidate_accept_api(req),
@@ -589,6 +593,15 @@ fn dispatch(out: &mut TcpStream, req: &Request) {
         !req.keep_alive,
         cors,
     );
+}
+
+/// 包名合法性：与配置解析同口径，避免 UI 能把非法名写进文件
+fn pkg_name_ok(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 200
+        && p
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '@'))
 }
 
 fn err_json(code: u16, msg: &str) -> (u16, String) {
@@ -1163,6 +1176,32 @@ fn config_json() -> String {
         }
         None => ("off", Vec::new()),
     };
+    // 3.3.6 新增：接管 / 跟随 / 两份名单 / 日志级别。名单按原样给出
+    // （含线程名），前端直接做标签展示，不再自己解析配置文件
+    let pin = cfg.as_ref().is_some_and(|c| c.pin);
+    let follow = cfg.as_ref().is_some_and(|c| c.follow);
+    let pin_apps: Vec<String> = cfg
+        .as_ref()
+        .map(|c| {
+            c.pin_apps
+                .iter()
+                .map(|(p, t)| match t {
+                    Some(t) if !t.is_empty() => format!("{p} {t}"),
+                    _ => p.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let blacklist: Vec<String> = cfg
+        .as_ref()
+        .map(|c| c.blacklist.iter().cloned().collect())
+        .unwrap_or_default();
+    let exempt: Vec<String> = cfg
+        .as_ref()
+        .map(|c| c.exempt.iter().cloned().collect())
+        .unwrap_or_default();
+    let log_level = crate::log::current().short().to_ascii_lowercase();
+    let log_source = crate::log::source_label();
     let snap = lock_ignore_poison(&SCHED_SNAPSHOT)
         .clone()
         .unwrap_or_default();
@@ -1197,6 +1236,13 @@ fn config_json() -> String {
         "auto_assign": auto_assign,
         "pmu": pmu,
         "pmu_alloc": pmu_alloc,
+        "pin": pin,
+        "follow": follow,
+        "pin_apps": pin_apps,
+        "blacklist": blacklist,
+        "exempt": exempt,
+        "log_level": log_level,
+        "log_source": log_source,
         "lambda": { "mode": lambda_mode, "apps": lambda_apps },
         "sched_mode": sched_mode,
         "sched_state": s_state,
@@ -1697,6 +1743,8 @@ fn behavior_api(req: &Request) -> (u16, String) {
         Some("pmu") => BehaviorKey::Pmu,
         Some("pmu_alloc") => BehaviorKey::PmuAlloc,
         Some("lambda") => BehaviorKey::Lambda,
+        Some("pin") => BehaviorKey::Pin,
+        Some("follow") => BehaviorKey::Follow,
         Some(_) => return err_json(400, "未知的开关名"),
         None => return err_json(400, "缺少 key 字段"),
     };
@@ -1709,6 +1757,92 @@ fn behavior_api(req: &Request) -> (u16, String) {
         RuleEdit::Ok => {
             config_reload_now();
             (200, json!({ "ok": true }).to_string())
+        }
+        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
+        _ => err_json(500, "配置文件写入失败"),
+    }
+}
+
+/// 接管名单：`@pin.app=<包名> [线程名]`，`on=false` 删除该条
+fn pin_app_api(req: &Request) -> (u16, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        return err_json(400, "请求体不是合法 JSON");
+    };
+    let Some(pkg) = v["pkg"].as_str().filter(|p| !p.is_empty()) else {
+        return err_json(400, "缺少 pkg 字段");
+    };
+    let thread = v["thread"].as_str().unwrap_or("").trim().to_string();
+    if !pkg_name_ok(pkg) {
+        return err_json(400, "包名不合法（只允许字母数字 . _ -）");
+    }
+    if thread.len() > 31 {
+        return err_json(400, "线程名最长 31 字节");
+    }
+    let Some(on) = v["on"].as_bool() else {
+        return err_json(400, "缺少 on 字段（true / false）");
+    };
+    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    match pin_app_set(&file, pkg, &thread, on) {
+        RuleEdit::Ok => {
+            config_reload_now();
+            (200, json!({ "ok": true }).to_string())
+        }
+        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
+        _ => err_json(500, "配置文件写入失败"),
+    }
+}
+
+/// 名单增删：`key` 只允许 blacklist / exempt，防止这个端点被当成
+/// 任意指令的万能通道（那会把用户的注释和行序一起重排）
+fn names_api(req: &Request) -> (u16, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        return err_json(400, "请求体不是合法 JSON");
+    };
+    let key = match v["key"].as_str() {
+        Some("blacklist") => "blacklist",
+        Some("exempt") => "exempt",
+        Some(_) => return err_json(400, "未知的名单名"),
+        None => return err_json(400, "缺少 key 字段"),
+    };
+    let Some(pkg) = v["pkg"].as_str().filter(|p| !p.is_empty()) else {
+        return err_json(400, "缺少 pkg 字段");
+    };
+    if !pkg_name_ok(pkg) {
+        return err_json(400, "包名不合法（只允许字母数字 . _ -）");
+    }
+    let Some(on) = v["on"].as_bool() else {
+        return err_json(400, "缺少 on 字段（true / false）");
+    };
+    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    match names_set(&file, key, pkg, on) {
+        RuleEdit::Ok => {
+            config_reload_now();
+            (200, json!({ "ok": true }).to_string())
+        }
+        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
+        _ => err_json(500, "配置文件写入失败"),
+    }
+}
+
+/// 日志级别：`level` 为空表示删掉 `@log.level`，回落到环境变量
+fn log_api(req: &Request) -> (u16, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        return err_json(400, "请求体不是合法 JSON");
+    };
+    let level = match v["level"].as_str() {
+        Some("") | Some("auto") | None => None,
+        Some(s) => {
+            if crate::log::Level::parse(s).is_none() {
+                return err_json(400, "级别只能是 err / wrn / inf / dbg / trc");
+            }
+            Some(s)
+        }
+    };
+    let file = lock_ignore_poison(&CONFIG_FILE).clone();
+    match log_set(&file, level) {
+        RuleEdit::Ok => {
+            config_reload_now();
+            (200, json!({ "ok": true, "source": crate::log::source_label() }).to_string())
         }
         RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
         _ => err_json(500, "配置文件写入失败"),

@@ -1292,6 +1292,87 @@
                     </div>
                   </div>
                 </div>
+                <div class="card" id="c-pin">
+                  <div class="h2 ch3">接管与跟随</div>
+                  <div class="gi bt0">
+                    <div class="lb">
+                      显式接管（pin）<small>命中名单的线程无视系统分组例外，迁进本模块的组；组上限会削掉外部加核</small>
+                    </div>
+                    <div class="rt2">
+                      <span class="sw"
+                        ><button role="switch" data-bk="pin" data-on="on" aria-checked="false" aria-label="显式接管"></button
+                      ></span>
+                    </div>
+                  </div>
+                  <div class="gi stack">
+                    <div class="lb">接管名单<small>包名；带线程名只接管该线程，例如 com.x RenderThread</small></div>
+                    <div class="chips" id="set-pin-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-pin-in" placeholder="com.example.app" aria-label="接管名单输入" /><button
+                        class="btn sm"
+                        id="set-pin-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                  <div class="gi">
+                    <div class="lb">
+                      跟随外部集合（follow）<small>外部反复改核时把目标并上它，只作用于接管名单；更耗电，默认关</small>
+                    </div>
+                    <div class="rt2">
+                      <span class="sw"
+                        ><button
+                          role="switch"
+                          data-bk="follow"
+                          data-on="on"
+                          aria-checked="false"
+                          aria-label="跟随外部集合"
+                        ></button
+                      ></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="card" id="c-names">
+                  <div class="h2 ch3">名单</div>
+                  <div class="gi bt0 stack">
+                    <div class="lb">黑名单<small>完全不管理：写了规则也不匹配，不进 S7、不进 RT</small></div>
+                    <div class="chips" id="set-bl-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-bl-in" placeholder="com.example.app" aria-label="黑名单输入" /><button
+                        class="btn sm"
+                        id="set-bl-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                  <div class="gi stack">
+                    <div class="lb">豁免名单<small>只写亲和性，不迁组、不补组；用于与其它 cpuset 模块共存</small></div>
+                    <div class="chips" id="set-ex-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-ex-in" placeholder="com.example.app" aria-label="豁免名单输入" /><button
+                        class="btn sm"
+                        id="set-ex-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="card" id="c-log">
+                  <div class="h2 ch3">日志</div>
+                  <div class="gi stack bt0">
+                    <div class="lb">日志级别<small id="log-src">—</small></div>
+                    <div class="rt2">
+                      <div class="seg w100" id="seg-log">
+                        <button data-ll="err">只报错</button><button data-ll="wrn">警告</button
+                        ><button data-ll="inf">常规</button><button data-ll="dbg">调试</button
+                        ><button data-ll="trc">详尽</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
                 <div class="card pad">
                   <div class="h2 mt0 fx">
                     <span class="g1">未匹配线程与 RT 参数</span
@@ -2973,6 +3054,7 @@
         Object.keys(SAVE_FIELDS).forEach(syncField);
         $("set-cp-sub").textContent = d.cpuset_enabled ? "已启用" : "不可用，只写亲和性";
         document.querySelectorAll("[data-bk]").forEach((b) => setSw(b, bkState(b.dataset.bk)));
+        renderNames();
       }
       function bkState(k) {
         const c = S.cfg || {};
@@ -2980,19 +3062,37 @@
         if (k === "foreground_demote") return !!c.demote;
         if (k === "auto_assign") return !!c.auto_assign;
         if (k === "pmu") return !!c.pmu;
+        if (k === "pin") return !!c.pin;
+        if (k === "follow") return !!c.follow;
         return !!c.pmu_alloc;
       }
       document.querySelectorAll("[data-bk]").forEach((b) => {
         b.onclick = async () => {
           const k = b.dataset.bk,
             on = !bkState(k);
-          try {
-            await api("/api/behavior", { key: k, on: on });
-            toast(on ? "已开启" : "已关闭");
-            await loadCfg(true);
-          } catch (e) {
-            toast(e.message, { type: "err" });
+          const put = async () => {
+            try {
+              await api("/api/behavior", { key: k, on: on });
+              toast(on ? "已开启" : "已关闭");
+              await loadCfg(true);
+              renderNames();
+            } catch (e) {
+              toast(e.message, { type: "err" });
+            }
+          };
+          /* 显式接管是危险项：它会把名单里的线程搬进本模块组，外部加核被削 */
+          if (k === "pin" && on) {
+            if (!(S.cfg && (S.cfg.pin_apps || []).length))
+              return toast("先在下面把应用加进接管名单", { type: "err" });
+            return confirmSheet({
+              title: "显式接管",
+              msg: "开启后名单内的线程会被搬进本模块的组，组上限会削掉外部加核；后台限制仍然生效。确定开启？",
+              ok: "开启",
+              danger: true,
+              onOk: put,
+            });
           }
+          return put();
         };
       });
       $("seg-mode").addEventListener("click", async (e) => {
@@ -4326,6 +4426,100 @@
           onOk: () => go(true),
         });
       };
+      /* 3.3.6 名单编辑：标签点一下即移除，回车/按钮新增。
+         走的是 rule_edit 的累加语义，配置文件里其它行一字节不动 */
+      const NAME_ED = [
+        { list: "set-pin-list", inp: "set-pin-in", add: "set-pin-add", ep: "/api/pin/app" },
+        { list: "set-bl-list", inp: "set-bl-in", add: "set-bl-add", ep: "/api/names", key: "blacklist" },
+        { list: "set-ex-list", inp: "set-ex-in", add: "set-ex-add", ep: "/api/names", key: "exempt" },
+      ];
+      function renderNames() {
+        const c = S.cfg || {};
+        NAME_ED.forEach((ed) => {
+          const el = $(ed.list);
+          if (!el) return;
+          const items = ed.key
+            ? c[ed.key] || []
+            : (c.pin_apps || []).slice().sort((a, b) => String(a).localeCompare(String(b)));
+          el.innerHTML = items.length
+            ? items
+                .map(
+                  (n) =>
+                    '<button class="chip" data-n="' +
+                    esc(n) +
+                    '" title="点击移除">' +
+                    esc(n) +
+                    "</button>",
+                )
+                .join("")
+            : '<span class="sub">（空）</span>';
+        });
+        const lv = c.log_level || "inf";
+        document.querySelectorAll("#seg-log button").forEach((b) => b.classList.toggle("on", b.dataset.ll === lv));
+        $("log-src").textContent = "当前来自" + (c.log_source || "默认") + "；改这里会写 @log.level";
+      }
+      const PIN_IN = $("set-pin-in");
+      function pinBody(raw) {
+        const parts = String(raw || "").trim().split(/[ 	]+/);
+        const pkg = parts[0] || "";
+        const thread = parts.slice(1).join(" ");
+        const bad = pkgErr(pkg);
+        if (bad) return { err: bad };
+        if (thread && threadErr(thread)) return { err: threadErr(thread) };
+        return { pkg: pkg, thread: thread };
+      }
+      async function namesWrite(ed, body) {
+        try {
+          await api(ed.ep, body);
+          await loadCfg(true);
+          renderNames();
+          toast("已更新");
+        } catch (e) {
+          toast(e.message, { type: "err" });
+        }
+      }
+      NAME_ED.forEach((ed) => {
+        const inp = $(ed.inp);
+        const run = () => {
+          const raw = String(inp.value || "").trim();
+          if (!raw) return toast("请输入包名", { type: "err" });
+          if (ed.key) {
+            const bad = pkgErr(raw);
+            if (bad) return toast(bad, { type: "err" });
+            return namesWrite(ed, { key: ed.key, pkg: raw, on: true });
+          }
+          const b = pinBody(raw);
+          if (b.err) return toast(b.err, { type: "err" });
+          return namesWrite(ed, { pkg: b.pkg, thread: b.thread, on: true });
+        };
+        $(ed.add).onclick = run;
+        inp.addEventListener("keydown", (e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          run();
+        });
+        $(ed.list).addEventListener("click", (e) => {
+          const chip = e.target.closest("[data-n]");
+          if (!chip) return;
+          const raw = chip.dataset.n;
+          if (ed.key) return namesWrite(ed, { key: ed.key, pkg: raw, on: false });
+          const b = pinBody(raw);
+          if (b.err) return toast(b.err, { type: "err" });
+          return namesWrite(ed, { pkg: b.pkg, thread: b.thread, on: false });
+        });
+      });
+      $("seg-log").addEventListener("click", async (e) => {
+        const b = e.target.closest("[data-ll]");
+        if (!b) return;
+        try {
+          await api("/api/log", { level: b.dataset.ll });
+          toast("已切换日志级别");
+          await loadCfg(true);
+          renderNames();
+        } catch (err) {
+          toast(err.message, { type: "err" });
+        }
+      });
       $("seg-group").addEventListener("click", async (e) => {
         const b = e.target.closest("[data-g]");
         if (!b) return;

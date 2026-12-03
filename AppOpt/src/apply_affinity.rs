@@ -439,6 +439,15 @@ fn write_task(dir: &str, tid: i32, topo: &CpuTopology) -> Result<(), CpusetFail>
     // 先写 base（全核，与任何线程都有交集，必然成功）把线程抬出来，
     // 第二次写目标组就有交集了。中间是毫秒级窗口，好过一直绑不上
     if first == libc::EINVAL {
+        // 记一条「迁组」：用户看到线程从 4-6 跑到 0-3 会以为是别的模块抢归属，
+        // 这条日志把因果说清楚（EINVAL 兜底：原组与目标组无交集）
+        let from = cgroup_dir(tid)
+            .map(|c| c.trim_start_matches("/sys/fs/cgroup").to_string())
+            .unwrap_or_else(|| "未知".into());
+        crate::diag::tag(
+            "迁组",
+            &format!("tid {} {} → {}（EINVAL 兜底：原组与目标无交集）", tid, from, dir),
+        );
         // 连 base 都失败，说明问题在挂载或权限，与目标集合无关；
         // 这一区分决定了用户该改规则还是改模块安装方式
         // 先记下原组，目标组仍失败时要能原路退回
