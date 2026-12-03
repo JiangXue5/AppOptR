@@ -566,12 +566,17 @@ impl ProcCache {
         }
         // 前后台降档：只作用于没有显式线程规则的线程。用户写明的绑定优先于
         // 任何自动策略，这一点与 S7 让位同源
-        let floor = if crate::background::should_demote(
-            cfg.foreground_demote,
-            result.is_thread_rule,
-            pid,
-            group,
-        ) {
+        // pin 的组是「规则集合」，装不下降档集合（4-6 里没有 0-3）。
+        // 两者冲突时 pin 优先：屏蔽外部加核是用户显式打开的意图，
+        // 后台省电让位，并留一行说明——否则用户看到 pin 线程跑小核会当成 bug
+        let floor = if !pinned
+            && crate::background::should_demote(
+                cfg.foreground_demote,
+                result.is_thread_rule,
+                pid,
+                group,
+            )
+        {
             crate::background::floor_of(&cfg.topo)
         } else {
             None
@@ -886,12 +891,15 @@ impl ProcCache {
             }
             // 降档只在用户显式打开时才算——`floor_of` 与 `is_background` 都在
             // 闸门里面调用，默认配置下这条路径零系统调用
-            let floor = if crate::background::should_demote(
-                cfg.foreground_demote,
-                e.is_thread_rule,
-                e.pid,
-                group,
-            ) {
+            // 与 task_apply 同一条：pin 线程不降档（组装不下小核）
+            let floor = if !pinned
+                && crate::background::should_demote(
+                    cfg.foreground_demote,
+                    e.is_thread_rule,
+                    e.pid,
+                    group,
+                )
+            {
                 crate::background::floor_of(topo)
             } else {
                 None
@@ -1171,6 +1179,16 @@ mod tests {
         let empty = crate::cpuset::parse_cpu_ranges("", None);
         let (dir, _) = dir_for_group(true, &empty, None, &empty, "4-6");
         assert_eq!(dir, "4-6");
+    }
+
+    /// pin 优先：组只按规则建，降档不参与。`4-6` 组里放不放得下 `0-3`
+    /// 是个物理问题，不是偏好问题，所以 floor 必须在上游就被丢掉
+    #[test]
+    fn pin_group_ignores_floor() {
+        let rule = set_of("4-6");
+        let (dir, expanded) = dir_for_group(true, &rule, None, &rule, "x");
+        assert_eq!(dir, "4-6", "pin 的组必须等于规则集合");
+        assert!(!expanded);
     }
 
     /// G1：同一规则下，降档前后的目录必须一致——否则每次翻转都要整包迁移
