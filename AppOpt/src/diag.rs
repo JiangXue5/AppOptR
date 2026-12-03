@@ -118,6 +118,9 @@ pub struct AffinityStats {
     pub ineffective: u64,
     /// 因上述原因被跳过重绑的次数
     pub stuck_skip: u64,
+    /// 写入返回 EINVAL 后按线程当前所在组重算并写成功的次数。
+    /// 与 `failed` 互斥：这些线程最终是绑上的，只是规划时的目标已经过期
+    pub retarget: u64,
     /// 线程被系统放在后台组、规则目标不在该组内而主动跳过的次数
     pub sysgroup_skip: u64,
     /// 目标集合与线程所在组的生效集合没有交集：内核必然拒绝，
@@ -162,6 +165,9 @@ struct Counters {
     unreachable: u64,
     ineffective: u64,
     stuck: u64,
+    /// EINVAL 后按组重算并写成功的次数。单列：它不是失败，也不该混进
+    /// 「改写」（那是外部动的手），混了就看不出「规划过期」这件事发生过
+    retarget: u64,
     /// 掩码已对、但线程不在自己的 cpuset 组里，补写组归属的次数。
     /// 与 `rewrite` 分开统计：补组不是「被系统改回去」，混在一起会让人以为
     /// 系统在反复冲掉绑定
@@ -214,6 +220,9 @@ struct Seen {
     target_shift: u64,
     /// 本窗口是否已打过「其余目标变化不再列出」
     target_shift_capped: bool,
+    /// 已经说明过「按当前组重算」的 `线程名@目标→实际` 组合。
+    /// 同一条线程换组后会再次命中，那时结论确实变了
+    retarget: HashSet<String>,
 }
 
 /// 本周期样本：给摘要的明细行用，用完即清零。
@@ -350,9 +359,9 @@ pub fn announce() {
     tag(
         "就绪",
         "运行中。格式 [+秒] 标签 内容；运行期标签：改写(外部改了亲和性) \
-         裁剪(被组裁小) 跳过(规则与所在组无交集) 失败(写不进去) 命中(按哪条规则绑的) \
-         周期(每 60 秒一行汇总) 事件(S7) 目标(策略来源变化) PMU(采样观察) \
-         配额(PMU Shadow 配额对照)",
+         裁剪(被组裁小) 跳过(规则与所在组无交集) 失败(写不进去) 重绑(目标过期，已按当前组改写) \
+         命中(按哪条规则绑的) 周期(每 60 秒一行汇总) 事件(S7) 目标(策略来源变化) \
+         PMU(采样观察) 配额(PMU Shadow 配额对照)",
     );
 }
 
@@ -741,6 +750,30 @@ fn is_group_cap(expect: &CpuSet, actual: &CpuSet, eff: &str) -> bool {
     inter.count() > 0 && inter == *actual
 }
 
+/// 「组上限」的统一记账：写入前校验（`note_drift`）与写后回读（`note_group_cap`）
+/// 是同一件事的两端，必须进同一本账，否则周期行里的次数会随走到哪条路径而变
+fn count_cap(s: &mut Sink, comm: &str, path: &str) {
+    s.counters.cap += 1;
+    *s.samples.cap_top.entry(comm.to_string()).or_insert(0) += 1;
+    *s.samples.cap_groups.entry(path.to_string()).or_insert(0) += 1;
+}
+
+/// 写入成功、回读却是「目标 ∩ 所在组上限」。这不是「写了也白写」：
+/// 系统刚把线程放进一个更窄的组，下一轮按新组规划就会对齐。调用方据此
+/// 不落 STUCK 退避——退避会让线程在半分钟里彻底脱离策略，而那半分钟里
+/// 它其实只要按新组写一次就够了。
+///
+/// 返回 false 表示读回不能由组上限解释（离线核、外部写入），调用方照旧处理
+pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> bool {
+    let Some(path) = cap_group(tid, expect, actual) else {
+        return false;
+    };
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return true };
+    count_cap(s, comm, &path);
+    true
+}
+
 /// 校验时读回与期望不一致：记录分类与现场样本。
 /// 分类比数字有用——「实际是期望的子集」和「实际变回全核」是两种完全不同的故障
 pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
@@ -777,9 +810,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) {
         return;
     }
     if let Some(path) = capped {
-        s.counters.cap += 1;
-        *s.samples.cap_top.entry(comm.to_string()).or_insert(0) += 1;
-        *s.samples.cap_groups.entry(path).or_insert(0) += 1;
+        count_cap(s, comm, &path);
         return;
     }
     match kind {
@@ -1024,9 +1055,10 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
                 hit.to_range_string()
             ),
             None => format!(
-                "期望 {} 实际 {}，{} 里的核都在线，{}({}，{}) 本应容纳目标却写不进去——\
-                 说明被扣掉的核此刻不可调度（core_ctl 收核、热插拔进行中或 sched 隔离），\
-                 不是规则写错，下一轮会自动重试",
+                "期望 {} 实际 {}（校验时读回，本轮尚未写入）；{} 里的核都在线，{}({}，{}) \
+                 也包含它们，内核没有理由自己收窄——要么 cpu_active 还没跟上（收核/热插拔的\
+                 瞬间，下一轮会恢复），要么是别的组件在给这条线程写亲和性（厂商 boost/HAL）。\
+                 同一线程反复出现就按「改写」查写入方，改规则没有用",
                 expect, actual, expect, gpath, cpus_note, eff_note
             ),
         }
@@ -1350,6 +1382,44 @@ pub fn note_group_fix(tid: i32, dir: &str, comm: &str) {
     );
 }
 
+/// 绑核返回 EINVAL 后，按线程此刻所在组重算并写成功的一次「重绑」。
+///
+/// 与「失败」分开记：线程最终是绑上的，只是规划时的目标过期了——系统在
+/// 规划到写入之间把它搬进了另一个组（切后台、厂商 HAL 批量改写）。写成
+/// 「失败 / 无效参数」会让用户去查规则，而规则是对的；写成「改写」又会被
+/// 读成外部在反复冲掉绑定
+pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.counters.retarget += 1;
+    s.stats.retarget += 1;
+    let (pkg, _) = s
+        .thread_pkg
+        .get(&tid)
+        .cloned()
+        .unwrap_or_else(|| (String::new(), false));
+    let name = match (comm.is_empty(), pkg.is_empty()) {
+        (true, _) => format!("tid {}", tid),
+        (false, true) => format!("{}({})", comm, tid),
+        (false, false) => format!("{}({})[{}]", comm, tid, pkg),
+    };
+    // 同一线程同一目标只解释一次：换组之后结论确实变了，键里带上了实际集合
+    let key = format!("{}@{}>{}", name, want.to_range_string(), got.to_range_string());
+    if !s.seen.retarget.insert(key) {
+        return;
+    }
+    let group = read_thread_cpuset(tid);
+    let line = format!(
+        "{} {} → {}（目标与所在组 {} 无交集，已按该组可用集合改写；下一轮按新组重新规划）",
+        name,
+        want.to_range_string(),
+        got.to_range_string(),
+        group
+    );
+    tag("重绑", &line);
+    push_event(s, line);
+}
+
 /// 比较一次在线 CPU 集合，变化说明发生了热插拔。
 /// cpuset 会在这个时机重算 effective_cpus 并重置组内线程的亲和性，
 /// 这是「刚才绑住了、过一会儿又散了」最常见的成因
@@ -1481,6 +1551,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
     let stuck = std::mem::take(&mut s.counters.stuck);
+    let retarget = std::mem::take(&mut s.counters.retarget);
     let group_fix = std::mem::take(&mut s.counters.group_fix);
     let group_read = std::mem::take(&mut s.counters.group_read);
     // 规则命中明细每窗口重新给 8 条：新开一局、换了应用要能看到新的依据
@@ -1555,6 +1626,21 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         };
         tag("跳过", &body);
     }
+    // 重绑不是失败：这些线程的目标在规划之后被系统挪了组，已经就地按新组
+    // 写回。放在「跳过」之后、「总账」之前——它解释的是「为什么这一分钟
+    // 没有失败，却有线程换了集合」
+    if retarget > 0 {
+        tag(
+            "重绑",
+            &format!(
+                "按当前组改写 {} 次（近 {} 秒，累计 {}）：目标在规划后被系统挪了 cpuset 组，\
+                 已按新组可用集合就地写回，下一轮按新组重新规划（不是规则写错）",
+                retarget,
+                SUMMARY_GAP.as_secs(),
+                s.stats.retarget
+            ),
+        );
+    }
 
     // ── 总账 ──────────────────────────────────────────────────
     match tally.filter(|t| t.total > 0) {
@@ -1618,9 +1704,14 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         tag("周期", &format!("改写明细 {}", segs.join(" ｜ ")));
     }
     if caps > 0 {
-        // 组上限是系统组的稳态，不是失败：给组名、次数、天花板，一句结论
+        // 组上限是系统组的稳态，不是失败：给组名、次数、天花板，一句结论。
+        // 结论必须跟着组名走——`/foreground` 的 0-5 里还有中核，「系统有意
+        // 压在小核」在那句话上就是错的，读数的人会去查省电策略而查不到东西
         cap_groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         cap_groups.truncate(2);
+        let all_bg = cap_groups
+            .iter()
+            .all(|(path, _)| path.contains("background") || path.contains("restricted"));
         let segs: Vec<String> = cap_groups
             .iter()
             .map(|(path, n)| {
@@ -1633,8 +1724,12 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             "周期",
             &format!(
                 "组上限 {caps} 次（同一线程每轮各计一次）：{list}；规则集合超出该组\
-                 可用集合，respect 下按交集就地绑定、不再往自有组搬——系统有意\
-                 压在小核，不是绑定失败",
+                 可用集合，respect 下按交集就地绑定、不再往自有组搬——{}，不是绑定失败",
+                if all_bg {
+                    "系统有意把后台线程压在小核"
+                } else {
+                    "系统把该组收窄了（省电/热管理），线程下一轮按新集合规划"
+                },
                 list = segs.join("、")
             ),
         );
@@ -2454,6 +2549,19 @@ mod tests {
                 line
             );
         }
+    }
+
+    /// EINVAL 之后按当前组重算并写成功的这一条，不能算进「失败 / 无效参数」：
+    /// 线程最终是绑上的，算成失败会让用户去改本来就正确的规则
+    #[test]
+    fn retarget_is_not_counted_as_failure() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = snapshot().aff;
+        note_group_retarget(2_000_000_001, "T", &range("4-6"), &range("0-3"));
+        let after = snapshot().aff;
+        assert_eq!(after.retarget - before.retarget, 1, "重绑要单独记账");
+        assert_eq!(after.failed, before.failed, "重绑不是失败");
+        assert_eq!(after.einval, before.einval, "重绑不增加 EINVAL");
     }
 
     /// 只给次数不给状态，是这套日志被反复误读的根源。

@@ -4505,13 +4505,14 @@
         );
         g += grp(
           "校验与重绑",
-          "裁剪=被 cgroup 的 effective_cpus 裁掉；重置=被整体写回全核；改簇=被挪到另一簇；被裁剪=写入后回读仍不一致。",
+          "裁剪=被 cgroup 的 effective_cpus 裁掉；重置=被整体写回全核；改簇=被挪到另一簇；被裁剪=写入后回读仍不一致；按组重绑=写入返回 EINVAL 后按线程当前所在组重算并写成功（目标在规划后过期）。",
           statHTML("裁剪", a.clip) +
             statHTML("重置", a.reset) +
             statHTML("改簇", a.shifted) +
             statHTML("被裁剪", a.ineffective, "w") +
             statHTML("暂停重绑", a.stuck, "w") +
-            statHTML("跳过重绑", a.stuck_skip),
+            statHTML("跳过重绑", a.stuck_skip) +
+            statHTML("按组重绑", a.retarget),
         );
         g += grp(
           "跳过",
@@ -4597,6 +4598,10 @@
             : "");
         const pct = (v) => Math.round(num(v));
         const small = l.state === "样本不足";
+        /* 冻结窗口（样本不足 / 全被固定）的分配不可报：前者样本不够，
+           后者是所有线程的落层都由规则与降档决定，0/98/2% 这类数字
+           只会被读成「模型算错了」 */
+        const frozen = small || l.state === "全被固定";
         const rows = l.tiers
           .map(
             (t, i) =>
@@ -4605,7 +4610,7 @@
               '</span><span class="v sub mono">λ ' +
               num((l.lambda || [])[i]).toFixed(2) +
               " · 分配 " +
-              (small || tiers.length < 2 ? "—" : pct((l.share || [])[i]) + "%") +
+              (frozen || tiers.length < 2 ? "—" : pct((l.share || [])[i]) + "%") +
               " → 容量 " +
               pct(t.rho) +
               "%</span></div>",

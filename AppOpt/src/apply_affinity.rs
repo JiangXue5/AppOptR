@@ -722,8 +722,14 @@ pub fn affinity_apply(
                 match classify_readback(cpus, &after) {
                     Readback::Exact => {}
                     Readback::Trimmed => {
-                        stuck_mark(tid, cpus);
-                        diag::note_ineffective(tid, comm, cpus, &after);
+                        // 回读正好是「目标 ∩ 所在组上限」时，这不是「写了也
+                        // 白写」：系统刚把这批线程放进一个更窄的组（切后台、
+                        // 厂商改桶），下一轮按新组规划就能对齐。落 30 秒退避
+                        // 会让它在半分钟里彻底脱离策略
+                        if !diag::note_group_cap(tid, comm, cpus, &after) {
+                            stuck_mark(tid, cpus);
+                            diag::note_ineffective(tid, comm, cpus, &after);
+                        }
                     }
                     Readback::Stray => diag::note_ineffective(tid, comm, cpus, &after),
                 }
@@ -742,6 +748,23 @@ pub fn affinity_apply(
             // 校验周期，恢复窗口接近 11 秒
             if kind == ApplyErrorKind::InvalidCpuSet {
                 crate::cpuset::invalidate_effective_of(tid);
+                // 规划到写入之间，系统可能已经把这条线程搬进了另一个 cpuset
+                // 组（前后台切换、厂商 HAL 批量改写整批线程）。目标与新组无
+                // 交集时，重试多少次都是 EINVAL；而按新组重算一次当场就能写
+                // 成功——否则线程要在系统给的集合上待一整轮，面板还留一条
+                // 「失败 / 无效参数」等用户去查配置。
+                //
+                // S7 迁移不走这条：它的落点记在另一本账里，这里改写成组集合
+                // 后 `apply_and_verify` 会把回读判成 Stray（不在 S7 目标内），
+                // 落点反而记不上；交回下一轮重新决策更干净
+                if reason != ApplyReason::Sched
+                    && let Some(fix) = crate::cpuset::retarget_to_group(tid, cpus)
+                    && fix.set_affinity(tid).is_ok()
+                {
+                    diag::note(reason, &AffinityOutcome::Set, true);
+                    diag::note_group_retarget(tid, comm, cpus, &fix);
+                    return (AffinityOutcome::Set, true);
+                }
             }
             diag::note(reason, &AffinityOutcome::Failed(kind), false);
             diag::note_failure(tid, comm, cpus, errno);

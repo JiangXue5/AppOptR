@@ -233,15 +233,20 @@ impl LambdaPlan {
         // 冻结窗口的分布不可信（39 条系统线程也能算出 0/0/100%）。
         // 样本不足时连误差也不报：分母是这一窗的样本，样本不够时
         // 算出来的 596% 只是噪声——真机日志里满屏「误差 596.4% ｜ 样本不足」，
-        // 读者第一反应是「模块算错了」，却无从判断
-        let assign = if self.state == "样本不足" || self.share.is_empty() {
+        // 读者第一反应是「模块算错了」，却无从判断。
+        //
+        // 「全被固定」同理学不得：那 100%/161% 是「所有线程都被规则或降档
+        // 按在一个层上」，不是模型算错。报「—」并让状态说话，否则每一行都像
+        // 算法崩了
+        let frozen = self.state == "样本不足" || self.state == "全被固定";
+        let assign = if frozen || self.share.is_empty() {
             format!("分配 — → 容量 {rho}%")
         } else {
             // 标「平滑」：这是 5 窗 EMA，不是单窗口快照。读者拿它跟
             // 同一行的受管线程数对不上时，得知道对不上是设计如此
             format!("分配 {sh}%（平滑） → 容量 {rho}%")
         };
-        let err_text = if self.state == "样本不足" {
+        let err_text = if frozen {
             "—".to_string()
         } else {
             format!("{:.1}%", self.err * 100.0)
@@ -1622,6 +1627,27 @@ mod tests {
             ..plan.clone()
         };
         assert!(plain.log_text().contains("40 线程 ｜"), "{}", plain.log_text());
+    }
+
+    /// 全被固定时不报分配与误差：那两个数只反映「被规则按住了多少核」，
+    /// 写出来会被读成模型算错（真机日志里是「分配 100/0/0% ｜ 误差 100%」）
+    #[test]
+    fn all_fixed_hides_share_and_error() {
+        let plan = LambdaPlan {
+            state: "全被固定",
+            tiers: vec![tier(&[0, 1], 512.0, 0.5), tier(&[2, 3], 512.0, 0.5)],
+            lambda: vec![1.0, 1.0],
+            share: vec![1.0, 0.0],
+            err: 1.0,
+            gamma: 1.0,
+            threads: 40,
+            fixed: 40,
+            ..Default::default()
+        };
+        let line = plan.log_text();
+        assert!(line.contains("分配 —"), "{line}");
+        assert!(line.contains("误差 —"), "{line}");
+        assert!(!line.contains("100.0%"), "{line}");
     }
 
     /// 门槛卡在 MIN_SAMPLES 上，且骤降仍然冻结

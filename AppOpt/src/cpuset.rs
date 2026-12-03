@@ -526,6 +526,39 @@ pub fn invalidate_effective_of(tid: i32) {
     }
 }
 
+/// 写入返回 EINVAL 时，按线程**此刻**所在组重算一个写得进去的集合。
+///
+/// EINVAL 的含义是「目标与线程当前 cpuset 生效集合无交集」。规划与写入之间
+/// 系统可能已经把线程搬进另一个组（前后台切换、厂商 HAL 批量改写整批线程），
+/// 这时拿规划时的目标重写多少次都是 EINVAL——真机日志里「挪簇 4-6 → 0-3」
+/// 紧跟「失败 EINVAL」就是这一毫秒的错位。
+///
+/// 取 `want ∩ eff`；交集为空说明系统已经替我们决定了（后台组只有小核），
+/// 整组接管——与 `policy::demote(force)` 同源。交集等于目标（目标本来就在
+/// 组内）就返回 None：那次 EINVAL 另有原因，重写一遍是同一个结果。
+///
+/// 必须走不带缓存的 `group_effective`：调用点刚因为「缓存过期」作废过一次，
+/// 这里再读缓存等于什么都没改。
+pub fn retarget_to_group(tid: i32, want: &CpuSet) -> Option<CpuSet> {
+    let path = thread_cgroup(tid)?;
+    let eff = group_effective(&path)?;
+    retarget_pure(want, &eff)
+}
+
+/// `retarget_to_group` 的纯计算部分，脱离 /dev/cpuset 可测
+fn retarget_pure(want: &CpuSet, eff: &str) -> Option<CpuSet> {
+    let eff_set = parse_cpu_ranges(eff, None);
+    if eff_set.count() == 0 {
+        return None;
+    }
+    let mut inter = *want;
+    inter.and(&eff_set);
+    if inter == *want {
+        return None;
+    }
+    Some(if inter.count() == 0 { eff_set } else { inter })
+}
+
 /// 生效集合**整体**变了（CPU 热插拔、桶的 `cpus` 被改）：逐个路径作废既慢
 /// 又会漏，因为不知道内核这一下改了多少个组。
 ///
@@ -2238,5 +2271,21 @@ mod tests {
             EFF_MISS.load(Ordering::Relaxed) > miss0,
             "作废后必须重新求交，不能命中旧缓存"
         );
+    }
+
+    /// EINVAL 后的重算：交集非空取交集，空则整组接管，目标本来就在组内则不动
+    #[test]
+    fn retarget_falls_back_to_group_set() {
+        let r = |s: &str| parse_cpu_ranges(s, None);
+        // 规则 4-6、线程被压进 /background(0-3)：交集为空 → 整组
+        assert_eq!(retarget_pure(&r("4-6"), "0-3"), Some(r("0-3")));
+        // 规则 0-6、组只到 0-3：取交集，等价于降档
+        assert_eq!(retarget_pure(&r("0-6"), "0-3"), Some(r("0-3")));
+        // 规则 4-6、组 0-7：目标本来写得进去，EINVAL 另有原因，不再重写
+        assert_eq!(retarget_pure(&r("4-6"), "0-7"), None);
+        // 组生效集合为空（组被暂停/还没配置）：没有任何可写集合
+        assert_eq!(retarget_pure(&r("4-6"), ""), None);
+        // 部分相交：只保留交集，不要整个组（多占小核没有意义）
+        assert_eq!(retarget_pure(&r("4-6"), "0-5"), Some(r("4-5")));
     }
 }
