@@ -815,13 +815,19 @@ pub fn affinity_apply(
                 // S7 迁移不走这条：它的落点记在另一本账里，这里改写成组集合
                 // 后 `apply_and_verify` 会把回读判成 Stray（不在 S7 目标内），
                 // 落点反而记不上；交回下一轮重新决策更干净
-                if reason != ApplyReason::Sched
-                    && let Some(fix) = crate::cpuset::retarget_to_group(tid, cpus)
-                    && fix.set_affinity(tid).is_ok()
-                {
-                    diag::note(reason, &AffinityOutcome::Set, true);
-                    diag::note_group_retarget(tid, comm, cpus, &fix);
-                    return (AffinityOutcome::Set, true);
+                if reason != ApplyReason::Sched {
+                    // 三态要分开：收窄了并写成功 / 收不到更窄的集合 /
+                    // 收窄了但写失败。后两种都落「失败」，但修法完全不同，
+                    // 所以放弃时必须留一条证据，而不是只加一个失败计数
+                    match crate::cpuset::retarget_to_group(tid, cpus) {
+                        Some(fix) if fix.set_affinity(tid).is_ok() => {
+                            diag::note(reason, &AffinityOutcome::Set, true);
+                            diag::note_group_retarget(tid, comm, cpus, &fix);
+                            return (AffinityOutcome::Set, true);
+                        }
+                        Some(fix) => diag::note_retarget_giveup(tid, comm, cpus, Some(&fix)),
+                        None => diag::note_retarget_giveup(tid, comm, cpus, None),
+                    }
                 }
             }
             diag::note(reason, &AffinityOutcome::Failed(kind), false);

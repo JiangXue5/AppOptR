@@ -302,6 +302,10 @@ struct Sink {
     /// 最近失败明细，按 (tid, errno) 去重，最新的在队尾
     fails: VecDeque<FailSample>,
     last_fail_log: Option<(i32, Instant)>,
+    /// 「重绑放弃」的播报时刻，per-tid 每分钟最多一条。这条路径正常时
+    /// 一小时也不出现一次，出现就值得看；但对异常机型可能每轮都撞上，
+    /// 不限流会把日志刷满
+    retarget_giveup: HashMap<i32, Instant>,
     /// 每条线程各自的最近一次失败播报，避免持续失败刷屏
     fail_tid: HashMap<(i32, i32), Instant>,
     last_jank_log: Instant,
@@ -353,6 +357,7 @@ fn sink() -> std::sync::MutexGuard<'static, Option<Sink>> {
         events: VecDeque::new(),
         fails: VecDeque::new(),
         last_fail_log: None,
+        retarget_giveup: HashMap::new(),
         fail_tid: HashMap::new(),
         last_jank_log: now,
         counters: Counters::default(),
@@ -1597,6 +1602,41 @@ pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
         want.to_range_string(),
         got.to_range_string(),
         group
+    );
+    tag("重绑", &line);
+    push_event(s, line);
+}
+
+/// EINVAL 之后没能按当前组重写：把「为什么放弃」留成证据。
+///
+/// 只在这一条路径打印，正常频次极低（真机 18 分钟 1 次）。不打印的话，
+/// 面板只留一个「失败 / 无效参数」，事后无法区分「组仍宽、
+/// 重读也没收窄」和「收窄了但写不进去」——这两种的修法完全不同
+pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, fix: Option<&CpuSet>) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    let now = Instant::now();
+    if let Some(prev) = s.retarget_giveup.get(&tid)
+        && now.duration_since(*prev) < Duration::from_secs(60)
+    {
+        return;
+    }
+    s.retarget_giveup.insert(tid, now);
+    let path = read_thread_cpuset(tid);
+    let (cpus, eff, _) = crate::cpuset::group_evidence(&path);
+    let why = match fix {
+        None => "无收窄".to_string(),
+        Some(g) => format!("写入失败（计划写 {}）", g.to_range_string()),
+    };
+    let line = format!(
+        "重绑放弃 {}({}) 目标 {} 组 {}（cpus={} effective={}）原因 {}",
+        if comm.is_empty() { "tid" } else { comm },
+        tid,
+        want.to_range_string(),
+        path,
+        cpus.unwrap_or_else(|| "读不到".to_string()),
+        eff.unwrap_or_else(|| "读不到".to_string()),
+        why
     );
     tag("重绑", &line);
     push_event(s, line);
