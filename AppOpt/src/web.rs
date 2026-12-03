@@ -1277,6 +1277,7 @@ fn diag_json() -> String {
             "widen_residual": d.aff.widen_residual,
             "shifted": d.aff.shifted,
             "ineffective": d.aff.ineffective,
+            "ineffective_race": d.aff.ineffective_race,
             "stuck_skip": d.aff.stuck_skip,
             "sysgroup_skip": d.aff.sysgroup_skip,
             "unreachable": d.aff.unreachable,

@@ -610,6 +610,19 @@ fn key_under(k: &str, r: &str, pre: &str) -> bool {
 /// 把三步收在一处，是因为漏掉任何一步都会回到旧行为：只作废不作废退避，
 /// 线程仍要在 30 秒后才重试；只作废退避不重读，这一轮又按旧集合判成裁剪。
 pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
+    // 先比值再动作：厂商/性能模式切换经常把同一组 `cpus` 原值重写一遍，
+    // inotify 照样报 IN_MODIFY。真机 11 分钟里 19 次「桶 cpus 被改」全是
+    // 0-7 → 0-7，每次都在清退避，30 秒阶梯从来没跑完过
+    static MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
+        std::sync::Mutex::new(None);
+    let cur = group_cpus(bucket).unwrap_or_default();
+    let changed = {
+        let mut g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        cpus_memo_changed(g.get_or_insert_with(HashMap::new), bucket, &cur)
+    };
+    if !changed {
+        return CpuSet::new();
+    }
     let mut area = CpuSet::new();
     for s in invalidate_effective_subtree(bucket) {
         area.or(&parse_cpu_ranges(&s, None));
@@ -619,6 +632,18 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
     }
     crate::apply_affinity::reset_stuck_touching(&area);
     area
+}
+
+/// `cpus` 事件去抖的纯计算部分：值没变（且读到了）就算没变。
+/// 空串表示读不到——读不到不能当「没变」，否则真变更会被吞掉
+fn cpus_memo_changed(m: &mut HashMap<String, String>, bucket: &str, cur: &str) -> bool {
+    match m.get(bucket) {
+        Some(prev) if prev == cur && !cur.is_empty() => false,
+        _ => {
+            m.insert(bucket.to_string(), cur.to_string());
+            true
+        }
+    }
 }
 
 /// 作废某线程**所在组**的缓存。写入失败时连组路径都要重读：
@@ -2365,6 +2390,21 @@ mod tests {
         assert!(request_base_cpuset("AppOpt-Next").is_ok());
         assert_eq!(take_pending_base().as_deref(), Some("AppOpt-Next"));
         assert!(take_pending_base().is_none(), "取走后清空");
+    }
+
+    /// 桶 `cpus` 被原值重写：inotify 报事件但值没变，不能清退避。
+    /// 真机 19 次事件全是 0-7 → 0-7，30 秒阶梯一次没跑完
+    #[test]
+    fn cpus_event_is_deduped_by_value() {
+        let mut m = HashMap::new();
+        assert!(cpus_memo_changed(&mut m, "/top-app", "0-7"));
+        assert!(!cpus_memo_changed(&mut m, "/top-app", "0-7"));
+        assert!(!cpus_memo_changed(&mut m, "/top-app", "0-7"));
+        assert!(cpus_memo_changed(&mut m, "/top-app", "0-6"));
+        // 读不到不是「没变」：下一次读到值必须算变更
+        assert!(cpus_memo_changed(&mut m, "/background", ""));
+        assert!(cpus_memo_changed(&mut m, "/background", "0-3"));
+        assert!(cpus_memo_changed(&mut m, "/background", ""));
     }
 
     /// 整表作废之后必须真的重新读：桶的 cpus 被改时，旧缓存会让这一轮

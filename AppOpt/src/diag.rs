@@ -118,6 +118,9 @@ pub struct AffinityStats {
     pub shifted: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
+    /// 写完两次连读给出两个不同掩码：外部组件与模块同时写，
+    /// 单列一档。它既不是组裁，也不该落退避
+    pub ineffective_race: u64,
     /// 系统改桶 `cpus` 后把组内线程设成新集合的累计次数。与 `reset` 分开：
     /// 面板上单列一格，才能和日志里的「桶重设 N」逐分钟对账
     pub bucket_reset: u64,
@@ -185,6 +188,8 @@ struct Counters {
     sysgroup: u64,
     unreachable: u64,
     ineffective: u64,
+    /// 写完连读两次不一致（外部抢写）的次数
+    race: u64,
     /// 写前读到子集、本轮已经写宽成功的次数。它是「写前不一致」的其中：
     /// 只报前者会让读者以为这一分钟有 N 条没绑上，其实大部分当场就补了
     widen_heal: u64,
@@ -878,7 +883,8 @@ fn group_is_ceiling(tid: i32, actual: &CpuSet) -> bool {
     set.count() > 0 && set == *actual
 }
 
-/// 写前读到子集、本轮写宽成功。只加「其中已写宽」这一个数，不改分类：
+/// 写前读到子集（严格：`Clip` 且未被组上限/桶重设吃掉）、本轮写宽成功。
+/// 只加「其中已写宽」这一个数，不改分类：
 /// `kinds[0]` 仍然是「写前不一致」的总数，两个数并排才读得出「大部分自愈」
 pub fn note_widen_done() {
     let mut guard = sink();
@@ -998,6 +1004,10 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
             .or_insert(0) += 1;
         return false;
     }
+    // 返回值只代表「这次计入了写前不一致」：Reset / Shifted 也走完流程，
+    // 但它们不进 clip。以前一并返回 true，写宽成功后又加「已写宽」，
+    // 分子就会超过分母——真机 189 > 179 的差正好等于「重置 10」
+    let counted_as_pre = matches!(kind, DriftKind::Clip);
     match kind {
         DriftKind::Clip => {
             s.stats.clip += 1;
@@ -1115,7 +1125,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
             }
         }
     }
-    true
+    counted_as_pre
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1270,6 +1280,35 @@ fn read_thread_cpuset(tid: i32) -> String {
 
 /// 写入返回成功、回读却仍是别的集合：cpuset 的 effective_cpus 在起作用，
 /// 这种线程再重绑一万次也没用，只会反复迁移
+/// 写完目标、第一次回读不是目标、紧接着第二次回读又是另一个值：
+/// 同一条线程在两个相邻瞬间被写成了两个集合。判据本身就是证据，
+/// 不需要再猜写入方（厂商 boost / HAL 与模块同时写同一线程）
+pub fn note_ineffective_race(tid: i32, comm: &str, want: &CpuSet, a: &CpuSet, b: &CpuSet) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.stats.ineffective_race += 1;
+    s.counters.race += 1;
+    let key = format!("race{tid}@{}", want.to_range_string());
+    if !s.seen.retarget.insert(key) {
+        return;
+    }
+    let path = read_thread_cpuset(tid);
+    let snap = crate::snap::of(&path);
+    let line = format!(
+        "竞争 {}({}) 目标 {} 两次回读 {} → {} 组 {}（{}）；外部组件与本进程同时写这条线程，\
+         既不是组裁也不落退避，按目标下一轮再写",
+        if comm.is_empty() { "tid" } else { comm },
+        tid,
+        want.to_range_string(),
+        a.to_range_string(),
+        b.to_range_string(),
+        path,
+        snap.evidence()
+    );
+    tag("竞争", &line);
+    push_event(s, line);
+}
+
 pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
@@ -1756,6 +1795,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     let mut cap_groups: Vec<(String, u32)> = std::mem::take(&mut s.samples.cap_groups)
         .into_iter()
         .collect();
+    let race_n = std::mem::take(&mut s.counters.race);
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
     let ineff = std::mem::take(&mut s.samples.ineffective);
     let widen_heal = std::mem::take(&mut s.counters.widen_heal);
@@ -1823,6 +1863,20 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 } else {
                     "仍在重试"
                 }
+            ),
+        );
+    }
+    // 竞争与「被裁剪」必须分开报：前者是外部组件与我们抢同一条线程，
+    // 后者是内核按组收窄。混在一起就永远解释不清「为什么没用组上限」
+    if race_n > 0 {
+        tag(
+            "竞争",
+            &format!(
+                "写入竞争 {} 次（近 {} 秒，累计 {}）：写完目标后连续两次回读给出两个不同集合，\
+                 说明有组件同时写这条线程；不计入被裁剪、不落退避，下一轮按目标再写",
+                race_n,
+                SUMMARY_GAP.as_secs(),
+                s.stats.ineffective_race
             ),
         );
     }
@@ -2549,8 +2603,8 @@ mod tests {
         let expect = set_of(&[0, 1, 2, 3]);
         // 空集：过渡态，早退
         assert!(!note_drift(2_000_000_002, "Ghost", &expect, &set_of(&[])));
-        // 超集（重置）：走到底，要算
-        assert!(note_drift(
+        // 超集（重置）：走到底，但不算「写前不一致」——分母只收子集
+        assert!(!note_drift(
             2_000_000_002,
             "Ghost",
             &expect,

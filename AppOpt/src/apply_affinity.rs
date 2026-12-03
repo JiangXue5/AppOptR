@@ -662,12 +662,24 @@ fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backo
         diag::CapVerdict::Unknown => {}
         diag::CapVerdict::NotCap => {
             // 组允许完整目标 → 不是组裁的，重写一次就能恢复
-            if after.subset_of(want)
-                && want.set_affinity(tid).is_ok()
-                && CpuSet::get_affinity(tid).is_some_and(|now| now == *want)
-            {
-                diag::note_widen_residual(tid, comm, want, after);
-                return;
+            let wrote = after.subset_of(want) && want.set_affinity(tid).is_ok();
+            if wrote {
+                let first = CpuSet::get_affinity(tid);
+                if first.is_some_and(|now| now == *want) {
+                    diag::note_widen_residual(tid, comm, want, after);
+                    return;
+                }
+                // 刚写完、回读不是目标，紧接着再读一次却是另一个集合：
+                // 两个瞬间给出两个答案，说明有组件和我们同时写这条线程。
+                // 这不是「组裁小」，落进「被裁剪」会让人以为内核在收窄；
+                // 也不能落退避——退避 30 秒等于把线程拱手让给它
+                if let Some(a) = first
+                    && let Some(b) = CpuSet::get_affinity(tid)
+                    && a != b
+                {
+                    diag::note_ineffective_race(tid, comm, want, &a, &b);
+                    return;
+                }
             }
             if may_backoff {
                 stuck_mark(tid, want);

@@ -748,14 +748,25 @@ fn main() {
             // 位，让本轮立刻跑一遍
             cgwatch::kick();
             let span = area.to_range_string();
-            crate::diag::tag(
-                "事件",
-                &format!(
-                    "系统桶 cpus 被改：{}；已按桶作废生效集合与退避（涉及 {}）",
-                    names.join(" "),
-                    if span.is_empty() { "—" } else { &span }
-                ),
-            );
+            if span.is_empty() {
+                // 只被原值重写：不作废任何东西，也就不能报「已作废」
+                crate::diag::tag(
+                    "事件",
+                    &format!(
+                        "系统桶 cpus 被写入但值未变：{}；未作废生效集合与退避（避免把 30 秒阶梯清成 0）",
+                        names.join(" ")
+                    ),
+                );
+            } else {
+                crate::diag::tag(
+                    "事件",
+                    &format!(
+                        "系统桶 cpus 被改：{}；已按桶作废生效集合与退避（涉及 {}）",
+                        names.join(" "),
+                        span
+                    ),
+                );
+            }
         }
 
         if let Some(es) = ebpf_state.as_mut() {
