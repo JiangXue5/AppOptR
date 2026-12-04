@@ -1,3 +1,12 @@
+### v3.3.13更新日志
+- **前端拆成五层，产物仍是单文件**：`web/index.html` 一直是一份 5.3k 行的单文件，改一处要靠肉眼找锚点。现在按依赖方向切成 model / platform / api / store / ui / views 五层（`web/src`，约 30 个片段），`node tools/build.mjs` 拼回 `index.html`——运行时仍然只有这一个文件，没有打包器、没有 npm 依赖
+- **取数函数不再顺手改界面**：`refreshStatus` / `loadCfg` / `loadRules` / `loadRt` / `getDiag` 只写状态，页面用 `sub(key)` 订阅重画。以前那七处 `if (S.tab === …) render…()` 是「同一个状态有多个隐式写者」的根源，也是两次「点了不翻面」的根
+- **主题与玻璃不再存 localStorage**：改由 `AppOpt.json` 的 `Settings` 承载，`GET /api/status` 下发，`POST /api/ui` 改一项落盘一次。localStorage 现在只剩访问令牌
+- **轮询按可见性分档**：后台不再整体停摆，改成 `max(周期, 30s)`；切回前台不补跑积压
+- **切页时旧响应不再覆盖新结果**：同一路径的读请求后者赢，网络抖动重试一次
+- **新增构建期自检**：`tools/check_web.mjs`（分层禁令、`fetch` 与 `localStorage` 单出口、`innerHTML` 白名单、字面量 px 棘轮、DOM 替身冒烟）、`tools/test_model.mjs`（model 层性质 + 快照 20 项）。违反即构建失败，不再靠 review 记住
+- **内部**：日志出口收成 `emit_line`、线程标签收成 `thread_label`，日志文本逐字不变；`push_event` 调用点 20 → 11，二次 `sink()` 的自锁结构上消失
+
 ### v3.3.12更新日志
 - **修复日志级别改了不生效**：`@log.level` 从 3.3.6 起就没真正落地过——解析出的档位只在「读不到配置内容」的兜底分支里被推进 `log::LEVEL`，而 Web 改级别走的是正常内容变更路径，发布配置时从不碰它。现象就是点「调试」toast 说已切换、档位还是常规，来源一直显示「默认」。现在两条发布路径与启动加载统一走 `apply_runtime_globals()`，切换后回读即为新档
 ### v3.3.11更新日志

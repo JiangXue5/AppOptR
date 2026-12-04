@@ -1,5 +1,18 @@
 # AppOptR 变更记录
 
+## 3.3.13（2026-12-04）
+
+**前端拆成五层、主题改存 AppOpt.json；日志出口归一**
+
+- **前端拆成五层，产物仍是单文件**：`web/index.html` 是一份 5.3k 行单文件，改一处要靠肉眼找锚点，也没有东西挡得住「model 里直接摸 document」这类越界。现在按依赖方向切成 model / platform / api / store / ui / views（`web/src`，约 30 个片段），`node tools/build.mjs` 按固定 MANIFEST 拼回 `index.html`——运行时仍然只有这一个文件，没有打包器、没有 npm 依赖。层序错一格在浏览器里只表现为白屏，所以在构建期断言（model → platform → api → store → ui → views，boot 必须最后）
+- **取数函数不再顺手改界面**：`refreshStatus` / `loadCfg` / `loadRules` / `loadRt` / `getDiag` 只写状态，页面用 `sub(key)` 订阅重画。以前那七处 `if (S.tab === …) render…()` 是「同一个状态有多个隐式写者」的根源——3.3.10「调度页开关点了不变」和 3.3.11「分段按钮点了回弹」都是它的分支
+- **主题与玻璃移出 localStorage**：改由 `Settings.theme` / `Settings.glass` 承载，`GET /api/status` 下发、`POST /api/ui` 改一项落盘一次。localStorage 现在只剩访问令牌（`appopt_token`），刷新后不再出现「面板记住、模块不知道」的两套状态
+- **轮询按可见性分档**：后台不再整体停摆，改成 `max(周期, 30s)`；切回前台不补跑积压的 job
+- **读请求同路径后者赢**：切页时旧响应不再覆盖新结果，网络抖动重试一次
+- **合入 3.3.11 的分段就地翻面**（`markSeg` / `paintSegs` / `recheckCfg`），并补上前后端字段绑定断言（`pin_writes` / `follow_merges` 等 9 个键两端都在）
+- **新增工具**：`tools/build.mjs`（固定片段顺序 + 层序断言）、`tools/check_web.mjs`（分层禁令、`fetch`/`localStorage` 单出口、`innerHTML` 白名单、字面量 px 棘轮、DOM 替身冒烟）、`tools/test_model.mjs`（model 层性质 + 标记快照）。`build.sh` 依次跑 build --check / check_web / test_web / test_model
+- **内部（3.4.0 批 1）**：日志出口收成 `emit_line`（`push_event` 调用点 20 → 11，二次 `sink()` 的自锁结构上消失）、线程标签收成 `thread_label`（三处手拼合一）。日志文本逐字不变，已用真机日志比对
+
 ## 3.3.12（2026-12-04）
 
 **修复日志级别改了不生效（3.3.6 起从未落地）**
