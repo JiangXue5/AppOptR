@@ -236,9 +236,7 @@ package() {
 	cp -r "$ROOT/module/META-INF" "$stage/"
 	cp "$ROOT/web/index.html" "$stage/webroot/index.html"
 	cp "$BIN_USR" "$stage/bin/$abi/AppOpt"
-	if [ "$SKIP_EBPF" -eq 0 ]; then
-		cp "$EBPF_OBJ" "$stage/bin/$abi/AppOpt-ebpf"
-	fi
+	cp "$EBPF_OBJ" "$stage/bin/$abi/AppOpt-ebpf"
 	chmod 0755 "$stage/bin/$abi/AppOpt"
 
 	mkdir -p "$OUT_DIR"
@@ -250,6 +248,9 @@ package() {
 	)
 	say "==> 模块包: $zipname"
 	unzip -l "$zipname" | sed 's/^/    /'
+	# 包必须带 eBPF 对象：少了它程序只能回退 /proc 轮询，而且面板上看不出原因
+	unzip -l "$zipname" | grep -q "bin/$abi/AppOpt-ebpf" ||
+		die "模块包缺少 bin/$abi/AppOpt-ebpf（跳过编译时也要复用已编好的对象）"
 }
 
 # ---------- 执行 ----------
@@ -257,7 +258,14 @@ EBPF_OBJ=""
 if [ "$SKIP_EBPF" -eq 0 ]; then
 	check_ebpf
 else
-	say "==> 跳过 eBPF 编译（--skip-ebpf），模块包将不含 AppOpt-ebpf"
+	# 跳过编译 ≠ 不发 eBPF：eBPF 源码没改时复用上次编好的对象。
+	# 3.3.8–3.3.10 就是这里直接跳过拷贝，架构包里没有 AppOpt-ebpf，
+	# 设备上 ebpf_init 找不到字节码，自动/手动都只能回退 /proc
+	EBPF_OBJ="$ROOT/AppOpt-ebpf/target/$EBPF_TRIPLE/release/AppOpt-ebpf"
+	[ -f "$EBPF_OBJ" ] || EBPF_OBJ="$ROOT/AppOpt-ebpf/prebuilt/AppOpt-ebpf"
+	[ -f "$EBPF_OBJ" ] ||
+		die "缺少 eBPF 产物（target 与 prebuilt 都没有），包必须带 AppOpt-ebpf，先在有 bpf-linker 的机器上编一次"
+	say "==> 跳过 eBPF 编译，复用 $(wc -c <"$EBPF_OBJ") 字节的对象"
 fi
 
 case "$ARCH" in

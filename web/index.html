@@ -3100,11 +3100,21 @@
         await loadCfg(true);
         renderCfg();
       });
+      /* 配置变了要就地刷新控件，不能只在设置页重画。
+         开关散落在设置页与调度页（高级设置：显式接管 / 跟随 / 强制绑核），
+         以前 loadCfg 只在 S.tab==="set" 时调 renderCfg，调度页那几颗开关
+         点了以后 toast 说「已开启」，界面还是一颗关着的开关 */
+      function paintCfg() {
+        document.querySelectorAll("[data-bk]").forEach((b) => setSw(b, bkState(b.dataset.bk)));
+        if (!S.cfg) return;
+        if (S.tab === "set") renderCfg();
+        if (S.tab === "sched") renderSg();
+      }
       async function loadCfg(quiet) {
         try {
           const d = await api("/api/config");
           S.cfg = d;
-          if (S.tab === "set") renderCfg();
+          paintCfg();
           return d;
         } catch (e) {
           if (!quiet) toast(e.message, { type: "err" });
@@ -3149,13 +3159,17 @@
           const k = b.dataset.bk,
             on = !bkState(k);
           const put = async () => {
+            /* 先翻界面再发请求：开关这种二态控件，等网络回来才动会让人以为没点上。
+               失败时 loadCfg 会把真实现状拉回来 */
+            setSw(b, on);
             try {
               await api("/api/behavior", { key: k, on: on });
               toast(on ? "已开启" : "已关闭");
               await loadCfg(true);
-              renderNames();
             } catch (e) {
               toast(e.message, { type: "err" });
+              await loadCfg(true).catch(() => {});
+              renderNames();
             }
           };
           /* 显式接管是危险项：它会把名单里的线程搬进本模块组，外部加核被削 */
@@ -4561,6 +4575,8 @@
           await api(ed.ep, body);
           await loadCfg(true);
           renderNames();
+          const inp = $(ed.inp);
+          if (inp) inp.value = "";
           toast("已更新");
         } catch (e) {
           toast(e.message, { type: "err" });

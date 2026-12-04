@@ -217,6 +217,12 @@ eq("三处列表都走 data-morebar", ["diag", "rules", "cand"].every((id) => ht
 eq("旧的 data-more 分页分支已删除", html.includes('closest("[data-more]")'), false);
 eq(".mb12 这类“宽度 100%+外边距”的旧工具类已删除", html.includes(".mb12 {"), false);
 
+/* 配置写入后必须就地重画：loadCfg 以前只在设置页调 renderCfg，
+   调度页的开关点了「已开启」但界面不动 */
+eq("loadCfg 统一走 paintCfg", /async function loadCfg\(quiet\)[\s\S]{0,220}paintCfg\(\)/.test(html), true);
+eq("paintCfg 无条件刷新开关", /function paintCfg\(\)[\s\S]{0,160}data-bk/.test(html), true);
+eq("开关先翻界面再发请求", html.includes("setSw(b, on);"), true);
+
 if (fails.length) {
   console.error("失败 " + fails.length + " 项，通过 " + pass + " 项\n");
   for (const f of fails) console.error("  ✗ " + f);
