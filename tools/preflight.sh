@@ -24,6 +24,9 @@ JC=$(python3 -c "import json;print(json.load(open('modules_update/AppOpt.json'))
 
 note "更新日志有本版条目"
 grep -q "### v$V更新日志" modules_update/changelog.md && ok "changelog 含 v$V" || bad "changelog 缺 v$V"
+# 设备端 changelog 与仓库权威 CHANGELOG 是两份文件：只查前者会让后者静默断档
+# （3.3.8–3.3.12 就是这么丢了五版）。两处都必须有本版，否则不算通过。
+grep -qE "^## $V[（(]" CHANGELOG.md && ok "CHANGELOG.md 含 $V" || bad "CHANGELOG.md 缺 $V（权威变更历史断档）"
 
 note "三份模块包内容"
 PKGS=("modules_update/线程优化v$V.zip" "dist/AppOpt-$V-arm64-v8a.zip" "dist/AppOpt-$V-x86_64.zip")
