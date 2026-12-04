@@ -190,13 +190,18 @@ eq("没有更多也不展开 → 不显示", moreBarHTML({ id: "x", total: 5, sh
 eq("空列表 → 不显示", moreBarHTML({ id: "x", total: 0, shown: 0 }), "");
 const collapsed = moreBarHTML({ id: "diag", total: 9, shown: 6, unit: "条" });
 eq("折叠态只有“显示更多”", collapsed.includes("显示更多（还有 3 条）") && !collapsed.includes("收起"), true);
-eq("折叠态走 block 变体", collapsed.includes('class="morebar block"'), true);
+eq("折叠态用统一 morebar", collapsed.includes('class="morebar"'), true);
 const expanded = moreBarHTML({ id: "diag", total: 9, shown: 6, unit: "条", expanded: true });
 eq("展开且还有更多 → 两个按钮", expanded.includes("显示更多（还有 3 条）") && expanded.includes("收起"), true);
 eq("展开态两个按钮都带 data-morebar", (expanded.match(/data-morebar="diag"/g) || []).length, 2);
 const onlyLess = moreBarHTML({ id: "diag", total: 6, shown: 6, unit: "条", expanded: true });
 eq("展开且没有更多 → 只有收起", onlyLess.includes("收起") && !onlyLess.includes("显示更多"), true);
-eq("row 变体", moreBarHTML({ id: "rules", total: 8, shown: 3, unit: "个", variant: "row" }).includes('class="morebar row"'), true);
+eq("同一套样式不再区分 row/block", moreBarHTML({ id: "rules", total: 8, shown: 3, unit: "个" }).includes('class="morebar"'), true);
+/* 收纳条与候选底栏都归到 .btn.md 这一档：42 高、卡片圆角、13.5 号字。
+   档位只写在 .btn.md 里，别在两处再各写一遍 */
+eq("收纳条按钮走 md 档", collapsed.includes('class="btn ghost md grow"'), true);
+eq(".morebar 不再自带尺寸档", /\.morebar \.btn \{[^}]*min-height/.test(html), false);
+eq("候选底栏与收纳条同列（8px 侧缝）", html.includes(".cand-foot { display: flex; gap: 8px; margin: 0 8px 12px; }"), true);
 
 /* 静态护栏：这四类写法一律不许再出现，出现即失败，不靠人眼 */
 const btnClasses = [...html.matchAll(/class="([^"]*)"/g)]

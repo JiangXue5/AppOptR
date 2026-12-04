@@ -510,7 +510,9 @@
          外面还有 --in 外边距，右侧会被 .card 的 overflow:hidden 裁成直角（#d-more 就这么被裁过） */
       .btn.block { display: flex; width: calc(100% - 2 * var(--in)); margin: 0 var(--in) 14px; }
       .btn.grow { flex: 1 1 0; min-width: 0; }
-      .btn.md { min-height: 42px; padding: 9px 16px; border-radius: 14px; font-size: 14px; }
+      /* 尺寸三档：46 主页脚（.btn 默认）/ 42 卡片操作行（md）/ 34 行内（sm）。
+         42 这一档同时服务列表收纳条与候选卡底栏，圆角取卡片半径，和卡片轮廓平行 */
+      .btn.md { min-height: 42px; padding: 6px 10px; border-radius: var(--r); font-size: 13.5px; white-space: nowrap; }
       .icon { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 14px; color: var(--sub); }
       .icon:active { background: var(--chip); }
       .icon svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -813,19 +815,20 @@
       .rrow .l2 { display: flex; align-items: center; gap: 12px; }
       .rrow .l2 .strip { flex: 1; }
       .rrow .l2 .c { flex-shrink: 0; font-size: 12.5px; color: var(--sub); }
-      /* 列表收纳条：诊断 / 规则 / 候选三处共用，只有 block 与 row 两个变体 */
-      .morebar { display: flex; gap: 8px; margin: 0 var(--in) 14px; }
+      /* 列表底栏：诊断 / 规则 / 候选三处共用同一形状。
+         它是“卡片内的操作行”而不是列表行：侧缝 8px（比行内 --in 稍宽），
+         圆角取卡片半径 --r，与卡片轮廓平行；尺寸档位统一在 .btn.md，这里不再写第二遍 */
+      .morebar { display: flex; gap: 8px; margin: 0 8px 12px; }
       .morebar:empty { display: none; }
       .morebar .btn { flex: 1 1 0; min-width: 0; }
-      .morebar.row { margin: 0; border-top: 1px solid var(--line2); }
-      .morebar.row .btn { border-radius: 0; min-height: 48px; }
       .cand { display: flex; flex-direction: column; gap: 6px; padding: 12px var(--in); }
       .cand + .cand { border-top: 1px solid var(--line2); }
       .cand-th { font-size: 14px; font-weight: 600; }
-      /* 底部操作行：两个按钮平分宽度。别用 .btn.wide —— 它的 width:100% 会盖掉这里的宽度，
-         再加上左右 margin 直接顶出卡片，右侧被 .card 的 overflow:hidden 裁成直角 */
-      .cand-foot { display: flex; gap: 8px; margin: 10px var(--in) 14px; }
-      .cand-foot .btn { flex: 1 1 0; min-width: 0; min-height: 42px; border-radius: 14px; font-size: 14px; white-space: nowrap; }
+      /* 底部操作行：与收纳条同一列、同一档位（.btn.md），两个按钮平分宽度。
+         别用 .btn.wide —— 它的 width:100% 会盖掉这里的宽度，再加上左右 margin
+         直接顶出卡片，右侧被 .card 的 overflow:hidden 裁成直角 */
+      .cand-foot { display: flex; gap: 8px; margin: 0 8px 12px; }
+      .cand-foot .btn { flex: 1 1 0; min-width: 0; }
 
       /* 5.3 调度 */
       .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-top: 12px; }
@@ -2237,6 +2240,7 @@
           ? btnHTML({
               label: "显示更多（还有 " + rest + " " + unit + "）",
               kind: "secondary",
+              size: "md",
               layout: "grow",
               attrs:
                 'data-morebar="' + o.id + '" data-act="more" aria-expanded="false"' +
@@ -2247,6 +2251,7 @@
           ? btnHTML({
               label: "收起",
               kind: "secondary",
+              size: "md",
               layout: "grow",
               attrs:
                 'data-morebar="' + o.id + '" data-act="less" aria-expanded="true"' +
@@ -2254,7 +2259,7 @@
             })
           : "";
         if (!more && !less) return "";
-        return '<div class="morebar ' + (o.variant === "row" ? "row" : "block") + '">' + more + less + "</div>";
+        return '<div class="morebar">' + more + less + "</div>";
       }
 
       /* 三处列表各自只声明“多显示多少 / 收回到多少”，样式与文案全在 moreBarHTML 里 */
@@ -3434,7 +3439,6 @@
           unit: "个",
           expanded: F.limit > PAGE,
           controls: "r-list",
-          variant: "row",
         });
         mount(box, html + more, html + more);
       }
@@ -4016,13 +4020,13 @@
                 unit: "条",
                 expanded: candAll,
                 controls: "r-cand",
-                variant: "row",
               })
             : "") +
           (items.length > 1
             ? '<div class="cand-foot">' +
               btnHTML({
                 label: "全部采纳 " + items.length + " 条",
+                size: "md",
                 layout: "grow",
                 attrs: 'id="cand-accept-all"',
               }) +
@@ -5025,7 +5029,6 @@
             unit: "条",
             expanded: DF.page > 1,
             controls: "d-th",
-            variant: "block",
           }),
           rows.length + "|" + DF.page,
         );
@@ -5051,8 +5054,6 @@
         less() {
           DF.page = 1;
           renderThreads();
-          const t = $("d-th");
-          if (t) t.scrollTop = 0;
         },
       };
       function diagText() {
