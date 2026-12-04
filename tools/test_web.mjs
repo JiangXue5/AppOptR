@@ -209,7 +209,10 @@ const btnClasses = [...html.matchAll(/class="([^"]*)"/g)]
   .filter((cs) => cs.includes("btn"));
 eq("没有 wide 与 mb* 同现", btnClasses.some((cs) => cs.includes("wide") && cs.some((c) => c.startsWith("mb"))), false);
 eq("手写 class=btn 数量不超过预算", (html.match(/class="btn/g) || []).length <= 16, true);
-eq("诊断底栏是容器不是按钮", html.includes('<div class="morebar" id="d-more">'), true);
+eq("诊断底栏是容器不是按钮", html.includes('<div id="d-more"></div>'), true);
+/* 容器自己不能再挂 .morebar：moreBarHTML 渲染出来的就是一条 .morebar，
+   两层套起来内层按 min-content 收缩，nowrap 长文案会从按钮两边溢出去（3.3.10 首包事故） */
+eq("诊断容器不挂 morebar 类", html.includes('<div class="morebar" id="d-more">'), false);
 eq("三处列表都走 data-morebar", ["diag", "rules", "cand"].every((id) => html.includes('MORE.' + id)), true);
 eq("旧的 data-more 分页分支已删除", html.includes('closest("[data-more]")'), false);
 eq(".mb12 这类“宽度 100%+外边距”的旧工具类已删除", html.includes(".mb12 {"), false);
