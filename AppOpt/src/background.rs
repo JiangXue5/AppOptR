@@ -35,7 +35,7 @@ const BACKGROUND_OOM: i32 = 700;
 const APP_CACHE_TTL: Duration = Duration::from_secs(1);
 const APP_CACHE_CAP: usize = 64;
 
-static APP_CACHE: Mutex<Option<HashMap<i32, (Instant, bool)>>> = Mutex::new(None);
+static APP_CACHE: Mutex<Option<HashMap<i32, (Instant, bool, u64)>>> = Mutex::new(None);
 
 /// 前后台判定要保持多久才允许翻转。
 ///
@@ -45,24 +45,30 @@ static APP_CACHE: Mutex<Option<HashMap<i32, (Instant, bool)>>> = Mutex::new(None
 /// 让「后台」这个结论站住 8 秒再翻，短抖动就被整段吃掉
 const FLIP_HOLD: Duration = Duration::from_secs(8);
 
-/// pid → (已确认的稳定状态, 与它不一致的原始值首次出现的时刻)。
-/// 第一个字段才是对外的结论，第二个字段只在翻转窗口里有意义
-static APP_STABLE: Mutex<Option<HashMap<i32, (bool, Option<Instant>)>>> = Mutex::new(None);
+/// pid → (进程启动时刻, 已确认的稳定状态, 与它不一致的原始值首次出现的时刻)。
+/// 第一个字段才是对外的结论，第三个字段只在翻转窗口里有意义。
+/// 启动时刻用来识别「同一个 pid 换了一个进程」——不带它，新进程会继承
+/// 旧进程的后台结论，最长 8 秒
+static APP_STABLE: Mutex<Option<HashMap<i32, (u64, bool, Option<Instant>)>>> = Mutex::new(None);
 
 /// 原始判定加滞回：与已确认状态不一致的读数必须连续出现 `FLIP_HOLD`，
 /// 才允许翻转。首次见到的进程直接以原始值为准，不额外等 8 秒
-fn with_hysteresis(pid: i32, raw: bool, now: Instant) -> bool {
+fn with_hysteresis(pid: i32, start: u64, raw: bool, now: Instant) -> bool {
     let mut guard = lock_ignore_poison(&APP_STABLE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= APP_CACHE_CAP {
-        map.retain(|_, (_, since)| since.is_some_and(|t| now.saturating_duration_since(t) < FLIP_HOLD));
+        map.retain(|_, (_, _, since)| since.is_some_and(|t| now.saturating_duration_since(t) < FLIP_HOLD));
+    }
+    // 启动时刻变了 = 这个号已经被另一个进程拿走，结论与滞回窗口全部作废
+    if map.get(&pid).is_some_and(|(s, _, _)| *s != start) {
+        map.remove(&pid);
     }
     match map.get_mut(&pid) {
         None => {
-            map.insert(pid, (raw, None));
+            map.insert(pid, (start, raw, None));
             raw
         }
-        Some((stable, pending)) => {
+        Some((_, stable, pending)) => {
             if *stable == raw {
                 *pending = None;
                 return *stable;
@@ -101,19 +107,25 @@ pub fn app_background(pid: i32) -> Option<bool> {
     {
         let mut guard = lock_ignore_poison(&APP_CACHE);
         let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(&(at, bg)) = map.get(&pid)
+        if let Some(&(at, bg, _)) = map.get(&pid)
             && now.saturating_duration_since(at) < APP_CACHE_TTL
         {
             return Some(bg);
         }
     }
-    let bg = with_hysteresis(pid, probe_background(pid)?, now);
+    // 先判定、再读身份：进程已退出时 `probe` 就失败了，省掉一次 /proc 读。
+    // 身份读失败（刚好退出）按 0 处理，这一轮结论照旧，下一轮按新进程重判
+    let raw = probe_background(pid)?;
+    let start = crate::lifecycle::identity_of(pid)
+        .map(|i| i.start_time)
+        .unwrap_or(0);
+    let bg = with_hysteresis(pid, start, raw, now);
     let mut guard = lock_ignore_poison(&APP_CACHE);
     let map = guard.get_or_insert_with(HashMap::new);
     if map.len() >= APP_CACHE_CAP {
-        map.retain(|_, (at, _)| now.saturating_duration_since(*at) < APP_CACHE_TTL);
+        map.retain(|_, (at, _, _)| now.saturating_duration_since(*at) < APP_CACHE_TTL);
     }
-    map.insert(pid, (now, bg));
+    map.insert(pid, (now, bg, start));
     Some(bg)
 }
 
@@ -228,16 +240,16 @@ mod tests {
     #[test]
     fn background_flip_needs_hold() {
         let t0 = Instant::now();
-        assert!(!with_hysteresis(7701, false, t0), "首次见到直接以原始值为准");
-        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(1)), "1 秒不够");
-        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(3)), "3 秒不够");
+        assert!(!with_hysteresis(7701, 42, false, t0), "首次见到直接以原始值为准");
+        assert!(!with_hysteresis(7701, 42, true, t0 + Duration::from_secs(1)), "1 秒不够");
+        assert!(!with_hysteresis(7701, 42, true, t0 + Duration::from_secs(3)), "3 秒不够");
         // 中途回到前台：待定计时清零，不能累计
-        assert!(!with_hysteresis(7701, false, t0 + Duration::from_secs(4)));
-        assert!(!with_hysteresis(7701, true, t0 + Duration::from_secs(8)), "重新计时");
-        assert!(with_hysteresis(7701, true, t0 + Duration::from_secs(17)));
+        assert!(!with_hysteresis(7701, 42, false, t0 + Duration::from_secs(4)));
+        assert!(!with_hysteresis(7701, 42, true, t0 + Duration::from_secs(8)), "重新计时");
+        assert!(with_hysteresis(7701, 42, true, t0 + Duration::from_secs(17)));
         // 翻转后同样要站住 8 秒才能回前台
-        assert!(with_hysteresis(7701, false, t0 + Duration::from_secs(18)));
-        assert!(!with_hysteresis(7701, false, t0 + Duration::from_secs(26)));
+        assert!(with_hysteresis(7701, 42, false, t0 + Duration::from_secs(18)));
+        assert!(!with_hysteresis(7701, 42, false, t0 + Duration::from_secs(26)));
     }
 
     #[test]

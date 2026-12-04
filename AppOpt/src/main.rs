@@ -14,6 +14,7 @@ mod cpuset;
 mod diag;
 mod diag_fmt;
 mod ebpf_mode;
+mod evict;
 mod lifecycle;
 mod load;
 mod log;
@@ -785,11 +786,45 @@ fn main() {
             } else {
                 Duration::from_millis(200)
             };
+            /// 单轮最多处理多少条事件。生产端在风暴时可以远超消费能力，
+            /// 不限上限会让主循环被事件永久占住，周期对账和 UI 一起停摆
+            const EVENT_BATCH: usize = 512;
             match es.event_rx.recv_timeout(wait) {
                 Ok(event) => {
-                    event_dispatch(&event, &cfg, es);
-                    while let Ok(event) = es.event_rx.try_recv() {
-                        event_dispatch(&event, &cfg, es);
+                    crate::ebpf_mode::Q_INFLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut batch: Vec<crate::ebpf_mode::EbpfProcEvent> =
+                        Vec::with_capacity(64);
+                    batch.push(event);
+                    while batch.len() < EVENT_BATCH {
+                        match es.event_rx.try_recv() {
+                            Ok(e) => {
+                                crate::ebpf_mode::Q_INFLIGHT
+                                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                batch.push(e);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    // 同一线程的同类事件只保留最后一条：批次内先 fork 后 exit
+                    // 这种同键事件，前一条的结论已经被后一条覆盖。保序不变
+                    let mut last: std::collections::HashMap<(i32, u32), usize> =
+                        std::collections::HashMap::new();
+                    for (i, e) in batch.iter().enumerate() {
+                        last.insert((e.tid, e.event_type), i);
+                    }
+                    for (i, e) in batch.iter().enumerate() {
+                        if last.get(&(e.tid, e.event_type)) != Some(&i) {
+                            continue;
+                        }
+                        event_dispatch(e, &cfg, es);
+                    }
+                    // 队列满过 = 有事件被丢：等价于「有线程被搬动」，做一次全量复核
+                    if crate::ebpf_mode::q_full_take() {
+                        crate::cgwatch::kick();
+                        // 限流交给 diag 的播报去重（同一句一分钟内只出一次）
+                        crate::diag::note_queue_full(
+                            crate::ebpf_mode::Q_DROP.load(std::sync::atomic::Ordering::Relaxed),
+                        );
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1001,6 +1036,8 @@ fn main() {
                 ebpf: ebpf_state.is_some(),
                 uptime: prog_start.elapsed().as_secs(),
                 dropped: DROPPED_TOTAL.load(Ordering::Relaxed),
+                q_drop: crate::ebpf_mode::Q_DROP.load(Ordering::Relaxed),
+                q_inflight: crate::ebpf_mode::Q_INFLIGHT.load(Ordering::Relaxed),
                 load,
             });
         }

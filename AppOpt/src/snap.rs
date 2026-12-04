@@ -170,6 +170,10 @@ pub fn invalidate_all() {
 
 /// 本轮内该路径的组现场。第一次调用读盘，之后返回克隆
 pub fn of(path: &str) -> GroupSnap {
+    debug_assert!(
+        !crate::diag::sink_held(),
+        "snap::of 可能读 cgroupfs，不应在 SINK 锁内调用"
+    );
     let t = tick();
     {
         let g = read_lock();

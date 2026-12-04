@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::io::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,6 +38,23 @@ pub const EBPF_EVENT_AFFINITY: u32 = 5;
 
 /// 运行期累计的 RingBuf 丢弃事件数，供 Web 状态展示
 pub static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 用户态事件队列上限。生产端（eBPF 读线程）不允许阻塞：满了就丢并记账，
+/// 由主循环置「需要全量重扫」兜底。以前是无界通道，厂商一次 boost 改几百
+/// 条线程时队列可以无限长，主循环被事件永久占住
+pub const Q_CAP: usize = 2048;
+
+/// 队列满而丢弃的事件数（与 RingBuf 侧的 `DROPPED_TOTAL` 分开：一个是内核丢、
+/// 一个是用户态丢，混在一起会掩盖真正的瓶颈）
+pub static Q_DROP: AtomicU64 = AtomicU64::new(0);
+/// 队列里大约还有多少条，给面板看。允许有偏差：只是观测，不参与决策
+pub static Q_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+/// 发生过队列满。主循环取走后做一次全量重扫，补偿丢掉的事件
+static Q_FULL: AtomicBool = AtomicBool::new(false);
+
+pub fn q_full_take() -> bool {
+    Q_FULL.swap(false, Ordering::Relaxed)
+}
 
 /// kprobe 改写监听的状态，供 Web 诊断展示：0 未尝试、1 已挂上、2 不可用
 pub static AFFINITY_PROBE: AtomicU8 = AtomicU8::new(0);
@@ -542,7 +559,7 @@ pub fn ebpf_init() -> Option<EbpfState> {
     // 可选能力：挂不上只影响「被改写后多久改回」，绑核本身照常
     attach_affinity_probe(&mut bpf);
 
-    let (tx, rx) = mpsc::channel::<EbpfProcEvent>();
+    let (tx, rx) = mpsc::sync_channel::<EbpfProcEvent>(Q_CAP);
     let wakeup_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if wakeup_fd < 0 {
         crate::diag_warn!("eBPF eventfd 创建失败，回退到 /proc 轮询");
@@ -571,7 +588,7 @@ pub fn ebpf_init() -> Option<EbpfState> {
 /// RingBuf 读取线程，epoll 阻塞等待事件 wakeup_fd 用于 Drop 唤醒退出
 fn ebpf_reader(
     mut ring_buf: aya::maps::RingBuf<aya::maps::MapData>,
-    tx: mpsc::Sender<EbpfProcEvent>,
+    tx: mpsc::SyncSender<EbpfProcEvent>,
     wakeup_fd: RawFd,
 ) {
     let name = CString::new("EbpfReader").unwrap();
@@ -624,9 +641,19 @@ fn ebpf_reader(
             if bytes.len() >= std::mem::size_of::<EbpfProcEvent>() {
                 let event: EbpfProcEvent =
                     unsafe { std::ptr::read_unaligned(bytes.as_ptr() as *const EbpfProcEvent) };
-                if tx.send(event).is_err() {
-                    unsafe { libc::close(epfd) };
-                    return;
+                // 绝不阻塞读线程：满就丢并记账，主循环下一轮做全量重扫兜底
+                match tx.try_send(event) {
+                    Ok(()) => {
+                        Q_INFLIGHT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        Q_DROP.fetch_add(1, Ordering::Relaxed);
+                        Q_FULL.store(true, Ordering::Relaxed);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        unsafe { libc::close(epfd) };
+                        return;
+                    }
                 }
             }
         }
@@ -1185,5 +1212,23 @@ mod tests {
         assert_ne!(old.policy_sig, new.policy_sig);
         let (changed, _) = cfg_diff(&old.pkg_sig, &new.pkg_sig);
         assert_eq!(changed, vec!["com.a".to_string()]);
+    }
+
+    /// 用户态队列必须有界：生产端满了只能丢，不能阻塞读线程
+    #[test]
+    fn event_queue_is_bounded() {
+        let (tx, _rx) = mpsc::sync_channel::<EbpfProcEvent>(2);
+        let ev = EbpfProcEvent {
+            pid: 1,
+            tid: 1,
+            comm: [0; 16],
+            event_type: EBPF_EVENT_AFFINITY,
+        };
+        assert!(tx.try_send(ev).is_ok());
+        assert!(tx.try_send(ev).is_ok());
+        assert!(
+            matches!(tx.try_send(ev), Err(mpsc::TrySendError::Full(_))),
+            "满员必须是 Full，而不是阻塞或静默成功"
+        );
     }
 }

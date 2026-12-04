@@ -378,12 +378,46 @@ struct Sink {
 
 static SINK: Mutex<Option<Sink>> = Mutex::new(None);
 static INIT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// 当前线程是否正持有 `SINK`。用来给「锁内不许做 IO」加 debug 断言：
+    /// 这类问题不会崩，只会让所有线程的日志一起排队，靠 review 守不住
+    static IN_SINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 本线程此刻是否持有全局日志锁。只给 `debug_assert` 用，release 不查询
+pub(crate) fn sink_held() -> bool {
+    IN_SINK.with(|c| c.get())
+}
+
+/// `SINK` 的守卫。除互斥外还负责置/清「正在持锁」标记
+struct SinkGuard(std::sync::MutexGuard<'static, Option<Sink>>);
+
+impl std::ops::Deref for SinkGuard {
+    type Target = Option<Sink>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SinkGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        IN_SINK.with(|c| c.set(false));
+    }
+}
 /// 最近一轮同步的分布。`Sink.tally` 会被周期摘要取走用于打印，
 /// 这份副本留给 Web 诊断与退出对照，不会被消费
 static LAST_TALLY: Mutex<Option<SyncTally>> = Mutex::new(None);
 
-fn sink() -> std::sync::MutexGuard<'static, Option<Sink>> {
+fn sink() -> SinkGuard {
     let mut guard = lock_ignore_poison(&SINK);
+    IN_SINK.with(|c| c.set(true));
     let now = Instant::now();
     guard.get_or_insert_with(|| Sink {
         stats: AffinityStats::default(),
@@ -407,7 +441,7 @@ fn sink() -> std::sync::MutexGuard<'static, Option<Sink>> {
         last_empty: None,
         thread_pkg: HashMap::new(),
     });
-    guard
+    SinkGuard(guard)
 }
 
 /// 启动块收尾：告诉读者「下面开始是运行日志」，并给出标签含义。
@@ -766,9 +800,14 @@ fn cpuset_detail(dir: &str, tid: i32) -> Vec<String> {
 
 /// cpuset 连续失败触发熔断。继续每秒重试既改变不了结果，又会在失败路径上
 /// 反复进内核（open/write），反而加重本已紧张的调度
-pub fn note_cpuset_tripped(err: Option<i32>, fails: u32, pause: Duration) {
+pub fn note_cpuset_tripped(
+    err: Option<i32>,
+    fails: u32,
+    pause: Duration,
+    scope: &str,
+) {
     let line = format!(
-        "cpuset: 连续 {} 次写入失败（{}），暂停 {} 秒不再尝试；绑定完全交给 sched_setaffinity",
+        "cpuset: {scope}连续 {} 次写入失败（{}），暂停 {} 秒不再尝试；绑定完全交给 sched_setaffinity",
         fails,
         err.map(errno_hint)
             .unwrap_or_else(|| "目录未建成".to_string()),
@@ -1363,6 +1402,8 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
 }
 
 fn read_thread_cpuset(tid: i32) -> String {
+    // 持着全局日志锁读 /proc：所有线程的日志都会排在后面
+    debug_assert!(!sink_held(), "read_thread_cpuset 不应在 SINK 锁内调用");
     fs::read_to_string(format!("/proc/{}/cpuset", tid))
         .ok()
         .map(|s| s.trim().to_string())
@@ -1425,13 +1466,17 @@ pub fn note_pin_conflict(pkg: &str, comm: &str) {
 }
 
 pub fn note_ineffective_race(tid: i32, comm: &str, want: &CpuSet, a: &CpuSet, b: &CpuSet) {
-    let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return };
-    s.stats.ineffective_race += 1;
-    s.counters.race += 1;
+    // 锁内只做计数与去重判定；读 /proc、读组生效集合、拼字符串都放到锁外。
+    // 这条路径在「外部组件抢写」时会被反复触发，持锁做 IO 会把全局日志堵住
     let key = format!("race{tid}@{}", want.to_range_string());
-    if !s.seen.retarget.insert(key) {
-        return;
+    {
+        let mut guard = sink();
+        let Some(s) = guard.as_mut() else { return };
+        s.stats.ineffective_race += 1;
+        s.counters.race += 1;
+        if !s.seen.retarget.insert(key) {
+            return;
+        }
     }
     let path = read_thread_cpuset(tid);
     let snap = crate::snap::of(&path);
@@ -1447,22 +1492,35 @@ pub fn note_ineffective_race(tid: i32, comm: &str, want: &CpuSet, a: &CpuSet, b:
         snap.evidence()
     );
     tag("竞争", &line);
-    push_event(s, line);
+    let mut guard = sink();
+    if let Some(s) = guard.as_mut() {
+        push_event(s, line);
+    }
 }
 
 pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
-    let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return };
-    s.stats.ineffective += 1;
-    s.counters.ineffective += 1;
-    if s.samples.ineffective.len() < 2 {
+    let (need_sample, pkg, is_main) = {
+        let mut guard = sink();
+        let Some(s) = guard.as_mut() else { return };
+        s.stats.ineffective += 1;
+        s.counters.ineffective += 1;
         let (pkg, is_main) = s
             .thread_pkg
             .get(&tid)
             .cloned()
             .unwrap_or_else(|| (String::new(), false));
-        let cpuset = read_thread_cpuset(tid);
-        let snap = crate::snap::of(&cpuset);
+        (s.samples.ineffective.len() < 2, pkg, is_main)
+    };
+    if !need_sample {
+        return;
+    }
+    // 现场采集放锁外：样例每个窗口最多 2 条，但这条路径本身是热路径，
+    // 不该让 /proc 与 cgroup 的读落在全局日志锁里
+    let cpuset = read_thread_cpuset(tid);
+    let snap = crate::snap::of(&cpuset);
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    if s.samples.ineffective.len() < 2 {
         s.samples.ineffective.push(Drift {
             tid,
             comm: comm.to_string(),
@@ -1781,25 +1839,31 @@ pub fn note_group_fix(tid: i32, dir: &str, comm: &str) {
 /// 「失败 / 无效参数」会让用户去查规则，而规则是对的；写成「改写」又会被
 /// 读成外部在反复冲掉绑定
 pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
-    let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return };
-    s.counters.retarget += 1;
-    s.stats.retarget += 1;
-    let (pkg, _) = s
-        .thread_pkg
-        .get(&tid)
-        .cloned()
-        .unwrap_or_else(|| (String::new(), false));
-    let name = match (comm.is_empty(), pkg.is_empty()) {
-        (true, _) => format!("tid {}", tid),
-        (false, true) => format!("{}({})", comm, tid),
-        (false, false) => format!("{}({})[{}]", comm, tid, pkg),
+    // 锁内只计数与去重；读组、拼字符串、写事件都在锁外。这条路径在
+    // 「规则与组长期无交集」时会反复触发，持锁做 IO 会拖住全局日志。
+    // 注意第一段必须单独成块：guard 不先释放，下面第二次 sink() 就是自锁
+    let name = {
+        let mut guard = sink();
+        let Some(s) = guard.as_mut() else { return };
+        s.counters.retarget += 1;
+        s.stats.retarget += 1;
+        let (pkg, _) = s
+            .thread_pkg
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), false));
+        let name = match (comm.is_empty(), pkg.is_empty()) {
+            (true, _) => format!("tid {}", tid),
+            (false, true) => format!("{}({})", comm, tid),
+            (false, false) => format!("{}({})[{}]", comm, tid, pkg),
+        };
+        // 同一线程同一目标只解释一次：换组之后结论确实变了，键里带上了实际集合
+        let key = format!("{}@{}>{}", name, want.to_range_string(), got.to_range_string());
+        if !s.seen.retarget.insert(key) {
+            return;
+        }
+        name
     };
-    // 同一线程同一目标只解释一次：换组之后结论确实变了，键里带上了实际集合
-    let key = format!("{}@{}>{}", name, want.to_range_string(), got.to_range_string());
-    if !s.seen.retarget.insert(key) {
-        return;
-    }
     let group = read_thread_cpuset(tid);
     let line = format!(
         "{} {} → {}（目标与所在组 {} 无交集，已按该组可用集合改写；下一轮按新组重新规划）",
@@ -1809,7 +1873,10 @@ pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
         group
     );
     tag("重绑", &line);
-    push_event(s, line);
+    let mut guard = sink();
+    if let Some(s) = guard.as_mut() {
+        push_event(s, line);
+    }
 }
 
 /// EINVAL 之后没能按当前组重写：把「为什么放弃」留成证据。
@@ -1819,16 +1886,19 @@ pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
 /// 重读也没收窄」和「收窄了但写不进去」——这两种的修法完全不同
 pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, why: crate::cpuset::Retarget) {
     use crate::cpuset::Retarget;
-    let mut guard = sink();
-    let Some(s) = guard.as_mut() else { return };
     let now = Instant::now();
-    if let Some(prev) = s.retarget_giveup.get(&tid)
-        && now.duration_since(*prev) < Duration::from_secs(60)
     {
-        return;
+        let mut guard = sink();
+        let Some(s) = guard.as_mut() else { return };
+        if let Some(prev) = s.retarget_giveup.get(&tid)
+            && now.duration_since(*prev) < Duration::from_secs(60)
+        {
+            return;
+        }
+        s.retarget_giveup.insert(tid, now);
     }
-    s.retarget_giveup.insert(tid, now);
-    // 证据与结论同源：都取本轮快照，不再自己读一次组
+    // 证据与结论同源：都取本轮快照，不再自己读一次组。采集必须在锁外——
+    // 这条路径在「规则与组长期无交集」时会每次重绑都触发一遍
     let path = read_thread_cpuset(tid);
     let snap = crate::snap::of(&path);
     let (label, detail) = match why {
@@ -1859,7 +1929,10 @@ pub fn note_retarget_giveup(tid: i32, comm: &str, want: &CpuSet, why: crate::cpu
         snap.tick
     );
     tag("重绑", &line);
-    push_event(s, line);
+    let mut guard = sink();
+    if let Some(s) = guard.as_mut() {
+        push_event(s, line);
+    }
 }
 
 /// 比较一次在线 CPU 集合，变化说明发生了热插拔。
@@ -1903,6 +1976,52 @@ pub fn note_sched_failure(line: impl Into<String>) {
     note_sched(line);
 }
 
+/// 去重集合的窗口维护。
+///
+/// `Seen` 的 8 个 `HashSet` 在 `sink()` 里只建一次，之后没有任何地方清空；
+/// 键里带 `tid` 与目标集合串，随运行时长单调增长——常驻手机上跑几天就是
+/// MB 级，而且每次插入前都要先 `format!` 一遍。每个窗口收一次：
+/// 单个集合超上限就整表清空（它只影响「同一件事别重复解释」，代价只是
+/// 下一窗可能多说一句），`retarget` 直接按窗口清，放弃记录删过期项
+fn trim_seen(s: &mut Sink, now: Instant) {
+    const CAP: usize = 4096;
+    fn cap<T: std::hash::Hash + Eq>(set: &mut std::collections::HashSet<T>) {
+        if set.len() >= CAP {
+            set.clear();
+        }
+    }
+    cap(&mut s.seen.sysgroup);
+    cap(&mut s.seen.clip);
+    cap(&mut s.seen.clip_why);
+    cap(&mut s.seen.reset_why);
+    cap(&mut s.seen.group_fix);
+    cap(&mut s.seen.rule_hit);
+    cap(&mut s.seen.rule_hit_rule);
+    // 「本轮已经解释过这条线程」按窗口生效，跨窗口保留没有信息价值
+    s.seen.retarget.clear();
+    // 放弃记录只用于 60 秒节流：过期项不清就会按 tid 单调增长
+    s.retarget_giveup
+        .retain(|_, t| now.saturating_duration_since(*t) < Duration::from_secs(300));
+}
+
+/// 用户态事件队列满过一次。频率门由调用方（主循环）控制，这里只在
+/// 队列首次满、以及累计丢弃量翻倍时才播报，避免风暴期刷屏
+pub fn note_queue_full(dropped: u64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let last = LAST.load(std::sync::atomic::Ordering::Relaxed);
+    if last != u64::MAX && dropped < last.saturating_mul(2) {
+        return;
+    }
+    LAST.store(dropped, std::sync::atomic::Ordering::Relaxed);
+    tag(
+        "队列",
+        &format!(
+            "eBPF 事件队列已满（累计丢弃 {dropped} 条），已按全量复核补偿；\
+             厂商大批改掩码时才会出现，面板「Q丢弃」可查"
+        ),
+    );
+}
+
 fn push_event(s: &mut Sink, line: String) {
     if s.events.len() >= EVENT_CAP {
         s.events.pop_front();
@@ -1932,8 +2051,10 @@ fn push_event(s: &mut Sink, line: String) {
 /// 在 2.5.4~2.5.7 反复出现过三次，不能再靠措辞补救，只能靠布局
 pub fn periodic_summary(current: &SchedSnapshot) {
     crate::log::rotate();
+    let now = Instant::now();
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
+    trim_seen(s, now);
     let fails = std::mem::take(&mut s.counters.fail);
     let rewrites = std::mem::take(&mut s.counters.rewrite);
     let cpuset = std::mem::take(&mut s.counters.cpuset);
@@ -2009,6 +2130,21 @@ pub fn periodic_summary(current: &SchedSnapshot) {
         );
     }
     if cpuset > 0 {
+        // 熔断按「失败类 + 组」分片：这里必须说清是全局停了还是只有某个组停，
+        // 否则读者会以为整条 cpuset 通道都不可用
+        let paused_groups = crate::apply_affinity::paused_groups();
+        let scope = if crate::apply_affinity::cpuset_paused() {
+            "全局已暂停重试，等半开试探".to_string()
+        } else if paused_groups.is_empty() {
+            "仍在重试".to_string()
+        } else {
+            let list: Vec<String> = paused_groups
+                .iter()
+                .take(3)
+                .map(|(name, secs)| format!("{name}(剩 {secs}s)"))
+                .collect();
+            format!("组 {} 暂停重试，其余组照常", list.join("、"))
+        };
         tag(
             "失败",
             &format!(
@@ -2016,11 +2152,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 cpuset,
                 SUMMARY_GAP.as_secs(),
                 s.stats.cpuset_fail,
-                if crate::apply_affinity::cpuset_paused() {
-                    "已暂停重试，等半开试探"
-                } else {
-                    "仍在重试"
-                }
+                scope
             ),
         );
     }

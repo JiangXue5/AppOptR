@@ -48,6 +48,17 @@ const MAX_HEAD_TOTAL: usize = 16384;
 
 static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
 
+/// 连接计数的 RAII 守卫。`conn_handle` panic 时线程 unwind，尾行的
+/// `fetch_sub` 不会执行；计数只增不减，32 次之后所有连接被拒、面板失联。
+/// 用 Drop 兜住，不把一次 handler 崩溃升级成整个守护进程退出
+struct ConnGuard;
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Web API 的访问令牌。8889 只监听回环，但「能连回环」不等于「是用户本人」：
 /// 任何带 INTERNET 权限的本地应用都能直连，Host/Origin 校验对它们完全无效，
 /// 而守护进程是 root，替它办事就是提权。令牌由守护进程生成、以 0600 写入
@@ -71,8 +82,12 @@ pub struct WebStats {
     pub threads: usize,
     pub ebpf: bool,
     pub uptime: u64,
-    /// 运行期累计的 RingBuf 丢弃事件数
+    /// 运行期累计的 RingBuf 丢弃事件数（内核侧）
     pub dropped: u64,
+    /// 用户态事件队列满而丢弃的条数（与 `dropped` 分开：一个是内核丢、一个是消费不过来）
+    pub q_drop: u64,
+    /// 队列里大约还有多少条（观测值，允许偏差）
+    pub q_inflight: u64,
     /// 三簇（e/p/hp）实时占用百分比，-1 = 尚未建立基线
     pub load: [i8; 3],
 }
@@ -279,8 +294,10 @@ pub fn web_start() -> bool {
                 continue;
             }
             thread::spawn(move || {
+                // RAII：handler 里 panic 会 unwind 跳过原来的尾行递减，32 次
+                // 之后面板永久失联。用 guard 把递减绑在作用域上
+                let _conn = ConnGuard;
                 conn_handle(stream);
-                ACTIVE_CONNS.fetch_sub(1, Ordering::AcqRel);
             });
         }
     });
@@ -690,6 +707,8 @@ fn status_json() -> String {
         ebpf: false,
         uptime: 0,
         dropped: 0,
+        q_drop: 0,
+        q_inflight: 0,
         load: [-1; 3],
     });
     json!({
@@ -718,6 +737,8 @@ fn status_json() -> String {
         "hit_pkgs": s.hit_pkgs,
         "threads": s.threads,
         "dropped": s.dropped,
+        "q_drop": s.q_drop,
+        "q_inflight": s.q_inflight,
         "total_procs": sys_procs(),
         "interval": CHECK_INTERVAL.load(Ordering::Relaxed).max(1),
         "e_core": topo.map(|t| t.e_core.to_range_string()).unwrap_or_default(),
@@ -1314,6 +1335,7 @@ fn diag_json() -> String {
             "other": d.aff.other,
             "cpuset_fail": d.aff.cpuset_fail,
             "cpuset_paused": crate::apply_affinity::cpuset_paused(),
+            "cpuset_paused_groups": crate::apply_affinity::paused_groups(),
             "clip": d.aff.clip,
             "reset": d.aff.reset,
             // 与日志里的「桶重设 / 已写宽」同名同义：面板这三格必须能和
@@ -2480,5 +2502,19 @@ mod tests {
         assert!(token_shape_ok("0123456789abcdef0123456789abcdef"));
         assert!(!token_shape_ok("0123456789abcdef0123456789abcde\""));
         assert!(!token_shape_ok("0123456789abcdef0123456789abcde\n"));
+    }
+
+    /// 连接计数必须随作用域回收：handler panic 时也要递减，
+    /// 否则 32 次崩溃之后面板永久失联
+    #[test]
+    fn conn_guard_releases_on_panic() {
+        ACTIVE_CONNS.store(0, Ordering::Relaxed);
+        let h = thread::spawn(|| {
+            ACTIVE_CONNS.fetch_add(1, Ordering::AcqRel);
+            let _g = ConnGuard;
+            panic!("模拟 handler 崩溃");
+        });
+        let _ = h.join();
+        assert_eq!(ACTIVE_CONNS.load(Ordering::Relaxed), 0);
     }
 }

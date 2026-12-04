@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cpuset::CpuSet;
+use crate::lifecycle::TaskIdentity;
 use crate::lock_ignore_poison;
 
 /// 收敛阈值：分配占比回到容量的最大相对误差。
@@ -249,25 +250,43 @@ fn lambda_veto(ctx: &Context, h: &Hint) -> Option<Veto> {
 
 // ---- 冷却表：只记「最近由 λmod 迁过谁」----
 
-static GATE: Mutex<Option<HashMap<i32, Instant>>> = Mutex::new(None);
+static GATE: Mutex<Option<HashMap<i32, (Instant, Option<TaskIdentity>)>>> = Mutex::new(None);
 
-/// 这条线程此刻能不能被 λmod 迁
+/// 这条线程此刻能不能被 λmod 迁。
+///
+/// **先查表、命中才验身份**：这个函数在规划循环里对每条受管线程求值
+/// （`cache.rs:615/933`，真机 1500+ 线程 × 每 6 秒一轮 ≈ 260 次/秒），
+/// 每次都为查身份读一遍 `/proc/<tid>/stat` 会把一轮规划拖长几十毫秒。
+/// 命中是低频的（只有 60 秒内被 λmod 迁过的线程），代价才可忽略
 pub fn cooling_ok(tid: i32, now: Instant) -> bool {
-    let guard = lock_ignore_poison(&GATE);
-    match guard.as_ref().and_then(|m| m.get(&tid)) {
-        Some(t) => now.duration_since(*t) >= LAMBDA_COOLDOWN,
-        None => true,
+    let rec = {
+        let guard = lock_ignore_poison(&GATE);
+        guard.as_ref().and_then(|m| m.get(&tid).copied())
+    };
+    let Some((at, id)) = rec else { return true };
+    // 号被复用：旧线程的冷却不能算到新线程头上。身份当时没读到（None）
+    // 就只剩时间判据——那是唯一无法验证的情形，不额外制造误放行
+    if let Some(id) = id
+        && !crate::lifecycle::identity_of(tid).is_some_and(|n| n.same_thread(&id))
+    {
+        lock_ignore_poison(&GATE).as_mut().map(|m| m.remove(&tid));
+        return true;
     }
+    now.duration_since(at) >= LAMBDA_COOLDOWN
 }
 
 /// λmod 的迁移真的写下去了：开始计时
 pub fn note_applied(tid: i32, now: Instant) {
+    let id = crate::lifecycle::identity_of(tid);
     let mut guard = lock_ignore_poison(&GATE);
     let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MAX_TRACKED {
-        map.clear();
-    }
-    map.insert(tid, now);
+    crate::evict::make_room(
+        map,
+        MAX_TRACKED,
+        |(at, _)| now.saturating_duration_since(*at) < LAMBDA_COOLDOWN,
+        |(at, _)| *at,
+    );
+    map.insert(tid, (now, id));
 }
 
 pub fn clear() {
@@ -545,6 +564,36 @@ mod tests {
         assert!(!cooling_ok(101, now + Duration::from_secs(5)));
         assert!(cooling_ok(101, now + LAMBDA_COOLDOWN));
         assert!(cooling_ok(102, now), "别的线程不受影响");
+        clear();
+    }
+
+    /// 号复用：同一个 tid 换了线程（start_time 不同）时，冷却必须作废。
+    /// 用真实存在的 tid（本进程主线程）才能让 `identity_of` 读到身份
+    #[test]
+    fn cooldown_not_inherited_after_tid_reuse() {
+        let tid = std::process::id() as i32;
+        let Some(id) = crate::lifecycle::identity_of(tid) else {
+            return; // 沙箱里 /proc 不可读时跳过，不制造假失败
+        };
+        let now = Instant::now();
+        clear();
+        {
+            let mut g = lock_ignore_poison(&GATE);
+            let m = g.get_or_insert_with(HashMap::new);
+            m.insert(tid, (now, Some(id)));
+        }
+        assert!(!cooling_ok(tid, now + Duration::from_secs(5)), "同一条线程仍受限");
+        // 换一份 start_time：模拟这个号被新线程拿走
+        let reused = TaskIdentity {
+            tid: id.tid,
+            tgid: id.tgid,
+            start_time: id.start_time.wrapping_add(1),
+        };
+        {
+            let mut g = lock_ignore_poison(&GATE);
+            g.as_mut().unwrap().insert(tid, (now, Some(reused)));
+        }
+        assert!(cooling_ok(tid, now + Duration::from_secs(5)), "身份不符应作废");
         clear();
     }
 }

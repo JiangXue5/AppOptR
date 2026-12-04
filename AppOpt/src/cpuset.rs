@@ -354,6 +354,10 @@ pub fn thread_cgroup_counted(tid: i32) -> Option<String> {
 /// 组路径（`/top-app` 这类）对应的生效集合。优先用内核导出值，
 /// 读不到再按父链交集自己算
 pub fn group_effective(path: &str) -> Option<String> {
+    debug_assert!(
+        !crate::diag::sink_held(),
+        "group_effective 读 cgroupfs，不应在 SINK 锁内调用"
+    );
     let dir = format!("/dev/cpuset{}", path.trim_end_matches('/'));
     effective_at(&dir)
 }
@@ -407,6 +411,10 @@ pub fn read_group_files(path: &str) -> (Option<String>, Option<String>, bool) {
 /// 「差集来自组集合」，用户去翻组目录却发现 `cpus=0-7` 的情况——
 /// 那时结论是错的，真正原因是 CPU 在 online 里却不可调度
 pub fn group_evidence(path: &str) -> (Option<String>, Option<String>, bool) {
+    debug_assert!(
+        !crate::diag::sink_held(),
+        "group_evidence 读 cgroupfs，不应在 SINK 锁内调用"
+    );
     let p = path.trim();
     if p.is_empty() || p == "-" {
         return (None, None, false);

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use crate::apply_affinity::{AffinityOutcome, ApplyReason, affinity_apply};
 use crate::config::AppConfig;
 use crate::cpuset::{CpuSet, SysGroup};
+use crate::lifecycle::TaskIdentity;
 use crate::rule_match::{comm_to_pkg, thread_affinity};
 
 pub struct TaskEntry {
@@ -291,25 +292,32 @@ const MIG_GAP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 迁组限流表。放全局而不是 `ProcCache` 里：两条落地路径（事件与周期）
 /// 在不同位置持有 `&mut self`，方法调用会撞借用
-static MIG: std::sync::Mutex<Option<HashMap<i32, std::time::Instant>>> =
+static MIG: std::sync::Mutex<Option<HashMap<i32, (std::time::Instant, Option<TaskIdentity>)>>> =
     std::sync::Mutex::new(None);
 
 /// 该线程是否在 5 秒内刚迁过组。调用即记账：不论这次迁组成功与否，
-/// 都要等满 5 秒——组间迁移失败的 EINVAL 重试同样有成本
+/// 都要等满 5 秒——组间迁移失败的 EINVAL 重试同样有成本。
+///
+/// 号复用后新线程不该继承这条限流：命中时验一次身份，不一致就作废。
+/// 命中率极低，`/proc` 读取的代价只落在这条路径上
 fn mig_recent(tid: i32) -> bool {
     let now = std::time::Instant::now();
     let mut g = crate::lock_ignore_poison(&MIG);
     let map = g.get_or_insert_with(HashMap::new);
-    if let Some(t) = map.get(&tid)
-        && now.duration_since(*t) < MIG_GAP
-    {
-        return true;
+    if let Some(&(at, id)) = map.get(&tid) {
+        // 身份当时读不到（None）就只剩时间判据
+        let same = id.is_none_or(|id| {
+            crate::lifecycle::identity_of(tid).is_some_and(|n| n.same_thread(&id))
+        });
+        if !same {
+            map.remove(&tid);
+        } else if now.duration_since(at) < MIG_GAP {
+            return true;
+        }
     }
-    // 线程号复用会让表缓慢增长；超过上限整表清空，代价只是少限一次流
-    if map.len() > 4096 {
-        map.clear();
-    }
-    map.insert(tid, now);
+    // 满表丢最旧的 1/4，不清空：清空等于把所有线程的限流同时解除
+    crate::evict::make_room(map, 4096, |(at, _)| now.duration_since(*at) < MIG_GAP, |(at, _)| *at);
+    map.insert(tid, (now, crate::lifecycle::identity_of(tid)));
     false
 }
 

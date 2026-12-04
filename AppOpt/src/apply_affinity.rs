@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::FileExt;
@@ -164,29 +164,117 @@ impl Breaker {
     }
 }
 
-static BREAKER: Mutex<Breaker> = Mutex::new(Breaker::new());
-
-fn cpuset_gate() -> bool {
-    lock_ignore_poison(&BREAKER).gate(Instant::now())
+/// 熔断作用域。全局只留给「连 base 都写不进」这类挂载/权限级故障；
+/// 单个子组不可用只停这个组，不能让一个包的 `NoDir` 把其他包的绑定一起停掉
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Scope {
+    Global,
+    Group(String),
 }
 
-fn cpuset_ok() {
-    lock_ignore_poison(&BREAKER).ok();
+/// 组名取路径最后一段。`dir` 是相对 base 的目录名（`4-6`、`top-app`）
+fn group_name(dir: &str) -> Option<String> {
+    let name = dir.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    (!name.is_empty()).then(|| name.to_string())
 }
 
-fn cpuset_failed(err: Option<i32>) {
-    let mut b = lock_ignore_poison(&BREAKER);
-    let announce = b.failed(Instant::now());
-    let pause = b.pause();
-    drop(b);
-    if announce {
-        diag::note_cpuset_tripped(err, CPUSET_TRIP_FAILS, pause);
+fn scope_of(f: CpusetFail, dir: &str) -> Option<Scope> {
+    match f {
+        // 单线程与目标组无交集：一条线程的问题，不算通道故障（维持原判）
+        CpusetFail::Target(_) => None,
+        // 连 base 都写不进 = 挂载或权限级，整条 cpuset 通道都该停
+        CpusetFail::Base(_) => Some(Scope::Global),
+        CpusetFail::NoDir => match group_name(dir) {
+            Some(name) => Some(Scope::Group(name)),
+            None => Some(Scope::Global),
+        },
     }
 }
 
-/// cpuset 是否处于熔断暂停中，供摘要行说明「没在重试」而不是「没失败」
+struct Breakers {
+    global: Breaker,
+    groups: HashMap<String, Breaker>,
+}
+
+impl Breakers {
+    fn new() -> Self {
+        Self {
+            global: Breaker::new(),
+            groups: HashMap::new(),
+        }
+    }
+}
+
+static BREAKERS: Mutex<Option<Breakers>> = Mutex::new(None);
+
+fn with_breakers<R>(f: impl FnOnce(&mut Breakers) -> R) -> R {
+    let mut guard = lock_ignore_poison(&BREAKERS);
+    f(guard.get_or_insert_with(Breakers::new))
+}
+
+/// 该目录此刻能否写组。组级优先，组通过再问全局
+fn cpuset_gate(dir: &str) -> bool {
+    let now = Instant::now();
+    with_breakers(|b| {
+        if let Some(name) = group_name(dir)
+            && let Some(g) = b.groups.get_mut(&name)
+            && !g.gate(now)
+        {
+            return false;
+        }
+        b.global.gate(now)
+    })
+}
+
+/// 这一组写成功了：组级熔断立即解除。**必须带 dir**，否则组级永远不会恢复
+fn cpuset_ok(dir: &str) {
+    with_breakers(|b| {
+        if let Some(name) = group_name(dir) {
+            b.groups.remove(&name);
+        }
+        b.global.ok();
+    })
+}
+
+fn cpuset_failed(f: CpusetFail, dir: &str) {
+    let Some(scope) = scope_of(f, dir) else { return };
+    let now = Instant::now();
+    let (announce, pause) = with_breakers(|b| match &scope {
+        Scope::Global => (b.global.failed(now), b.global.pause()),
+        Scope::Group(name) => {
+            let g = b.groups.entry(name.clone()).or_insert_with(Breaker::new);
+            (g.failed(now), g.pause())
+        }
+    });
+    if announce {
+        let scope_text = match &scope {
+            Scope::Global => String::new(),
+            Scope::Group(name) => format!("组 {name} "),
+        };
+        diag::note_cpuset_tripped(f.errno(), CPUSET_TRIP_FAILS, pause, &scope_text);
+    }
+}
+
+/// 全局熔断是否暂停中（挂载/权限级）。供摘要说明「没在重试」而不是「没失败」
 pub fn cpuset_paused() -> bool {
-    lock_ignore_poison(&BREAKER).paused(Instant::now())
+    with_breakers(|b| b.global.paused(Instant::now()))
+}
+
+/// 正在暂停的组（组名、剩余秒数），按名字排序。给摘要行与面板用
+pub fn paused_groups() -> Vec<(String, u64)> {
+    let now = Instant::now();
+    with_breakers(|b| {
+        let mut v: Vec<(String, u64)> = b
+            .groups
+            .iter()
+            .filter_map(|(name, g)| {
+                let until = g.until?;
+                (until > now).then(|| (name.clone(), until.duration_since(now).as_secs()))
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
+    })
 }
 
 /// 写进去又被裁掉的线程。这类线程每轮都会「读回不一致 → 再写 → 还是不一致」，
@@ -214,6 +302,9 @@ struct StuckRec {
     /// 落退避时线程所在的组（形如 `/top-app`）。桶变更只该放开这个桶的
     /// 记录，不能因为一次 `top-app` 的 cpus 重写就把 background 的阶梯清掉
     bucket: String,
+    /// 落退避时的线程身份。号复用后新线程不该继承旧线程的阶梯；
+    /// 落记录那一刻读不到身份就存 `None`，只按时间判据
+    identity: Option<crate::lifecycle::TaskIdentity>,
 }
 
 static STUCK: Mutex<Option<std::collections::HashMap<i32, StuckRec>>> = Mutex::new(None);
@@ -235,6 +326,13 @@ fn stuck_hit(tid: i32, target: &CpuSet) -> bool {
     let Some(rec) = map.get(&tid) else {
         return false;
     };
+    // 号被复用：旧线程「写不进」的结论对新线程不成立
+    if let Some(id) = rec.identity
+        && !crate::lifecycle::identity_of(tid).is_some_and(|n| n.same_thread(&id))
+    {
+        map.remove(&tid);
+        return false;
+    }
     if rec.cpus != *target {
         // 目标变了：上次「写不进」的结论对新目标不成立
         map.remove(&tid);
@@ -254,6 +352,7 @@ fn stuck_mark(tid: i32, target: &CpuSet) {
         let now = Instant::now();
         map.retain(|_, r| r.until > now);
     }
+    let identity = crate::lifecycle::identity_of(tid);
     let hits = map
         .get(&tid)
         .filter(|r| r.cpus == *target)
@@ -268,6 +367,7 @@ fn stuck_mark(tid: i32, target: &CpuSet) {
             cpus: *target,
             hits,
             bucket,
+            identity,
         },
     );
 }
@@ -770,11 +870,11 @@ pub fn affinity_apply(
     let mut group_written = false;
     if topo.cpuset_enabled
         && let Some(dir) = cpuset_dir
-        && cpuset_gate()
+        && cpuset_gate(dir)
     {
         match write_task(dir, tid, topo) {
             Ok(()) => {
-                cpuset_ok();
+                cpuset_ok(dir);
                 group_written = true;
                 // 只有真的写进去了才报「已补写」：写组失败会走下面的
                 // note_cpuset_failure，两句话不能同时出现
@@ -788,7 +888,7 @@ pub fn affinity_apply(
                 // 无交集（规则要 4-6、线程被压在 0-3），几十个线程各撞一次就把
                 // 整条 cpuset 通道停 2 分钟，是明显的误伤
                 if !matches!(f, CpusetFail::Target(_)) {
-                    cpuset_failed(f.errno());
+                    cpuset_failed(f, dir);
                 }
             }
         }
@@ -936,6 +1036,27 @@ pub(crate) fn proc_walk_set(
 
 #[cfg(test)]
 mod tests {
+    /// 熔断作用域隔离：一个组不可用不应停掉别的组；只有 Base 级才全局停
+    #[test]
+    fn breaker_scopes_isolate_groups() {
+        *lock_ignore_poison(&BREAKERS) = None;
+        for _ in 0..CPUSET_TRIP_FAILS {
+            cpuset_failed(CpusetFail::NoDir, "4-6");
+        }
+        assert!(!cpuset_gate("4-6"), "失败组应暂停");
+        assert!(cpuset_gate("0-3"), "其它组不受影响");
+        assert!(!cpuset_paused(), "组级熔断不应升级为全局暂停");
+        cpuset_ok("4-6");
+        assert!(cpuset_gate("4-6"), "成功一次即解除该组");
+
+        for _ in 0..CPUSET_TRIP_FAILS {
+            cpuset_failed(CpusetFail::Base(libc::EACCES), "");
+        }
+        assert!(cpuset_paused(), "base 写不进 = 全局暂停");
+        assert!(!cpuset_gate("0-3"), "全局暂停覆盖所有组");
+        *lock_ignore_poison(&BREAKERS) = None;
+    }
+
     use super::*;
 
     /// 内核 pid_max 上限 4194304，更大的 tid 必然不存在
@@ -1102,6 +1223,7 @@ mod tests {
                     cpus: blocked,
                     hits: 1,
                     bucket: "/top-app".to_string(),
+                    identity: None,
                 },
             );
         }
