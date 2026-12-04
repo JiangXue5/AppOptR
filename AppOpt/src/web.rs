@@ -1311,46 +1311,9 @@ fn config_json() -> String {
 
 /// 诊断面板数据。线程表取自主循环每 5 秒发布一次的快照，
 /// 因此这里的 `actual` 最多滞后 5 秒，够用来发现「一直没绑上」
-fn diag_json() -> String {
-    let d = diag::snapshot();
-    let gc = crate::cpuset::eff_cache_stat();
-    let pmu_snap = crate::pmu::snapshot();
-    let scan = crate::proc_mode::metrics();
-    let snap = lock_ignore_poison(&SCHED_SNAPSHOT)
-        .clone()
-        .unwrap_or_default();
-    let threads: Vec<Value> = d
-        .threads
-        .iter()
-        .map(|t| {
-            json!({
-                "tid": t.tid,
-                "pkg": t.pkg,
-                "comm": t.comm,
-                "expect": t.expect,
-                "actual": t.actual,
-                "ok": t.ok,
-                "bg": t.bg,
-            })
-        })
-        .collect();
-    let jank: Vec<Value> = d
-        .jank
-        .iter()
-        .map(|j| {
-            json!({
-                "tid": j.tid,
-                "comm": j.comm,
-                "wait_ms": (j.wait_ms * 10.0).round() / 10.0,
-                "total_wait_ms": (j.total_wait_ms * 10.0).round() / 10.0,
-                "switches": j.switches,
-                "affinity": j.affinity,
-                "cpu": j.cpu,
-            })
-        })
-        .collect();
+/// 亲和性统计：字段与日志周期行必须逐个对得上，改字段先看 diag_fmt。
+fn diag_affinity(d: &diag::Snapshot) -> Value {
     json!({
-        "affinity": {
             "calls": d.aff.calls,
             "writes": d.aff.writes,
             "noop": d.aff.noop,
@@ -1401,8 +1364,12 @@ fn diag_json() -> String {
             })).collect::<Vec<_>>(),
             // 0 未尝试（/proc 模式）、1 已挂 kprobe、2 不可用
             "affinity_probe": crate::ebpf_mode::AFFINITY_PROBE.load(std::sync::atomic::Ordering::Relaxed),
-        },
-        "s7": {
+    })
+}
+
+/// S7 负载感知的当前状态。
+fn diag_s7(snap: &crate::sched::SchedSnapshot) -> Value {
+    json!({
             "mode": snap.mode,
             "state": snap.state,
             "skip": snap.skip.to_vec(),
@@ -1412,9 +1379,12 @@ fn diag_json() -> String {
             "moved": snap.moved,
             "failed": snap.failed,
             "blocked": snap.blocked,
-        },
-        // /proc 扫描成本：回答「定时对账到底贵不贵、贵在哪一段」
-        "scan": {
+    })
+}
+
+/// /proc 扫描成本：回答「定时对账到底贵不贵、贵在哪一段」。
+fn diag_scan(scan: &crate::proc_mode::ScanMetrics) -> Value {
+    json!({
             "full_scans": scan.full_scans,
             "incremental": scan.incremental,
             "worst_ms": (scan.worst_full_us / 1000) as u64,
@@ -1425,19 +1395,23 @@ fn diag_json() -> String {
                 "tasks_ms": (scan.last_full.tasks_us / 1000) as u64,
                 "total_ms": (scan.last_full.total_us / 1000) as u64,
             },
-        },
-        // 组生效集合缓存：命中率回答「5 秒 TTL 够不够」，容量回答「会不会
-        // 一直在淘汰」。两项都只观察，不参与判定
-        "group_cache": {
+    })
+}
+
+/// 组生效集合缓存：命中率回答「5 秒 TTL 够不够」，容量回答「会不会一直淘汰」。
+fn diag_group_cache(gc: &crate::cpuset::EffCacheStat) -> Value {
+    json!({
             "hit": gc.hit,
             "miss": gc.miss,
             "size": gc.size,
             "cap": 128,
             "ttl_s": 5,
-        },
-        // 账本条数 vs 缓存受管数。两者应当接近：账本少说明登记漏了，
-        // 退出时这些线程的亲和性不会被还原；账本多说明有记录没清掉
-        "ledger": {
+    })
+}
+
+/// 账本条数 vs 缓存受管数：账本少＝登记漏了（退出不还原），账本多＝有记录没清。
+fn diag_ledger(d: &diag::Snapshot) -> Value {
+    json!({
             "records": crate::lifecycle::managed_count(),
             "recovery": crate::lifecycle::recovery_required(),
             "managed": d.tally.map_or(0, |t| t.total),
@@ -1448,11 +1422,12 @@ fn diag_json() -> String {
             // 落位率的分子分母会莫名其妙差一截
             "stuck": d.tally.map_or(0, |t| t.stuck),
             "known": d.tally.is_some(),
-        },
-        "jank": jank,
-        "pressure": d.pressure,
-        "threads": threads,
-        "pmu": {
+    })
+}
+
+/// PMU 采样与 Shadow 配额：只算不执行，字段名与日志同一套口径。
+fn diag_pmu(pmu_snap: &crate::pmu::PmuSnapshot) -> Value {
+    json!({
             "state": pmu_snap.state,
             "fds": pmu_snap.fds,
             "budget": pmu_snap.budget,
@@ -1506,7 +1481,59 @@ fn diag_json() -> String {
             // λmod：每层的影子价格与落层建议。同样只算不执行，
             // `share` 与 `rho` 都按「线程数占比」计，`cap_share` 才是算力加权
             "lambda": lambda_json(),
-        },
+    })
+}
+
+/// 诊断页的 JSON 总装。各区块已拆成独立函数，这里只取快照并拼装——
+/// 原来是一段 200 行的巨型字面量，改一个字段要滚半屏，B1 改接口时还得整段重读。
+fn diag_json() -> String {
+    let d = diag::snapshot();
+    let gc = crate::cpuset::eff_cache_stat();
+    let pmu_snap = crate::pmu::snapshot();
+    let scan = crate::proc_mode::metrics();
+    let snap = lock_ignore_poison(&SCHED_SNAPSHOT)
+        .clone()
+        .unwrap_or_default();
+    let threads: Vec<Value> = d
+        .threads
+        .iter()
+        .map(|t| {
+            json!({
+                "tid": t.tid,
+                "pkg": t.pkg,
+                "comm": t.comm,
+                "expect": t.expect,
+                "actual": t.actual,
+                "ok": t.ok,
+                "bg": t.bg,
+            })
+        })
+        .collect();
+    let jank: Vec<Value> = d
+        .jank
+        .iter()
+        .map(|j| {
+            json!({
+                "tid": j.tid,
+                "comm": j.comm,
+                "wait_ms": (j.wait_ms * 10.0).round() / 10.0,
+                "total_wait_ms": (j.total_wait_ms * 10.0).round() / 10.0,
+                "switches": j.switches,
+                "affinity": j.affinity,
+                "cpu": j.cpu,
+            })
+        })
+        .collect();
+    json!({
+        "affinity": diag_affinity(&d),
+        "s7": diag_s7(&snap),
+        "scan": diag_scan(&scan),
+        "group_cache": diag_group_cache(&gc),
+        "ledger": diag_ledger(&d),
+        "jank": jank,
+        "pressure": d.pressure,
+        "threads": threads,
+        "pmu": diag_pmu(&pmu_snap),
         "events": d.events,
     })
     .to_string()
