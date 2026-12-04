@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <!-- 只挡三类与现有功能完全无关的劫持：注入 <base> 改相对地址、object/embed
+         插件、表单外发。不设 default-src / script-src 是因为页面本身是内联脚本，
+         且 KernelSU/APatch 的 WebUI 会往页面注入自己的桥接脚本，严格白名单会把
+         它们一起拦掉（令牌自动读取就失效）。真正的严格 CSP 要先把 JS 拆成外链 -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="base-uri 'none'; object-src 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <!-- 首帧主题：只用系统偏好。localStorage 现在只放访问令牌，
+         用户显式选过的主题在配置读回来之后才生效（这里不再猜） -->
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f7f7" id="mtc" />
+    <title>AppOpt</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232f6fe4'/%3E%3Cpath d='M8 22l8-13 8 13' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+    <style>

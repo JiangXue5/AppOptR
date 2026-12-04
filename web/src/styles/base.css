@@ -1,0 +1,23 @@
+      /* ── 1 reset ──────────────────────────────────────────────── */
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      [hidden] { display: none !important; }
+      html, body { height: 100%; }
+      body {
+        font-family: var(--font);
+        background: var(--bg);
+        color: var(--fg);
+        font-size: 15px;
+        line-height: 1.45;
+        -webkit-tap-highlight-color: transparent;
+        overflow: hidden;
+        font-variant-numeric: tabular-nums;
+      }
+      button { cursor: pointer; border: none; background: none; color: inherit; font: inherit; text-align: left; }
+      a { color: var(--accent-ink); }
+      b, strong { font-weight: 600; }
+      ol { list-style-position: outside; }
+      input, select, textarea { font: inherit; color: var(--fg); }
+      :focus-visible { outline: 2px solid var(--accent-ink) !important; outline-offset: 2px; }
+      input:focus-visible, select:focus-visible, textarea:focus-visible { outline: none !important; }
+      @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+

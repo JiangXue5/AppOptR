@@ -1,0 +1,747 @@
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <div class="col">
+        <header class="top" id="topbar">
+          <span class="t"><i class="ta">AppOpt</i><i class="tb" id="t-pg">概览</i></span><span class="dot" id="dot" title="守护进程状态"></span
+          ><span class="r" id="top-sub"></span>
+        </header>
+        <div class="banner" id="banner" role="status" aria-live="polite" hidden>守护进程无响应，重试中…</div>
+        <main class="main">
+          <section class="page on" id="pg-over" data-pg="over" role="tabpanel" aria-labelledby="tb-over" tabindex="0">
+            <div class="wrap">
+              <h1 class="lt">概览</h1>
+              <div class="card">
+                <div class="hero" id="o-hero">
+                  <div class="l">
+                    <div class="m">
+                      <span class="badge" id="o-mode">—</span><span class="sub" id="o-uptime"></span>
+                    </div>
+                    <div class="verd" id="o-health">检查中</div>
+                    <div class="ver" id="o-ver"></div>
+                  </div>
+                  <div class="h"><b id="o-threads">—</b><span>受管线程</span></div>
+                </div>
+              </div>
+              <div class="card" id="o-att-card" hidden>
+                <div class="h2 ch">需注意</div>
+                <div class="att" id="o-att"></div>
+              </div>
+              <div class="card">
+                <div class="row pb4">
+                  <span class="k">核心拓扑</span><span class="v sub" id="o-topo-src">—</span>
+                </div>
+                <div class="cbody"><div class="strip" id="o-strip"></div></div>
+                <div class="leg">
+                  <span class="d e"></span><span class="nm">小核</span
+                  ><span class="mo" id="o-e">—</span><span class="n" id="o-en"></span>
+                </div>
+                <div class="leg" id="o-prow">
+                  <span class="d p"></span><span class="nm">大核</span
+                  ><span class="mo" id="o-p">—</span><span class="n" id="o-pn"></span>
+                </div>
+                <div class="leg">
+                  <span class="d hp"></span><span class="nm">超大核</span
+                  ><span class="mo" id="o-hp">—</span><span class="n" id="o-hpn"></span>
+                </div>
+                <div class="row pt8">
+                  <span class="k">cpuset</span><span class="v sub" id="o-cpuset">—</span>
+                </div>
+                <button class="topo-note" id="o-topo-note" hidden aria-expanded="false" aria-controls="o-topo-desc">
+                  核心层不足，语义核可能重合 <span class="a">›</span>
+                </button>
+                <div class="sub topo-desc" id="o-topo-desc" hidden>
+                  小核与超大核指向同一批核心，语义名仍可保存，但按实际 CPU 集合生效。
+                </div>
+                <details class="more">
+                  <summary>ⓘ 分层与指标说明</summary>
+                  <div class="mb">
+                    按频率/算力把 CPU 分成三档：小核（e-core，省电）、大核（p-core，主力）、超大核（hp-core，最强）。
+                    四簇机型上「大核」是中间两层的并集，所以只有三行。
+                    下面的「绑核符合率」=读回的内核亲和性仍等于规则要求的受管线程占比，掉到 90% 以下多半是后台被系统压到小核。
+                  </div>
+                </details>
+              </div>
+              <div class="card grid4">
+                <div class="stat"><b id="o-rules">0</b><span>规则</span></div>
+                <div class="stat"><b id="o-pkgs">0</b><span>覆盖应用</span></div>
+                <div class="stat"><b id="o-hit">0</b><span>命中应用</span></div>
+                <div class="stat"><b id="o-th">—</b><span>绑核符合率</span></div>
+              </div>
+              <div class="mini" id="o-mini"></div>
+            </div>
+          </section>
+          <section class="page" id="pg-rules" data-pg="rules" role="tabpanel" aria-labelledby="tb-rules" tabindex="0">
+            <div class="wrap">
+              <h1 class="lt">规则</h1>
+              <div class="rq">
+                <div class="search">
+                  <svg class="isvg" viewBox="0 0 24 24">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="M20 20l-3.5-3.5" /></svg
+                  ><input
+                    id="rq"
+                    placeholder="搜索应用，也可搜线程名"
+                    aria-label="搜索应用或线程名"
+                    autocomplete="off"
+                    spellcheck="false"
+                  /><button
+                    class="x"
+                    id="rq-x"
+                    hidden
+                    aria-label="清除"
+                  >
+                    ✕
+                  </button>
+                </div>
+                <div class="fchips" id="rq-f">
+                  <button class="fchip on" data-f="all">全部</button
+                  ><button class="fchip" data-f="rt">RT 已开</button
+                  ><button class="fchip" data-f="thread">含线程规则</button
+                  ><button class="fchip" data-f="pkg">仅包级</button>
+                </div>
+              </div>
+              <div id="r-note"></div>
+              <div id="r-bad"></div>
+              <div id="r-cand"></div>
+              <div class="rlist" id="r-list"></div>
+            </div>
+          </section>
+          <section class="page" id="pg-sched" data-pg="sched" role="tabpanel" aria-labelledby="tb-sched" tabindex="0">
+            <div class="wrap">
+              <h1 class="lt">调度</h1>
+              <div class="card pad" id="c-rt">
+                <div class="h2 mt0">实时优先级（RT）</div>
+                <div class="seg" id="seg-rt">
+                  <button data-rt="off">关闭</button><button data-rt="global">全部应用</button
+                  ><button data-rt="per_app">按规则开启</button>
+                </div>
+                <details class="st" id="rt-st" open>
+                  <summary><span class="t" id="rt-state">—</span></summary>
+                  <div id="rt-apps"></div>
+                </details>
+                <details class="more">
+                  <summary>ⓘ 说明</summary>
+                  <div class="mb">
+                    给画面、音频、主循环这类关键线程更高的调度优先级（RR）。数量过多会互相抢占，建议每个应用 2
+                    个以内。
+                    全部应用模式下所有命中规则的进程都会提升，适合单一大核机型；按规则开启时，到规则页打开应用，
+                    先在「实时优先级（RT）」里开启，再逐个线程点「RT」。
+                  </div>
+                </details>
+                <details class="more" id="rt-th-box">
+                  <summary>当前 RT 线程（<span id="rt-th-n">0</span>）</summary>
+                  <div class="rtth" id="rt-th"></div>
+                </details>
+              </div>
+              <div class="card pad" id="c-s7">
+                <div class="h2 mt0">分层动态调度（S7）</div>
+                <div class="seg" id="seg-s7">
+                  <button data-s7="off">关闭</button><button data-s7="shadow">观察</button
+                  ><button data-s7="on">开启</button>
+                </div>
+                <div class="seg-note wtag" id="s7-tip" hidden>该机型核心层不足，不会生效</div>
+                <details class="st" id="s7-st" open>
+                  <summary><span class="t" id="s7-mean">—</span></summary>
+                  <div class="kv" id="s7-kv"></div>
+                  <div class="bars" id="s7-bars"></div>
+                  <div class="chips" id="s7-skip"></div>
+                  <div class="sub pt8" id="s7-last"></div>
+                </details>
+                <details class="more">
+                  <summary>ⓘ 说明</summary>
+                  <div class="mb">
+                    「S7」是内部代号，做的是分层动态调度：某一层核心过载时，把非关键线程迁到较空闲的一层。
+                    观察模式只记录候选、不执行迁移。跳过原因说明这一轮为什么没迁：允许集合不足两层 /
+                    线程角色不可迁移 / 降档或组限制优先。
+                  </div>
+                </details>
+              </div>
+              <div class="card pad" id="c-lambda">
+                <div class="h2 mt0">缓存亲和分核（λmod）</div>
+                <div class="seg" id="seg-lm">
+                  <button data-lm="off">关闭</button><button data-lm="global">全部应用</button
+                  ><button data-lm="per_app">按应用开启</button>
+                </div>
+                <details class="st" id="lm-st" open>
+                  <summary><span class="t" id="lm-state">—</span></summary>
+                  <div id="lm-apps"></div>
+                </details>
+                <details class="more" id="lm-model" open>
+                  <summary>模型详情<span class="sub" id="lm-model-n"></span></summary>
+                  <div class="lmb" id="lm-body"></div>
+                  <div class="mb">
+                    影子价格 λ 越高，说明该层越挤。分配是近 8 个窗口的指数平滑值（不是单窗快照），容量是该层核数占比；两者对齐即收敛。
+                    收敛后还要连续稳 3 轮才会真的改绑核，避免抖一窗就动一次。
+                    样本不足（前台退到后台、只剩几十条系统线程）时冻结 λ：分配显示「—」，误差只说明此刻偏了多少。
+                  </div>
+                </details>
+                <details class="more">
+                  <summary>ⓘ 说明</summary>
+                  <div class="mb">
+                    「λmod」是模型名（拉格朗日乘子），做的事是按缓存亲和力分核：常 miss 大 L2
+                    的线程留在能装下它的层，不常 miss 的让到小核。关闭时模型照算，只是不按建议改绑核。
+                    收敛、越界、角色、RT 与后台降档都会先否决它，实际改绑的线程数写在日志的「λmod 否决」里。
+                    模式与 RT 同构：全部应用时不需要逐个选；按应用开启时，到规则页打开应用，在「缓存亲和分核」里打开开关。
+                  </div>
+                </details>
+              </div>
+              <details class="adv" id="adv">
+                <summary>
+                  高级设置<span class="sub">系统分组 · RT 时间片</span
+                  ><span class="dirty" id="adv-badge" hidden>未保存</span>
+                </summary>
+                <div class="adv-note">
+                  平时不用动。下面的开关与档位点了即时生效；填数字的项改完会出现「保存」。
+                </div>
+                <div class="card" id="c-sg">
+                  <div class="h2 ch3">系统分组</div>
+                  <div class="gi bt0">
+                    <div class="lb">
+                      强制绑核<small>系统把应用分到没有大核的组时，由本模块接管并迁回规则集合。</small>
+                    </div>
+                    <div class="rt2">
+                      <span class="sw"
+                        ><button id="sw-takeover" role="switch" aria-checked="false" aria-label="强制绑核"></button
+                      ></span>
+                    </div>
+                  </div>
+                  <div class="gi stack">
+                    <div class="lb">组归属<small id="sg-state">—</small></div>
+                    <div class="rt2">
+                      <div class="seg w100" id="seg-group">
+                        <button data-g="own">接管分组</button><button data-g="mask">只绑核心</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="card" id="c-pin">
+                  <div class="h2 ch3">接管与跟随</div>
+                  <div class="gi bt0">
+                    <div class="lb">
+                      显式接管（pin）<small>命中名单的线程无视系统分组例外，迁进本模块的组；组上限会削掉外部加核</small>
+                    </div>
+                    <div class="rt2">
+                      <span class="sw"
+                        ><button role="switch" data-bk="pin" data-on="on" aria-checked="false" aria-label="显式接管"></button
+                      ></span>
+                    </div>
+                  </div>
+                  <div class="gi stack">
+                    <div class="lb">接管名单<small>包名；带线程名只接管该线程，例如 com.x RenderThread</small></div>
+                    <div class="chips" id="set-pin-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-pin-in" placeholder="com.example.app" aria-label="接管名单输入" /><button
+                        class="btn sm"
+                        id="set-pin-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                  <div class="gi">
+                    <div class="lb">
+                      跟随外部集合（follow）<small>外部反复改核时把目标并上它，只作用于接管名单；更耗电，默认关</small>
+                    </div>
+                    <div class="rt2">
+                      <span class="sw"
+                        ><button
+                          role="switch"
+                          data-bk="follow"
+                          data-on="on"
+                          aria-checked="false"
+                          aria-label="跟随外部集合"
+                        ></button
+                      ></span>
+                    </div>
+                  </div>
+                </div>
+                <div class="card" id="c-names">
+                  <div class="h2 ch3">名单</div>
+                  <div class="gi bt0 stack">
+                    <div class="lb">黑名单<small>完全不管理：写了规则也不匹配，不进 S7、不进 RT</small></div>
+                    <div class="chips" id="set-bl-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-bl-in" placeholder="com.example.app" aria-label="黑名单输入" /><button
+                        class="btn sm"
+                        id="set-bl-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                  <div class="gi stack">
+                    <div class="lb">豁免名单<small>只写亲和性，不迁组、不补组；用于与其它 cpuset 模块共存</small></div>
+                    <div class="chips" id="set-ex-list"></div>
+                    <div class="rt2 fx">
+                      <input class="txt" id="set-ex-in" placeholder="com.example.app" aria-label="豁免名单输入" /><button
+                        class="btn sm"
+                        id="set-ex-add"
+                      >
+                        添加
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="card" id="c-log">
+                  <div class="h2 ch3">日志</div>
+                  <div class="gi stack bt0">
+                    <div class="lb">日志级别<small id="log-src">—</small></div>
+                    <div class="rt2">
+                      <div class="seg w100" id="seg-log">
+                        <button data-ll="err">只报错</button><button data-ll="wrn">警告</button
+                        ><button data-ll="inf">常规</button><button data-ll="dbg">调试</button
+                        ><button data-ll="trc">详尽</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="card pad">
+                  <div class="h2 mt0 fx">
+                    <span class="g1">未匹配线程与 RT 参数</span
+                    ><span class="dirty" id="adv-dirty" hidden>未保存</span>
+                  </div>
+                  <div class="gi gip">
+                    <div class="lb">没写规则的线程</div>
+                    <div class="rt2">
+                      <div class="seg" id="seg-unm">
+                        <button data-u="keep">保持原样</button><button data-u="all">放开全核</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="gi gip" id="adv-rtmax-row">
+                    <div class="lb">
+                      每应用 RT 上限<small>全部应用模式用，按规则开启时在应用里配</small
+                      ><span class="dirty" id="v-rtmax-d" hidden>未保存</span>
+                    </div>
+                    <div class="rt2">
+                      <span class="step"
+                        ><button data-st="rtmax:-1">−</button
+                        ><input id="v-rtmax" inputmode="numeric" value="2" aria-label="每应用 RT 上限" /><button data-st="rtmax:1">
+                          ＋
+                        </button></span
+                      ><button class="btn sm" data-adv="rtmax" hidden>保存</button>
+                    </div>
+                  </div>
+                  <div class="gi gip">
+                    <div class="lb">
+                      RT 时间片<small>毫秒，全系统共用</small
+                      ><span class="dirty" id="v-rtts-d" hidden>未保存</span>
+                    </div>
+                    <div class="rt2">
+                      <span class="step"
+                        ><button data-st="rtts:-1">−</button
+                        ><input id="v-rtts" inputmode="numeric" value="3" aria-label="RT 时间片（毫秒）" /><button data-st="rtts:1">
+                          ＋
+                        </button></span
+                      ><button class="btn sm" data-adv="rtts" hidden>保存</button>
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </section>
+          <section class="page" id="pg-diag" data-pg="diag" role="tabpanel" aria-labelledby="tb-diag" tabindex="0">
+            <div class="wrap">
+              <h1 class="lt">诊断</h1>
+              <div class="fx mb10">
+                <button class="btn sm" id="d-copy">复制诊断报告</button><span class="sub" id="d-ts"></span>
+              </div>
+              <div class="card">
+                <div class="h2 ch tight">绑核计数</div>
+                <div class="dgrid" id="d-stats"></div>
+                <div class="sub mono cline" id="d-line"></div>
+                <div class="sub mono cfoot err" id="d-errno"></div>
+              </div>
+              <div class="card">
+                <div class="row pb2">
+                  <span class="k">卡顿信号</span><span class="v sub" id="d-press">—</span>
+                </div>
+                <div id="d-jank"></div>
+              </div>
+              <div class="card">
+                <div class="h2 ch tight">线程绑定状态</div>
+                <div class="frow">
+                  <div class="fchips p0 g1" id="d-tf">
+                    <button class="fchip on" data-tf="bad">仅异常<span id="d-badn"></span></button
+                    ><button class="fchip" data-tf="all">全部</button
+                    ><span class="sub" id="d-bgn" hidden></span>
+                  </div>
+                  <input id="d-q" class="qin" placeholder="搜索" aria-label="搜索诊断线程" />
+                </div>
+                <div class="tbl" id="d-th"></div>
+                <div id="d-more"></div>
+                <div class="sub cfoot">
+                  期望=规则要求的集合（降档生效时是小核），实际=内核当前值。后台线程被压在小核属正常结果，不计入失败。
+                </div>
+              </div>
+              <div class="card">
+                <div class="fx chead">
+                  <div class="h2 g1 mt0">最近事件</div>
+                  <label class="sub lblbox"><input type="checkbox" id="d-autosc" checked />自动滚动</label
+                  ><button class="chip" id="d-evcopy">复制</button>
+                </div>
+                <div class="ev" id="d-ev">—</div>
+              </div>
+            </div>
+          </section>
+          <section class="page" id="pg-set" data-pg="set" role="tabpanel" aria-labelledby="tb-set" tabindex="0">
+            <div class="wrap">
+              <h1 class="lt">设置</h1>
+              <div class="h2">运行方式</div>
+              <div class="gl">
+                <div class="gi stack">
+                  <div class="lb">工作模式<small id="set-mode-sub">—</small></div>
+                  <div class="rt2">
+                    <div class="seg w100" id="seg-mode">
+                      <button data-mode="0">自动</button><button data-mode="1">eBPF</button
+                      ><button data-mode="2">Proc</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    扫描间隔<small>秒。调小响应更快，也更耗电</small
+                    ><span class="dirty" id="set-int-d" hidden>未保存</span>
+                  </div>
+                  <div class="rt2">
+                    <input class="txt num76" id="set-int" aria-label="扫描间隔（秒）" inputmode="numeric" /><button
+                      class="btn sm"
+                      data-save="interval"
+                      hidden
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    cpuset 目录<small id="set-cp-sub"></small
+                    ><span class="dirty" id="set-cp-d" hidden>未保存</span>
+                  </div>
+                  <div class="rt2">
+                    <input class="txt w110" id="set-cp" aria-label="cpuset 目录" /><button
+                      class="btn sm"
+                      data-save="cpuset"
+                      hidden
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+                <div class="gi stack">
+                  <div class="lb">
+                    规则配置文件<small>仅限模块目录内 .conf</small
+                    ><span class="dirty" id="set-cf-d" hidden>未保存</span>
+                  </div>
+                  <div class="rt2 fx">
+                    <input class="txt" id="set-cf" aria-label="规则配置文件" /><button
+                      class="btn sm"
+                      data-save="file"
+                      hidden
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="h2">外观</div>
+              <div class="gl">
+                <div class="gi">
+                  <div class="lb">主题</div>
+                  <div class="rt2">
+                    <div class="seg" id="seg-theme">
+                      <button data-th="auto">自动</button><button data-th="light">浅色</button
+                      ><button data-th="dark">深色</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">磨砂玻璃<small>底栏与顶栏的模糊透光；关掉改用实色底板</small></div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        id="sw-glass"
+                        aria-checked="true"
+                        aria-label="磨砂玻璃"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+              </div>
+              <div class="h2">省电与观察</div>
+              <div class="gl">
+                <div class="gi">
+                  <div class="lb">
+                    息屏后降低检查频率<small>息屏后每 60 秒检查一次，新启动应用仍立即处理</small>
+                  </div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        data-bk="screen"
+                        data-on="relax"
+                        aria-checked="false"
+                        aria-label="息屏后降低检查频率"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    后台应用限制在小核<small>切后台后未单独指定核心的线程移到小核，回前台恢复</small>
+                  </div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        data-bk="foreground_demote"
+                        data-on="on"
+                        aria-checked="false"
+                        aria-label="后台应用限制在小核"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    线程规则建议<small>列出前台实际使用的线程并给建议，确认后才写入</small>
+                  </div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        data-bk="auto_assign"
+                        data-on="on"
+                        aria-checked="false"
+                        aria-label="线程规则建议"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    线程负载观察（PMU）<small>PMU 是 CPU 里的性能计数器；只读取指令数、周期数，不改变绑核结果</small>
+                  </div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        data-bk="pmu"
+                        data-on="observe"
+                        aria-checked="false"
+                        aria-label="线程负载观察"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+                <div class="gi">
+                  <div class="lb">
+                    三层负载估算（PMU 配额）<small>估算三层应各承担多少并与实际对比，只计算，不改绑核</small>
+                  </div>
+                  <div class="rt2">
+                    <span class="sw"
+                      ><button
+                        role="switch"
+                        data-bk="pmu_alloc"
+                        data-on="shadow"
+                        aria-checked="false"
+                        aria-label="分层负载估算"
+                      ></button
+                    ></span>
+                  </div>
+                </div>
+              </div>
+              <div class="h2">访问</div>
+              <div class="gl">
+                <div class="gi">
+                  <div class="lb">访问令牌<small>浏览器直连需要；KernelSU/APatch WebUI 自动读取</small></div>
+                  <div class="rt2">
+                    <button class="btn sm ghost" id="set-token">重新输入</button
+                    ><button class="btn sm ghost" id="set-tokclr">清除缓存</button>
+                  </div>
+                </div>
+              </div>
+              <div class="gl">
+                <button class="gi w100" id="go-about">
+                  <span class="lb">关于 AppOpt</span
+                  ><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></svg></button
+                ><button class="gi w100" id="go-donate">
+                  <span class="lb">支持开发</span
+                  ><svg class="arrow" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></svg>
+                </button>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+      <button class="fab" id="r-add" aria-label="添加规则">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+      </button>
+      <section class="page2" id="p-about">
+        <div class="nav">
+          <button class="bk" data-back>
+            <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" /></svg>返回</button
+          ><span class="t">关于</span>
+        </div>
+        <div class="body">
+          <div class="wrap">
+            <div class="card about">
+              <div class="logo">
+                <svg viewBox="0 0 24 24">
+                  <path d="M9 3v2M15 3v2M9 19v2M15 19v2M3 9h2M3 15h2M19 9h2M19 15h2" />
+                  <rect x="7" y="7" width="10" height="10" rx="2" />
+                </svg>
+              </div>
+              <div class="nm">AppOpt</div>
+              <div class="vc" id="a-ver">v?</div>
+            </div>
+            <div class="card">
+              <div class="h2 ch3">简介</div>
+              <p class="txt2">
+                AppOpt
+                把应用的线程分配到合适的核心：小核省电，大核与超大核性能更好。规则写在配置文件里，修改后立即生效，无需重启应用。
+              </p>
+            </div>
+            <div class="card">
+              <div class="h2 ch3">使用说明</div>
+              <div class="txt2">
+                <ol>
+                  <li>规则页右下角「＋」添加应用，可同时配置包级默认与多条线程规则后一次保存</li>
+                  <li>设置页可切换工作模式、cpuset 目录名、扫描间隔与配置文件路径</li>
+                  <li>配置文件也可手工编辑，保存后自动热加载</li>
+                  <li>更多规则编写说明参考官网文档</li>
+                </ol>
+              </div>
+            </div>
+            <div class="card">
+              <div class="row"><span class="k">作者</span><span class="v">Suto</span></div>
+              <div class="row"><span class="k">主页</span><span class="v mono">appopt.suto.top</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="page2" id="p-donate">
+        <div class="nav">
+          <button class="bk" data-back>
+            <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" /></svg>返回</button
+          ><span class="t">支持开发</span>
+        </div>
+        <div class="body">
+          <div class="wrap">
+            <div class="card about">
+              <div class="logo red">
+                <svg viewBox="0 0 24 24">
+                  <path
+                    d="M12 20.5s-7.5-4.6-9.4-9C1 7.6 3 4.5 6.2 4.5c2 0 3.6 1.1 4.4 2.7l1.4 2.4 1.4-2.4c.8-1.6 2.4-2.7 4.4-2.7 3.2 0 5.2 3.1 3.6 7-1.9 4.4-9.4 9-9.4 9z"
+                    fill="#fff"
+                    stroke="none"
+                  />
+                </svg>
+              </div>
+              <div class="nm">请作者喝杯咖啡</div>
+              <div class="vc">你的支持是 AppOpt 持续更新的动力</div>
+            </div>
+            <div class="card">
+              <div class="h2 ch3">捐赠方式</div>
+              <div class="qrs">
+                <div class="qr">
+                  <svg viewBox="0 0 41 41">
+                    <path fill="#fff" d="M0 0h41v41H0z" />
+                    <path
+                      stroke="#000"
+                      d="M4 4.5h7m2 0h2m1 0h1m1 0h1m3 0h2m3 0h1m2 0h7M4 5.5h1m5 0h1m2 0h3m3 0h1m2 0h1m1 0h2m2 0h1m1 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h1m2 0h1m2 0h2m4 0h3m3 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m1 0h4m6 0h2m1 0h1m1 0h1m2 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h1m3 0h1m1 0h4m2 0h1m2 0h2m1 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m1 0h4m1 0h2m2 0h1m1 0h1m1 0h1m2 0h1m1 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M12 11.5h1m7 0h1m2 0h4m1 0h1M4 12.5h1m1 0h5m6 0h2m1 0h2m1 0h1m2 0h1m1 0h1m1 0h5M4 13.5h1m1 0h1m1 0h2m6 0h2m3 0h1m1 0h2m1 0h2m2 0h2m1 0h2m1 0h1M4 14.5h5m1 0h3m1 0h1m1 0h4m1 0h1m2 0h1m1 0h1m2 0h1m2 0h1m1 0h2M7 15.5h2m3 0h2m1 0h1m1 0h1m2 0h5m3 0h2m2 0h4M4 16.5h1m1 0h7m1 0h1m3 0h3m2 0h4m2 0h1m2 0h2m1 0h1M6 17.5h1m1 0h2m1 0h1m2 0h2m1 0h1m1 0h1m2 0h1m2 0h1m1 0h2m1 0h1m2 0h1m1 0h2M4 18.5h1m1 0h2m1 0h3m3 0h1m3 0h2m3 0h2m2 0h3m3 0h2M4 19.5h2m2 0h1m2 0h1m4 0h4m2 0h1m2 0h1m1 0h5m1 0h2M7 20.5h2m1 0h1m1 0h1m6 0h3m4 0h4m1 0h2m3 0h1M8 21.5h2m2 0h4m1 0h1m5 0h3m1 0h1m1 0h3m1 0h4M5 22.5h2m3 0h2m6 0h3m1 0h1m1 0h2m2 0h2m1 0h2m1 0h2M4 23.5h2m1 0h2m3 0h1m2 0h2m1 0h2m3 0h1m1 0h3m1 0h6m1 0h1M5 24.5h1m2 0h1m1 0h2m1 0h2m1 0h3m3 0h1m2 0h1m1 0h3m2 0h2m2 0h1M4 25.5h2m5 0h1m3 0h1m3 0h2m3 0h4m1 0h3m1 0h2m1 0h1M4 26.5h1m5 0h1m3 0h1m1 0h1m1 0h1m2 0h3m1 0h1m2 0h1m2 0h5M4 27.5h1m1 0h2m1 0h1m4 0h1m2 0h1m2 0h1m2 0h4m1 0h2m1 0h5M4 28.5h1m1 0h2m2 0h5m3 0h1m1 0h2m1 0h1m2 0h7m2 0h2M12 29.5h1m1 0h4m3 0h1m1 0h2m1 0h1m1 0h1m3 0h1m1 0h3M4 30.5h7m4 0h1m1 0h5m4 0h3m1 0h1m1 0h1m1 0h2M4 31.5h1m5 0h1m1 0h1m1 0h1m1 0h2m1 0h1m1 0h4m3 0h1m3 0h3m1 0h1M4 32.5h1m1 0h3m1 0h1m1 0h1m3 0h1m1 0h3m2 0h4m1 0h6m1 0h2M4 33.5h1m1 0h3m1 0h1m1 0h4m2 0h2m1 0h2m6 0h1m2 0h2m2 0h1M4 34.5h1m1 0h3m1 0h1m1 0h3m1 0h1m2 0h2m1 0h1m1 0h2m2 0h4m2 0h1M4 35.5h1m5 0h1m4 0h5m2 0h1m2 0h2m2 0h1m2 0h3M4 36.5h7m1 0h1m1 0h1m3 0h5m4 0h2m1 0h2m3 0h1"
+                    /></svg
+                  ><button class="btn" id="donate-ali">打开支付宝</button>
+                </div>
+                <div class="qr">
+                  <svg viewBox="0 0 45 45">
+                    <path fill="#fff" d="M0 0h45v45H0z" />
+                    <path
+                      stroke="#000"
+                      d="M4 4.5h7m1 0h1m1 0h2m1 0h3m1 0h1m1 0h3m2 0h3m3 0h7M4 5.5h1m5 0h1m1 0h2m1 0h1m1 0h2m1 0h4m4 0h3m3 0h1m5 0h1M4 6.5h1m1 0h3m1 0h1m1 0h1m1 0h2m2 0h2m2 0h2m1 0h1m1 0h1m1 0h3m2 0h1m1 0h3m1 0h1M4 7.5h1m1 0h3m1 0h1m2 0h1m1 0h4m1 0h1m7 0h3m1 0h1m1 0h1m1 0h3m1 0h1M4 8.5h1m1 0h3m1 0h1m1 0h2m1 0h2m1 0h1m1 0h1m2 0h1m1 0h2m2 0h1m1 0h2m1 0h1m1 0h3m1 0h1M4 9.5h1m5 0h1m2 0h3m1 0h1m6 0h4m2 0h1m1 0h1m1 0h1m5 0h1M4 10.5h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7M13 11.5h1m1 0h2m1 0h5m3 0h1m1 0h4M4 12.5h1m2 0h8m1 0h2m5 0h1m1 0h1m1 0h1m1 0h5m2 0h1m1 0h3M5 13.5h5m1 0h2m2 0h1m4 0h1m1 0h1m7 0h1m2 0h1m1 0h5M10 14.5h2m3 0h1m1 0h5m1 0h2m2 0h1m1 0h1m1 0h1m2 0h1m1 0h1m1 0h1m1 0h1M4 15.5h1m2 0h1m1 0h1m4 0h1m1 0h1m1 0h1m1 0h5m2 0h2m3 0h2m2 0h5M6 16.5h3m1 0h2m1 0h5m1 0h2m3 0h2m1 0h1m4 0h4m1 0h3M7 17.5h1m3 0h3m1 0h2m3 0h1m1 0h2m3 0h7m2 0h1m2 0h1M5 18.5h1m2 0h1m1 0h4m3 0h1m1 0h1m2 0h3m1 0h1m1 0h1m1 0h3m1 0h7M4 19.5h1m4 0h1m3 0h3m1 0h3m3 0h1m3 0h2m5 0h1m1 0h1m1 0h1m1 0h1M5 20.5h1m1 0h1m2 0h3m3 0h3m2 0h4m3 0h1m2 0h1m2 0h2m2 0h1m1 0h1M4 21.5h5m2 0h2m1 0h1m1 0h1m4 0h1m7 0h3m1 0h1m1 0h1m1 0h2M6 22.5h2m2 0h2m3 0h4m1 0h1m2 0h1m3 0h2m1 0h2m1 0h2m1 0h1m3 0h1M4 23.5h3m1 0h2m1 0h1m1 0h2m2 0h1m1 0h2m6 0h3m1 0h2m1 0h4m1 0h1M4 24.5h1m2 0h2m1 0h1m3 0h2m1 0h2m1 0h2m1 0h1m1 0h1m7 0h2m1 0h2m1 0h2M6 25.5h3m2 0h1m2 0h4m3 0h3m7 0h1m2 0h1m1 0h1m2 0h1M7 26.5h2m1 0h6m3 0h2m3 0h1m1 0h4m1 0h1m2 0h1m2 0h2m1 0h1M5 27.5h1m1 0h2m2 0h1m1 0h2m1 0h1m3 0h1m1 0h3m3 0h1m2 0h1m2 0h2m2 0h1m1 0h1M5 28.5h1m1 0h1m2 0h1m1 0h1m1 0h6m1 0h1m3 0h1m1 0h1m2 0h3m1 0h2m1 0h1m1 0h1M4 29.5h1m1 0h1m2 0h1m1 0h3m2 0h2m4 0h1m1 0h3m2 0h2m1 0h1m1 0h1m1 0h4M4 30.5h2m1 0h1m1 0h2m1 0h2m1 0h1m2 0h2m1 0h4m3 0h1m2 0h2m1 0h1m1 0h1m2 0h2M4 31.5h1m4 0h1m1 0h5m1 0h1m2 0h1m1 0h1m4 0h2m2 0h1m1 0h1m1 0h1m2 0h1M4 32.5h1m1 0h1m1 0h1m1 0h1m2 0h1m2 0h1m2 0h1m4 0h5m2 0h6m1 0h2M12 33.5h1m1 0h2m1 0h1m1 0h1m1 0h2m1 0h1m1 0h1m2 0h4m3 0h2m2 0h1M4 34.5h7m1 0h1m1 0h1m2 0h9m1 0h1m1 0h1m1 0h2m1 0h1m1 0h1m3 0h1M4 35.5h1m5 0h1m1 0h4m1 0h1m5 0h1m2 0h1m1 0h2m1 0h2m3 0h1m3 0h1M4 36.5h1m1 0h3m1 0h1m1 0h1m2 0h3m1 0h2m1 0h3m2 0h1m3 0h7m1 0h1M4 37.5h1m1 0h3m1 0h1m1 0h3m10 0h1m5 0h4m3 0h1m1 0h1M4 38.5h1m1 0h3m1 0h1m4 0h1m1 0h1m4 0h1m3 0h2m2 0h4m1 0h4m1 0h1M4 39.5h1m5 0h1m2 0h3m2 0h2m1 0h4m1 0h3m1 0h2m1 0h8M4 40.5h7m1 0h1m1 0h3m1 0h1m3 0h3m2 0h1m2 0h1m1 0h2m3 0h2m1 0h1"
+                    /></svg
+                  ><span class="sub qrnote">微信：长按识别二维码转账</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+    <div class="mask" id="mask" hidden>
+      <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sh-t">
+        <div class="grab" id="grab"><i></i></div>
+        <div class="sh">
+          <h3 id="sh-t"></h3>
+          <button class="icon" id="sh-x" aria-label="关闭">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg>
+          </button>
+        </div>
+        <div class="sb" id="sh-b"></div>
+        <div class="sf" id="sh-f"></div>
+      </div>
+    </div>
+      <nav class="tabbar" id="tabbar" role="tablist" aria-label="主导航">
+        <span class="tab-ind" aria-hidden="true"><i></i></span>
+        <button class="tab on" id="tb-over" data-tab="over" aria-controls="pg-over" role="tab" aria-selected="true">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 15a8 8 0 0 1 16 0" />
+            <path d="M12 15l4-4" />
+            <circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none" />
+            <path d="M5 19h14" /></svg
+          >概览</button
+        ><button class="tab" id="tb-rules" data-tab="rules" aria-controls="pg-rules" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <path d="M8 6h13M8 12h13M8 18h13" />
+            <circle cx="4" cy="6" r="1" fill="currentColor" stroke="none" />
+            <circle cx="4" cy="12" r="1" fill="currentColor" stroke="none" />
+            <circle cx="4" cy="18" r="1" fill="currentColor" stroke="none" /></svg
+          >规则</button
+        ><button class="tab" id="tb-sched" data-tab="sched" aria-controls="pg-sched" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h8M16 17h4" />
+            <circle cx="16" cy="7" r="2" />
+            <circle cx="10" cy="12" r="2" />
+            <circle cx="14" cy="17" r="2" /></svg
+          >调度</button
+        ><button class="tab" id="tb-diag" data-tab="diag" aria-controls="pg-diag" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24"><path d="M3 12h4l2-6 3 12 2.5-6H21" /></svg>诊断</button
+        ><button class="tab" id="tb-set" data-tab="set" aria-controls="pg-set" role="tab" tabindex="-1" aria-selected="false">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M12 3v2M12 19v2M4.2 7.5l1.8 1M18 15.5l1.8 1M4.2 16.5l1.8-1M18 8.5l1.8-1" /></svg
+          >设置
+        </button>
+      </nav>
+    <div class="mask cf" id="cmask" hidden>
+      <div class="sheet sm" role="dialog" aria-modal="true" aria-labelledby="cm-t">
+        <div class="sh spt"><h3 id="cm-t"></h3></div>
+        <div class="sb" id="cm-b"></div>
+        <div class="sf" id="cm-f"></div>
+      </div>
+    </div>
+    <div class="gate" id="gate" hidden>
+      <div class="box" role="dialog" aria-modal="true" aria-labelledby="gate-t">
+        <h3 id="gate-t">需要访问令牌</h3>
+        <p>
+          令牌位于模块目录 web.token（root 可读）。KernelSU/APatch WebUI 会自动读取；浏览器直连请用 root 终端
+          cat 该文件后粘贴。
+        </p>
+        <input
+          id="tok"
+          placeholder="32 位十六进制令牌"
+          aria-label="访问令牌"
+          autocomplete="off"
+          spellcheck="false"
+          autocapitalize="off"
+        />
+        <div class="fx"><button class="btn wide" id="tok-ok">确定</button></div>
+        <div class="tok-err" id="tok-err" role="alert" hidden></div>
+      </div>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"><span class="msg"></span></div>
+
+    <script>

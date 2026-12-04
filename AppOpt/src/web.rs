@@ -596,6 +596,7 @@ fn dispatch(out: &mut TcpStream, req: &Request) {
         ("POST", "/api/pin/app") => pin_app_api(req),
         ("POST", "/api/names") => names_api(req),
         ("POST", "/api/log") => log_api(req),
+        ("POST", "/api/ui") => ui_api(req),
         ("POST", "/api/adv") => adv_api(req),
         ("POST", "/api/suggest") => suggest_api(req),
         ("POST", "/api/candidate/accept") => candidate_accept_api(req),
@@ -751,6 +752,9 @@ fn status_json() -> String {
         "topo_degraded": topo.is_some_and(|t| t.topo_degraded),
         // 三簇实时占用，前端拿它画核带；-1 表示还没测出来
         "load": s.load,
+        // 界面偏好随状态下发：前端首帧就能画对主题，不用多一次往返
+        "theme": theme_name(UI_THEME.load(Ordering::Relaxed)),
+        "glass": UI_GLASS.load(Ordering::Relaxed),
         // λmod 模型详情：挂在 status 上，调度页不用为了它单独拉一次完整诊断
         "lambda": lambda_json(),
     })
@@ -1871,6 +1875,38 @@ fn log_api(req: &Request) -> (u16, String) {
     }
 }
 
+/// 界面偏好：主题与玻璃。两项都可选，不带就保持原值；
+/// 不带任何一项直接拒绝，避免空写一次 AppOpt.json
+fn ui_api(req: &Request) -> (u16, String) {
+    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
+        return err_json(400, "请求体不是合法 JSON");
+    };
+    let theme = match v["theme"].as_str() {
+        None => None,
+        Some(s) => match theme_code(s) {
+            Some(code) => Some(code),
+            None => return err_json(400, "主题只能是 auto / light / dark"),
+        },
+    };
+    let glass = v["glass"].as_bool();
+    if theme.is_none() && glass.is_none() {
+        return err_json(400, "没有要改的项");
+    }
+    if let Some(code) = theme {
+        UI_THEME.store(code, Ordering::Relaxed);
+    }
+    if let Some(on) = glass {
+        UI_GLASS.store(on, Ordering::Relaxed);
+    }
+    settings_save();
+    (200, json!({
+        "ok": true,
+        "theme": theme_name(UI_THEME.load(Ordering::Relaxed)),
+        "glass": UI_GLASS.load(Ordering::Relaxed),
+    })
+    .to_string())
+}
+
 /// 进阶参数：`@unmatched`、`@rt.max`、`@rt.timeslice`。三项都可选，
 /// 但不带的项保持原值不动，一项都不带直接拒绝，避免空写一次文件
 fn adv_api(req: &Request) -> (u16, String) {
@@ -1993,6 +2029,30 @@ pub const SETTINGS_FILE: &str = "./AppOpt.json";
 
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
+/// 界面偏好：主题与玻璃。存进 AppOpt.json 而不是浏览器 localStorage ——
+/// WebView 的 localStorage 换设备/清数据就没了，而且「哪个页签」本来就该
+/// 由 URL 决定，不该被记住。这两项改动很轻，用户在设置页点一下就落盘
+static UI_THEME: AtomicU8 = AtomicU8::new(0);
+static UI_GLASS: AtomicBool = AtomicBool::new(true);
+
+/// 0 = 跟随系统，1 = 浅色，2 = 深色。非法值一律退回跟随系统
+fn theme_name(code: u8) -> &'static str {
+    match code {
+        1 => "light",
+        2 => "dark",
+        _ => "auto",
+    }
+}
+
+fn theme_code(name: &str) -> Option<u8> {
+    match name {
+        "auto" => Some(0),
+        "light" => Some(1),
+        "dark" => Some(2),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub web_enable: bool,
@@ -2000,6 +2060,10 @@ pub struct Settings {
     pub check_interval: u64,
     pub cpuset_name: String,
     pub config_file: String,
+    /// 界面主题：auto / light / dark
+    pub theme: String,
+    /// 玻璃拟态底板开关
+    pub glass: bool,
 }
 
 impl Default for Settings {
@@ -2010,6 +2074,8 @@ impl Default for Settings {
             check_interval: 2,
             cpuset_name: DEFAULT_CPUSET_NAME.to_string(),
             config_file: "./applist.conf".to_string(),
+            theme: "auto".to_string(),
+            glass: true,
         }
     }
 }
@@ -2150,6 +2216,13 @@ impl Settings {
                 .filter(|s| valid_path(s))
                 .unwrap_or(&d.config_file)
                 .to_string(),
+            // 手改 AppOpt.json 也可能写错，非法主题退回跟随系统而不是照抄
+            theme: v["theme"]
+                .as_str()
+                .filter(|s| theme_code(s).is_some())
+                .unwrap_or(&d.theme)
+                .to_string(),
+            glass: v["glass"].as_bool().unwrap_or(d.glass),
         }
     }
 
@@ -2160,6 +2233,8 @@ impl Settings {
             "check_interval": self.check_interval,
             "cpuset_name": self.cpuset_name,
             "config_file": self.config_file,
+            "theme": self.theme,
+            "glass": self.glass,
         })
     }
 
@@ -2188,6 +2263,18 @@ impl Settings {
 }
 
 pub fn settings_load(path: &str) -> Settings {
+    let s = settings_read(path);
+    store_ui(&s);
+    s
+}
+
+/// 把界面偏好从设置装进原子量。启动时调一次，之后只由 `/api/ui` 改
+fn store_ui(s: &Settings) {
+    UI_THEME.store(theme_code(&s.theme).unwrap_or(0), Ordering::Relaxed);
+    UI_GLASS.store(s.glass, Ordering::Relaxed);
+}
+
+fn settings_read(path: &str) -> Settings {
     match fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
             Ok(v) => Settings::from_json(&v),
@@ -2224,6 +2311,8 @@ pub fn settings_save() {
             .unwrap_or_default()
             .to_string(),
         config_file: lock_ignore_poison(&CONFIG_FILE).clone(),
+        theme: theme_name(UI_THEME.load(Ordering::Relaxed)).to_string(),
+        glass: UI_GLASS.load(Ordering::Relaxed),
     }
     .save(SETTINGS_FILE);
 }
@@ -2231,6 +2320,30 @@ pub fn settings_save() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 界面偏好存的是字符串，读回来必须还是同一个字符串：
+    /// 拼错一个字母用户就会看到主题跳回跟随系统，而且没有任何报错
+    #[test]
+    fn ui_theme_round_up() {
+        for name in ["auto", "light", "dark"] {
+            let code = theme_code(name).expect(name);
+            assert_eq!(theme_name(code), name);
+        }
+        assert!(theme_code("solar").is_none());
+        assert_eq!(theme_name(9), "auto");
+    }
+
+    /// AppOpt.json 里手写坏值不能让设置文件被整体丢弃
+    #[test]
+    fn ui_prefs_survive_bad_json_values() {
+        let v: Value = serde_json::from_str(r#"{"theme":"solar","glass":"yes"}"#).unwrap();
+        let s = Settings::from_json(&v);
+        assert_eq!(s.theme, "auto");
+        assert!(s.glass);
+        let back = s.to_value();
+        assert_eq!(back["theme"], "auto");
+        assert_eq!(back["glass"], true);
+    }
 
     #[test]
     fn webui_origin_is_accepted() {

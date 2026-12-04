@@ -1,0 +1,8 @@
+{
+  "btn": "<button class=\"btn md grow\">保存</button>",
+  "btnSm": "<button class=\"btn danger sm block\">删</button>",
+  "morebar": "<div class=\"morebar\"><button class=\"btn ghost md grow\" data-morebar=\"d-more\" data-act=\"more\" aria-expanded=\"false\">显示更多（还有 20 条）</button></div>",
+  "stat": "<div class=\"stat\"><b>1122</b><span>受管线程</span></div>",
+  "pkg": "com.example.<b>game</b>",
+  "strip": "<i class=\"on e\" title=\"cpu 0\"></i><i class=\"on e\" title=\"cpu 1\"></i><i class=\"on e\" title=\"cpu 2\"></i><i class=\"on e\" title=\"cpu 3\"></i><i class=\"on hp\" title=\"cpu 4\"></i><i class=\"on p\" title=\"cpu 5\"></i><i class=\"on p\" title=\"cpu 6\"></i><i class=\"on hp\" title=\"cpu 7\"></i>"
+}

@@ -11,16 +11,8 @@
       content="base-uri 'none'; object-src 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <!-- 主题必须在首帧之前定下来：等脚本末尾的 applyTheme() 跑到，会先闪一下浅色。
-         这里只处理用户显式选过 light/dark 的情况；auto 交给 CSS 的媒体查询兜底 -->
-    <script>
-      (function () {
-        try {
-          var t = localStorage.getItem("appopt_theme");
-          if (t === "light" || t === "dark") document.documentElement.dataset.theme = t;
-        } catch (e) {}
-      })();
-    </script>
+    <!-- 首帧主题：只用系统偏好。localStorage 现在只放访问令牌，
+         用户显式选过的主题在配置读回来之后才生效（这里不再猜） -->
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f7f7f7" id="mtc" />
     <title>AppOpt</title>
@@ -460,26 +452,26 @@
       /* ── 3 基础原件 ───────────────────────────────────────────── */
       .mono { font-family: var(--mono); font-size: 12.5px; }
       .sub { color: var(--sub); font-size: 12.5px; }
-      .chip {
+      /* 胶囊：.chip 与 .badge 只差底色与排版容器，尺寸/字重/圆角共用一条规则 */
+      .chip, .badge {
         display: inline-flex;
         align-items: center;
         gap: 4px;
         max-width: 100%;
         padding: 2px 9px;
         border-radius: 999px;
-        background: var(--chip);
-        color: var(--sub);
         font-size: 12px;
         font-weight: 600;
         white-space: nowrap;
         overflow: hidden;
       }
+      .chip { background: var(--chip); color: var(--sub); }
       button.chip { min-height: 28px; padding: 4px 12px; }
       .chip.warn { color: var(--warn-t); background: var(--warn-bg); }
       .chip.e { background: rgba(52, 199, 89, 0.16); color: var(--e-ink); }
       .chip.p { background: rgba(10, 132, 255, 0.14); color: var(--p-ink); }
       .chip.hp { background: rgba(175, 82, 222, 0.16); color: var(--hp-ink); }
-      .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; background: var(--tert); color: var(--badge-ink); font-size: 12px; font-weight: 600; }
+      .badge { background: var(--tert); color: var(--badge-ink); }
       .badge.proc { background: var(--chip); color: var(--sub); }
       .dirty { display: inline-block; margin-left: 6px; color: var(--warn-t); font-size: 12px; font-weight: 600; flex-shrink: 0; }
       .dirty::before { content: "● "; font-size: 9px; vertical-align: 1px; }
@@ -504,16 +496,13 @@
       .btn[disabled] { opacity: 0.5; }
       .btn.ghost { background: var(--btn2); color: var(--fg); font-weight: 500; }
       .btn.danger { background: var(--err-fill); color: #fff; }
-      .btn.sm { min-height: 34px; padding: 6px 13px; border-radius: 12px; font-size: 13px; }
+      .btn.sm { min-height: 34px; padding: 6px 12px; border-radius: var(--r); font-size: 13px; }
       .btn.wide { width: 100%; }
-      /* 布局档：block 自己带卡片左右外边距，绝不再叠 width:100%——宽度按卡片内容宽算，
-         外面还有 --in 外边距，右侧会被 .card 的 overflow:hidden 裁成直角（#d-more 就这么被裁过） */
-      .btn.block { display: flex; width: calc(100% - 2 * var(--in)); margin: 0 var(--in) 14px; }
       .btn.grow { flex: 1 1 0; min-width: 0; }
       /* 尺寸三档：46 主页脚（.btn 默认）/ 42 卡片操作行（md）/ 34 行内（sm）。
          42 这一档同时服务列表收纳条与候选卡底栏，圆角取卡片半径，和卡片轮廓平行 */
-      .btn.md { min-height: 42px; padding: 6px 10px; border-radius: var(--r); font-size: 13.5px; white-space: nowrap; }
-      .icon { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 14px; color: var(--sub); }
+      .btn.md { min-height: 42px; padding: 6px 12px; border-radius: var(--r); font-size: 13.5px; white-space: nowrap; }
+      .icon { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: var(--r); color: var(--sub); }
       .icon:active { background: var(--chip); }
       .icon svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
       .icon.danger { color: var(--err-t); }
@@ -818,17 +807,15 @@
       /* 列表底栏：诊断 / 规则 / 候选三处共用同一形状。
          它是“卡片内的操作行”而不是列表行：侧缝 8px（比行内 --in 稍宽），
          圆角取卡片半径 --r，与卡片轮廓平行；尺寸档位统一在 .btn.md，这里不再写第二遍 */
-      .morebar { display: flex; gap: 8px; margin: 0 8px 12px; }
+      .morebar, .cand-foot { display: flex; gap: 8px; margin: 0 8px 12px; }
       .morebar:empty { display: none; }
-      .morebar .btn { flex: 1 1 0; min-width: 0; }
       .cand { display: flex; flex-direction: column; gap: 6px; padding: 12px var(--in); }
       .cand + .cand { border-top: 1px solid var(--line2); }
       .cand-th { font-size: 14px; font-weight: 600; }
       /* 底部操作行：与收纳条同一列、同一档位（.btn.md），两个按钮平分宽度。
          别用 .btn.wide —— 它的 width:100% 会盖掉这里的宽度，再加上左右 margin
          直接顶出卡片，右侧被 .card 的 overflow:hidden 裁成直角 */
-      .cand-foot { display: flex; gap: 8px; margin: 0 8px 12px; }
-      .cand-foot .btn { flex: 1 1 0; min-width: 0; }
+      .morebar .btn, .cand-foot .btn { flex: 1 1 0; min-width: 0; }
 
       /* 5.3 调度 */
       .kv { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding-top: 12px; }
@@ -1834,7 +1821,6 @@
 
     <script>
       /*! util: esc fmtUp parseRanges fmtRanges */
-      const $ = (id) => document.getElementById(id);
       const esc = (s) =>
         String(s ?? "")
           .replace(/&/g, "&amp;")
@@ -1879,207 +1865,42 @@
         }
         return out.join(",");
       }
-      /*! auth+api (K1) */
-      const API_BASE = location.port === "8889" ? "" : "http://127.0.0.1:8889";
-      const TOK_KEY = "appopt_token";
-      const TOK_RE = /^[0-9a-f]{32}$/;
-      let TOKEN = (() => {
-        try {
-          return localStorage.getItem(TOK_KEY) || "";
-        } catch (e) {
-          return "";
+      function parseRanges(str) {
+        const s = String(str || "").replace(/\s+/g, "");
+        const out = new Set();
+        if (!s) return out;
+        for (const part of s.split(",")) {
+          if (!part) return null;
+          const m = part.match(/^(\d{1,3})(?:-(\d{1,3}))?$/);
+          if (!m) return null;
+          const a = +m[1],
+            b = m[2] === undefined ? a : +m[2];
+          if (b < a || b > 255) return null;
+          for (let i = a; i <= b; i++) out.add(i);
         }
-      })();
-      function setToken(t) {
-        TOKEN = (t || "").trim().toLowerCase();
-        try {
-          if (TOK_RE.test(TOKEN)) {
-            localStorage.setItem(TOK_KEY, TOKEN);
-            hideGate();
-          } else {
-            localStorage.removeItem(TOK_KEY);
-            TOKEN = "";
-          }
-        } catch (e) {
-          if (!TOK_RE.test(TOKEN)) TOKEN = "";
+        return out.size ? out : null;
+      }
+
+      function fmtRanges(set) {
+        const a = [...set].filter((n) => Number.isInteger(n) && n >= 0).sort((x, y) => x - y);
+        const out = [];
+        let i = 0;
+        while (i < a.length) {
+          let j = i;
+          while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+          out.push(i === j ? String(a[i]) : a[i] + "-" + a[j]);
+          i = j + 1;
         }
+        return out.join(",");
       }
-      function showGate() {
-        $("gate").hidden = false;
-        setTimeout(() => $("tok").focus(), 60);
-      }
-      function hideGate() {
-        $("gate").hidden = true;
-      }
-      async function fileToken() {
-        try {
-          const ctl = new AbortController();
-          const tm = setTimeout(() => ctl.abort(), 1500);
-          const r = await fetch("token.js?ts=" + Date.now(), { cache: "no-store", signal: ctl.signal });
-          clearTimeout(tm);
-          if (!r.ok) return "";
-          const m = (await r.text()).match(/[0-9a-fA-F]{32}/);
-          return m ? m[0].toLowerCase() : "";
-        } catch (e) {
-          return "";
-        }
-      }
-      function ksuRef() {
-        const cand = [];
-        try {
-          cand.push(window);
-        } catch (e) {}
-        try {
-          cand.push(window.top);
-        } catch (e) {}
-        try {
-          cand.push(window.parent);
-        } catch (e) {}
-        for (const w of cand) {
-          if (w && w.ksu && typeof w.ksu.exec === "function") return w.ksu;
-        }
-        return null;
-      }
-      async function ksuToken() {
-        let k = null;
-        for (let i = 0; i < 30; i++) {
-          k = ksuRef();
-          if (k) break;
-          await new Promise((r) => setTimeout(r, 100));
-        }
-        if (!k) return "";
-        for (const cmd of ["cat /data/adb/modules/AppOpt/web.token", "cat web.token"]) {
-          try {
-            const r = await k.exec(cmd);
-            const s = typeof r === "string" ? r : (r && (r.stdout || r.result)) || "";
-            const m = String(s).match(/[0-9a-fA-F]{32}/);
-            if (m) return m[0].toLowerCase();
-          } catch (e) {}
-        }
-        return "";
-      }
-      async function autoToken() {
-        const t = await fileToken();
-        if (t) return t;
-        return await ksuToken();
-      }
-      async function initToken() {
-        const m = location.hash.match(/[#&]t=([0-9a-fA-F]{32})/);
-        if (m) {
-          setToken(m[1]);
-          history.replaceState(null, "", location.pathname + location.search);
-          return;
-        }
-        const t = await autoToken();
-        if (t) {
-          setToken(t);
-          return;
-        }
-        if (TOKEN) return;
-        showGate();
-      }
-      /* 令牌就绪闸门：boot 时赋值为 initToken()，所有 api 调用先等它。
-         initToken / autoToken 内部只用 fetch，绝不走 api，避免自锁。 */
-      let tokenReady = null;
-      let booted = false;
-      /* 上次自动重取令牌的时间戳，0 表示还没试过。用冷却而不是一次性开关：
-         模块更新会轮换令牌，页面不刷新也要能自己恢复 */
-      let authTried = 0;
-      let authWait = null;
-      async function api(path, body, opt) {
-        if (tokenReady && !booted) await tokenReady.catch(() => {});
-        const ctl = new AbortController();
-        /* 写请求给 15 秒：改配置要重载规则、落盘，8 秒在慢设备上会误报超时；
-           读请求 8 秒够用 */
-        const timeout = (opt && opt.timeout) || (body !== undefined ? 15e3 : 8e3);
-        const tm = setTimeout(() => ctl.abort(), timeout);
-        const send = () => {
-          const h = TOKEN ? { "X-AppOpt-Token": TOKEN } : {};
-          const o =
-            body !== undefined
-              ? {
-                  method: "POST",
-                  headers: { ...h, "Content-Type": "application/json" },
-                  body: JSON.stringify(body),
-                  signal: ctl.signal,
-                }
-              : { headers: h, signal: ctl.signal };
-          return fetch(API_BASE + path, o);
-        };
-        let r,
-          /* 记下这次请求实际带的是哪个令牌：401 回来时如果 TOKEN 已经变了，
-             说明是用户在弹窗里补好了令牌，这波 401 属于旧请求，不该再弹窗 */
-          sentTok = TOKEN;
-        try {
-          r = await send();
-        } catch (e) {
-          clearTimeout(tm);
-          if (e && e.name === "AbortError") {
-            /* 写请求超时不能断言「失败」：服务端可能已经落盘，只是响应没回来 */
-            throw new Error(
-              body !== undefined
-                ? "请求超时（" + Math.round(timeout / 1e3) + " 秒），操作可能已生效，请刷新确认"
-                : "请求超时（" + Math.round(timeout / 1e3) + " 秒）",
-            );
-          }
-          throw new Error("无法连接本机服务，请用浏览器打开 http://127.0.0.1:8889/");
-        }
-        if (r.status === 401) {
-          if (Date.now() - authTried > 5e3 && !authWait) {
-            authTried = Date.now();
-            authWait = (async () => {
-              const t = await autoToken();
-              if (!t || t === TOKEN) return false;
-              setToken(t);
-              return true;
-            })().catch(() => false);
-          }
-          const fresh = authWait ? await authWait : false;
-          if (fresh) {
-            sentTok = TOKEN;
-            try {
-              r = await send();
-            } catch (e) {}
-          }
-          if (r.status === 401) {
-            clearTimeout(tm);
-            if (!TOKEN || TOKEN === sentTok) showGate();
-            throw new Error("需要访问令牌");
-          }
-        }
-        const d = await r.json().catch(() => ({}));
-        clearTimeout(tm);
-        if (!r.ok) throw new Error(d.err || "HTTP " + r.status);
-        return d;
-      }
-      /*! store+poller */
-      const S = {
-        tab: "over",
-        status: null,
-        cfg: null,
-        rules: null,
-        rt: null,
-        diag: null,
-        diagTs: 0,
-        cand: [],
-        theme: "auto",
-        /* null = 还没联通过；true/false = 最近一次状态轮询的结果 */
-        online: null,
-        statusTs: 0,
-      };
-      const CORE = { e: new Set(), p: new Set(), hp: new Set(), all: new Set() };
-      function setTopo(st) {
-        CORE.e = parseRanges(st && st.e_core) || new Set();
-        CORE.p = parseRanges(st && st.p_core) || new Set();
-        CORE.hp = parseRanges(st && st.hp_core) || new Set();
-        CORE.all = parseRanges(st && st.all_core) || new Set();
-      }
+
       function coreOf(cpu) {
         if (CORE.hp.has(cpu)) return "hp";
         if (CORE.p.has(cpu)) return "p";
         if (CORE.e.has(cpu)) return "e";
         return "x";
       }
+
       function specSet(spec) {
         const s0 = String(spec || "").trim();
         const join = (...keys) => {
@@ -2099,6 +1920,7 @@
         );
         return s;
       }
+
       function semanticVisible() {
         const t = CORE,
           ek = t.e.size,
@@ -2111,6 +1933,7 @@
             (t.p.size > 0 && fmtRanges(t.p) !== fmtRanges(t.e) && fmtRanges(t.p) !== fmtRanges(t.hp)),
         );
       }
+
       function parseSpec(spec) {
         const vis = semanticVisible();
         const parts = String(spec || "")
@@ -2122,100 +1945,20 @@
         if (parts.length && sem.length === parts.length) return { sem: sem };
         return { custom: true, customVal: String(spec || "") };
       }
+
       const mkRow = (o) => ({ thread: "", sem: [], all: false, custom: false, customVal: "", ...o });
+
       function specOf(r) {
         if (r.custom) return String(r.customVal || "").trim();
         if (r.all) return "all-core";
         return r.sem.join(",");
       }
-      const JOBS = [];
-      function job(name, pg, ms, fn) {
-        JOBS.push({ name: name, pg: pg, ms: ms, fn: fn, fail: 0, due: 0, busy: false });
-        return JOBS[JOBS.length - 1];
-      }
-      async function runJob(j) {
-        if (j.busy) return;
-        j.busy = true;
-        try {
-          await j.fn();
-          j.fail = 0;
-          j.due = Date.now() + j.ms;
-        } catch (e) {
-          j.fail++;
-          j.due = Date.now() + Math.min(3e4, 3e3 * Math.pow(2, Math.min(j.fail - 1, 3)));
-          if (j === jStatus || j.name === "status") setDot(false);
-        } finally {
-          j.busy = false;
-        }
-      }
-      setInterval(() => {
-        if (document.hidden || !booted) return;
-        const now = Date.now();
-        for (const j of JOBS) {
-          if (j.pg !== "*" && j.pg !== S.tab) continue;
-          if (now >= j.due) runJob(j);
-        }
-      }, 400);
-      function kick(pg) {
-        const now = Date.now();
-        for (const j of JOBS)
-          if (j.pg === "*" || j.pg === pg) {
-            j.due = now;
-            j.fail = 0;
-          }
-      }
-      /*! components js */
-      /* 带 action 的 toast 默认给 6 秒：1.6 秒根本来不及点「撤销」。
-         悬停或键盘聚焦时暂停倒计时，移开再按剩余时间继续 */
-      function toast(msg, opt) {
-        const o = opt || {};
-        const t = $("toast");
-        t.className = "toast show" + (o.type === "err" ? " err" : "");
-        t.textContent = "";
-        const m = document.createElement("span");
-        m.className = "msg";
-        m.textContent = msg;
-        t.appendChild(m);
-        if (o.action) {
-          const b = document.createElement("button");
-          b.className = "act";
-          b.textContent = o.action.label;
-          b.onclick = () => {
-            hideToast();
-            o.action.fn && o.action.fn();
-          };
-          t.appendChild(b);
-        }
-        const x = document.createElement("button");
-        x.className = "x";
-        x.textContent = "✕";
-        x.onclick = hideToast;
-        x.setAttribute("aria-label", "关闭");
-        if (o.type === "err" || o.ms || o.action) t.appendChild(x);
 
-        const total = o.ms || (o.action ? 6e3 : o.type === "err" ? 5e3 : 1600);
-        let left = total;
-        let t0 = Date.now();
-        const arm = () => {
-          clearTimeout(toast._tm);
-          t0 = Date.now();
-          toast._tm = setTimeout(hideToast, left);
-        };
-        const pause = () => {
-          clearTimeout(toast._tm);
-          left = Math.max(0, left - (Date.now() - t0));
-        };
-        t.onmouseenter = pause;
-        t.onmouseleave = arm;
-        t.onfocusin = pause;
-        t.onfocusout = arm;
-        arm();
+      function unionSpec(items) {
+        const s = new Set();
+        items.forEach((it) => specSet(it.spec).forEach((c) => s.add(c)));
+        return s;
       }
-      function hideToast() {
-        $("toast").className = "toast";
-      }
-      /* 按钮唯一拼装入口：语义 × 尺寸 × 布局。
-         新增按钮走这里；静态模板里的按钮是历史存量，预算见 tools/test_web.mjs */
       function btnHTML(o) {
         const kind = o.kind === "secondary" ? "ghost" : o.kind === "danger" ? "danger" : "";
         const size = o.size === "md" ? "md" : o.size === "sm" ? "sm" : "";
@@ -2233,6 +1976,7 @@
 
       /* 列表收纳：折叠 → “显示更多（还有 N 条）”，展开 → “收起”。
          纯函数，状态由调用方给；测试直接从 index.html 里抠出来跑 */
+
       function moreBarHTML(o) {
         const rest = Math.max(0, (o.total || 0) - (o.shown || 0));
         const unit = o.unit || "条";
@@ -2263,22 +2007,291 @@
       }
 
       /* 三处列表各自只声明“多显示多少 / 收回到多少”，样式与文案全在 moreBarHTML 里 */
-      const MORE = {};
-      document.addEventListener("click", (e) => {
-        const b = e.target.closest("[data-morebar]");
-        if (!b) return;
-        const m = MORE[b.dataset.morebar];
-        if (!m) return;
-        const act = b.dataset.act;
-        if (act === "more" && m.more) m.more();
-        else if (act === "less" && m.less) m.less();
-        else return;
-        /* 重绘会换掉按钮：把焦点落到同一列表的反向按钮上，键盘用户不会丢焦点 */
-        const back = document.querySelector(
-          '[data-morebar="' + b.dataset.morebar + '"][data-act="' + (act === "more" ? "less" : "more") + '"]',
+
+      function stripHTML(spec) {
+        const set = spec instanceof Set ? spec : specSet(spec);
+        const hi = set.size ? Math.max(...set) + 1 : 0;
+        const total = Math.max(hi, CORE.all.size, 1);
+        if (!total) return '<i class="off"></i>';
+        let html = "";
+        for (let i = 0; i < total; i++) {
+          const c = coreOf(i);
+          html +=
+            '<i class="' + (set.has(i) ? "on " + (c === "x" ? "all" : c) : "off") + '" title="cpu ' + i + '"></i>';
+        }
+        return html;
+      }
+
+      const BAD = /[;$`\\|&><()"']/;
+
+      function pkgErr(s) {
+        s = String(s || "").trim();
+        if (!s) return "请输入应用包名";
+        if (s.length >= 128) return "包名过长";
+        if (CTRL.test(s) || BAD.test(s) || s.includes("#") || s.includes("//") || s.includes(".."))
+          return "包名含有非法字符";
+        if (s.includes("{") && s.endsWith("}")) return "包名含 { 且以 } 结尾时不支持包级规则";
+        return "";
+      }
+
+      function threadErr(s) {
+        s = String(s || "").trim();
+        if (!s) return "请输入线程名";
+        if (s.length >= 32) return "线程名过长（≤31）";
+        if (CTRL.test(s) || BAD.test(s) || /[{}]/.test(s) || s.includes("=")) return "线程名含有非法字符";
+        if (s.includes("#") || s.includes("//") || s.includes("..")) return "线程名含有非法字符";
+        return "";
+      }
+
+      function specErr(spec) {
+        if (!spec) return "请选择 CPU 核心";
+        if (spec.length >= 64) return "CPU 规格过长";
+        const set = specSet(spec);
+        if (!set.size) return "无法解析的 CPU 范围";
+        /* 保存前按本机核数拦一道：picker 里的红字是提示，这里是真正的门 */
+        const maxCore = CORE.all.size ? Math.max(...CORE.all) : -1;
+        if (maxCore >= 0 && [...set].some((i) => i > maxCore))
+          return "核编号超出本机范围（0-" + maxCore + "）";
+        return "";
+      }
+
+      const ICO_DEL = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg>';
+
+      function pkgHTML(p) {
+        const i = String(p).lastIndexOf(".");
+        return i > 0 ? esc(p.slice(0, i + 1)) + "<b>" + esc(p.slice(i + 1)) + "</b>" : "<b>" + esc(p) + "</b>";
+      }
+
+      function statHTML(label, v, warn) {
+        const n = num(v);
+        return (
+          '<div class="stat' +
+          (warn && n > 0 ? " " + (warn === "e" ? "err" : "warn") : "") +
+          '"><b>' +
+          n +
+          "</b><span>" +
+          label +
+          "</span></div>"
         );
-        if (back) back.focus();
+      }
+
+      function threadRows() {
+        const all = (S.diag && S.diag.threads) || [];
+        const q = DF.q.trim().toLowerCase();
+        return all.filter((t) => {
+          if (DF.f === "bad" && (t.ok || t.bg)) return false;
+          if (q && !((t.comm || "") + " " + (t.pkg || "") + " " + t.tid).toLowerCase().includes(q)) return false;
+          return true;
+        });
+      }
+      const TOK_KEY = "appopt_token";
+
+      const TOK_RE = /^[0-9a-f]{32}$/;
+
+      /*! pages js: overview */
+      const ls = {
+        get(k, d) {
+          try {
+            const v = localStorage.getItem(k);
+            return v == null ? d : v;
+          } catch (e) {
+            return d;
+          }
+        },
+        set(k, v) {
+          try {
+            localStorage.setItem(k, v);
+          } catch (e) {}
+        },
+        del(k) {
+          try {
+            localStorage.removeItem(k);
+          } catch (e) {}
+        },
+      };
+      /*! auth+api (K1) */
+      const API_BASE = location.port === "8889" ? "" : "http://127.0.0.1:8889";
+
+      /* 令牌还没生效时的两次直连，也归这一层：
+         一处是「验证令牌」按钮（带候选令牌问 /api/status），一处是读同目录的 token.js */
+      async function probeStatus(tok) {
+        const ctl = new AbortController();
+        const tm = setTimeout(() => ctl.abort(), 6e3);
+        try {
+          const r = await fetch(API_BASE + "/api/status", {
+            headers: tok ? { "X-AppOpt-Token": tok } : {},
+            signal: ctl.signal,
+          });
+          return r.ok;
+        } finally {
+          clearTimeout(tm);
+        }
+      }
+
+      async function fetchTokenFile() {
+        const ctl = new AbortController();
+        const tm = setTimeout(() => ctl.abort(), 1500);
+        try {
+          const r = await fetch("token.js?ts=" + Date.now(), { cache: "no-store", signal: ctl.signal });
+          if (!r.ok) return "";
+          const m = (await r.text()).match(/[0-9a-fA-F]{32}/);
+          return m ? m[0].toLowerCase() : "";
+        } catch (e) {
+          return "";
+        } finally {
+          clearTimeout(tm);
+        }
+      }
+
+      /* 同一路径的读请求只留最新一次：切页/连点时旧请求晚回来会把新结果覆盖掉，
+         也会平白占住 8 秒超时窗口。写请求不在此列——两次写不是同一个意图 */
+      const INFLIGHT = new Map();
+
+      async function api(path, body, opt) {
+        if (tokenReady && !booted) await tokenReady.catch(() => {});
+        const read = body === undefined;
+        if (read) {
+          const prev = INFLIGHT.get(path);
+          if (prev) prev.abort();
+        }
+        const ctl = new AbortController();
+        /* 写请求给 15 秒：改配置要重载规则、落盘，8 秒在慢设备上会误报超时；
+           读请求 8 秒够用 */
+        const timeout = (opt && opt.timeout) || (body !== undefined ? 15e3 : 8e3);
+        const tm = setTimeout(() => ctl.abort(), timeout);
+        const send = () => {
+          const h = TOKEN ? { "X-AppOpt-Token": TOKEN } : {};
+          const o =
+            body !== undefined
+              ? {
+                  method: "POST",
+                  headers: { ...h, "Content-Type": "application/json" },
+                  body: JSON.stringify(body),
+                  signal: ctl.signal,
+                }
+              : { headers: h, signal: ctl.signal };
+          return fetch(API_BASE + path, o);
+        };
+        if (read) INFLIGHT.set(path, ctl);
+        let r,
+          /* 记下这次请求实际带的是哪个令牌：401 回来时如果 TOKEN 已经变了，
+             说明是用户在弹窗里补好了令牌，这波 401 属于旧请求，不该再弹窗 */
+          sentTok = TOKEN;
+        try {
+          r = await send();
+        } catch (e) {
+          /* 读请求的网络抖动重试一次；超时不重试——8 秒都拿不到，再等 8 秒没意义 */
+          if (read && e && e.name !== "AbortError") {
+            try {
+              await new Promise((ok) => setTimeout(ok, 120));
+              r = await send();
+            } catch (_) {
+              r = null;
+            }
+          }
+          if (!r) {
+            clearTimeout(tm);
+            if (read) INFLIGHT.delete(path);
+            if (e && e.name === "AbortError") {
+              /* 写请求超时不能断言「失败」：服务端可能已经落盘，只是响应没回来 */
+              throw new Error(
+                body !== undefined
+                  ? "请求超时（" + Math.round(timeout / 1e3) + " 秒），操作可能已生效，请刷新确认"
+                  : "请求超时（" + Math.round(timeout / 1e3) + " 秒）",
+              );
+            }
+            throw new Error("无法连接本机服务，请用浏览器打开 http://127.0.0.1:8889/");
+          }
+        }
+        if (r.status === 401) {
+          if (Date.now() - authTried > 5e3 && !authWait) {
+            authTried = Date.now();
+            authWait = (async () => {
+              const t = await autoToken();
+              if (!t || t === TOKEN) return false;
+              setToken(t);
+              return true;
+            })().catch(() => false);
+          }
+          const fresh = authWait ? await authWait : false;
+          if (fresh) {
+            sentTok = TOKEN;
+            try {
+              r = await send();
+            } catch (e) {}
+          }
+          if (r.status === 401) {
+            clearTimeout(tm);
+            if (!TOKEN || TOKEN === sentTok) showGate();
+            throw new Error("需要访问令牌");
+          }
+        }
+        if (read && INFLIGHT.get(path) === ctl) INFLIGHT.delete(path);
+        const d = await r.json().catch(() => ({}));
+        clearTimeout(tm);
+        if (!r.ok) throw new Error(d.err || "HTTP " + r.status);
+        return d;
+      }
+      /* 界面偏好落盘。失败只是「下次打开样式忘了」，不该打断用户操作，
+         所以调用方一律 catch 掉，不弹错误 */
+      function saveUi(patch) {
+        return api("/api/ui", patch);
+      }
+      /*! act: 动作表 + 容器级委托 */
+      /* 渲染出来的 HTML 里只放动作名（data-act），不放闭包：
+         - 整段 innerHTML 可以被快照、被 diff、被测试离线断言；
+         - 一次重绘不会重新挂 N 个监听器（原来每个按钮一个 onclick）；
+         - 动作表是唯一入口，找「这个按钮干了什么」只查一处。 */
+      const $ = (id) => document.getElementById(id);
+
+      const ACT = new Map();
+
+      function onAct(name, fn) {
+        ACT.set(name, fn);
+      }
+      /* 委托挂在 document 上：页面本身就是容器，多挂一层反而要在每次重绘后重绑。
+         [data-morebar] 有自己的委托（列表收纳条），那边先吃掉，避免一个点击被处理两次。 */
+      document.addEventListener("click", (e) => {
+        const el = e.target.closest && e.target.closest("[data-act]");
+        if (!el || el.disabled || el.hasAttribute("data-morebar")) return;
+        const fn = ACT.get(el.dataset.act);
+        if (!fn) return;
+        fn(el, e);
       });
+
+      /* 「拉完数据顺手改一堆 id」的替代品：一次给出 id → 文本 的表。
+         表是数据，不是控制流；缺元素就跳过（弹层没挂时不必 if 满天飞）。 */
+
+      function fill(map) {
+        for (const id in map) {
+          const el = $(id);
+          if (el) el.textContent = map[id];
+        }
+      }
+      /* 需要在闭包里带回调的场景（toast 的「撤销」、确认框的「确定」），
+         回调存在模块变量里，HTML 侧仍然只有 data-act 名字。 */
+
+      let TOAST_ACT = null;
+
+      let CM_OK = null;
+      onAct("toast-act", () => {
+        const f = TOAST_ACT;
+        TOAST_ACT = null;
+        hideToast();
+        if (f) f();
+      });
+      onAct("cm-ok", () => {
+        const f = CM_OK;
+        CM_OK = null;
+        closeConfirm();
+        if (f) f();
+      });
+      onAct("cm-cancel", () => {
+        CM_OK = null;
+        closeConfirm();
+      });
+      onAct("toast-x", () => hideToast());
+      onAct("sheet-close", () => closeSheet());
 
       function mount(el, html, sig) {
         if (!el) return;
@@ -2311,6 +2324,7 @@
           }),
         );
       })();
+
       function setDot(ok) {
         const d = $("dot");
         d.className = "dot " + (ok ? "ok" : "err");
@@ -2324,6 +2338,462 @@
       }
       /* 断线时把概览整块置灰，并把「运行 3 天」换成「离线 · 数据 12 秒前」：
          继续显示运行时长会让人以为数字是刚采的 */
+
+      function busy(btn, on, label) {
+        if (!btn) return;
+        if (on) {
+          btn.__t = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = label || "保存中…";
+        } else {
+          btn.disabled = false;
+          btn.textContent = btn.__t || btn.textContent;
+        }
+      }
+      const JOBS = [];
+
+      function job(name, pg, ms, fn) {
+        JOBS.push({ name: name, pg: pg, ms: ms, fn: fn, fail: 0, due: 0, busy: false });
+        return JOBS[JOBS.length - 1];
+      }
+
+      async function runJob(j) {
+        if (j.busy) return;
+        j.busy = true;
+        try {
+          await j.fn();
+          j.fail = 0;
+          j.due = Date.now() + j.ms;
+          j.ran = Date.now();
+        } catch (e) {
+          j.fail++;
+          j.due = Date.now() + Math.min(3e4, 3e3 * Math.pow(2, Math.min(j.fail - 1, 3)));
+          if (j === jStatus || j.name === "status") setDot(false);
+        } finally {
+          j.busy = false;
+        }
+      }
+      /* 后台不停止轮询，只是压到 30 秒一档：切回来时不会先看到一个空壳，
+         又不会在息屏时每 2 秒唤醒一次网络栈 */
+      const BG_MS = 30e3;
+
+      setInterval(() => {
+        if (!booted) return;
+        const now = Date.now();
+        const bg = document.hidden;
+        for (const j of JOBS) {
+          if (j.pg !== "*" && j.pg !== S.tab) continue;
+          if (j.busy) continue;
+          /* 前台按各自的周期；后台同一 job 至少隔 max(周期, 30s) */
+          if (bg ? now - (j.ran || 0) < Math.max(j.ms, BG_MS) : now < j.due) continue;
+          runJob(j);
+        }
+      }, 400);
+
+      function kick(pg) {
+        const now = Date.now();
+        for (const j of JOBS)
+          if (j.pg === "*" || j.pg === pg) {
+            j.due = now;
+            j.fail = 0;
+          }
+      }
+      /* 令牌是唯一允许落盘的键，读写都经 platform/storage 的包装 */
+      let TOKEN = ls.get(TOK_KEY, "") || "";
+
+      function setToken(t) {
+        TOKEN = (t || "").trim().toLowerCase();
+        try {
+          if (TOK_RE.test(TOKEN)) {
+            ls.set(TOK_KEY, TOKEN);
+            hideGate();
+          } else {
+            ls.del(TOK_KEY);
+            TOKEN = "";
+          }
+        } catch (e) {
+          if (!TOK_RE.test(TOKEN)) TOKEN = "";
+        }
+      }
+
+      function showGate() {
+        $("gate").hidden = false;
+        setTimeout(() => $("tok").focus(), 60);
+      }
+
+      function hideGate() {
+        $("gate").hidden = true;
+      }
+
+      async function fileToken() {
+        return fetchTokenFile();
+      }
+
+      function ksuRef() {
+        const cand = [];
+        try {
+          cand.push(window);
+        } catch (e) {}
+        try {
+          cand.push(window.top);
+        } catch (e) {}
+        try {
+          cand.push(window.parent);
+        } catch (e) {}
+        for (const w of cand) {
+          if (w && w.ksu && typeof w.ksu.exec === "function") return w.ksu;
+        }
+        return null;
+      }
+
+      async function ksuToken() {
+        let k = null;
+        for (let i = 0; i < 30; i++) {
+          k = ksuRef();
+          if (k) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!k) return "";
+        for (const cmd of ["cat /data/adb/modules/AppOpt/web.token", "cat web.token"]) {
+          try {
+            const r = await k.exec(cmd);
+            const s = typeof r === "string" ? r : (r && (r.stdout || r.result)) || "";
+            const m = String(s).match(/[0-9a-fA-F]{32}/);
+            if (m) return m[0].toLowerCase();
+          } catch (e) {}
+        }
+        return "";
+      }
+
+      async function autoToken() {
+        const t = await fileToken();
+        if (t) return t;
+        return await ksuToken();
+      }
+
+      async function initToken() {
+        const m = location.hash.match(/[#&]t=([0-9a-fA-F]{32})/);
+        if (m) {
+          setToken(m[1]);
+          history.replaceState(null, "", location.pathname + location.search);
+          return;
+        }
+        const t = await autoToken();
+        if (t) {
+          setToken(t);
+          return;
+        }
+        if (TOKEN) return;
+        showGate();
+      }
+      /* 令牌就绪闸门：boot 时赋值为 initToken()，所有 api 调用先等它。
+         initToken / autoToken 内部只用 fetch，绝不走 api，避免自锁。 */
+
+      let tokenReady = null;
+
+      let booted = false;
+      /* 上次自动重取令牌的时间戳，0 表示还没试过。用冷却而不是一次性开关：
+         模块更新会轮换令牌，页面不刷新也要能自己恢复 */
+
+      let authTried = 0;
+
+      let authWait = null;
+      /*! store+poller */
+      const S = {
+        tab: "over",
+        status: null,
+        cfg: null,
+        rules: null,
+        rt: null,
+        diag: null,
+        diagTs: 0,
+        cand: [],
+        theme: "auto",
+        /* null = 还没联通过；true/false = 最近一次状态轮询的结果 */
+        online: null,
+        statusTs: 0,
+      };
+
+      /* 状态只有一个写入口：改 S 一律走 setS，订阅按 key 分发。
+         这样「谁改了状态」与「谁因此重绘」解耦，取数函数不再顺手改 DOM，
+         页面订阅自己关心的 key 即可（S.tab 变化也走同一条路） */
+      const SUBS = new Map();
+
+      function sub(key, fn) {
+        if (!SUBS.has(key)) SUBS.set(key, []);
+        SUBS.get(key).push(fn);
+      }
+
+      function setS(patch) {
+        const hit = [];
+        for (const k of Object.keys(patch)) {
+          if (S[k] === patch[k]) continue;
+          S[k] = patch[k];
+          hit.push(k);
+        }
+        for (const k of hit) for (const fn of SUBS.get(k) || []) fn(S[k], k);
+        return hit;
+      }
+
+      /* 异步三态：idle → loading → ok | err。
+         只记录，不自动重绘；需要骨架屏的视图读 S.phase[key] 自行决定 */
+      const PHASE = {};
+
+      function begin(key) {
+        PHASE[key] = "loading";
+      }
+
+      function settle(key, err) {
+        PHASE[key] = err ? "err" : "ok";
+        if (err) PHASE[key + ":err"] = String((err && err.message) || err);
+        else delete PHASE[key + ":err"];
+      }
+
+      const CORE = { e: new Set(), p: new Set(), hp: new Set(), all: new Set() };
+
+      function setTopo(st) {
+        CORE.e = parseRanges(st && st.e_core) || new Set();
+        CORE.p = parseRanges(st && st.p_core) || new Set();
+        CORE.hp = parseRanges(st && st.hp_core) || new Set();
+        CORE.all = parseRanges(st && st.all_core) || new Set();
+      }
+      /*! components js */
+      /* 带 action 的 toast 默认给 6 秒：1.6 秒根本来不及点「撤销」。
+         悬停或键盘聚焦时暂停倒计时，移开再按剩余时间继续 */
+      function toast(msg, opt) {
+        const o = opt || {};
+        const t = $("toast");
+        t.className = "toast show" + (o.type === "err" ? " err" : "");
+        t.textContent = "";
+        const m = document.createElement("span");
+        m.className = "msg";
+        m.textContent = msg;
+        t.appendChild(m);
+        if (o.action) {
+          const b = document.createElement("button");
+          b.className = "act";
+          b.textContent = o.action.label;
+          b.setAttribute("data-act", "toast-act");
+          TOAST_ACT = o.action.fn || null;
+          t.appendChild(b);
+        }
+        const x = document.createElement("button");
+        x.className = "x";
+        x.textContent = "✕";
+        x.setAttribute("data-act", "toast-x");
+        x.setAttribute("aria-label", "关闭");
+        if (o.type === "err" || o.ms || o.action) t.appendChild(x);
+
+        const total = o.ms || (o.action ? 6e3 : o.type === "err" ? 5e3 : 1600);
+        let left = total;
+        let t0 = Date.now();
+        const arm = () => {
+          clearTimeout(toast._tm);
+          t0 = Date.now();
+          toast._tm = setTimeout(hideToast, left);
+        };
+        const pause = () => {
+          clearTimeout(toast._tm);
+          left = Math.max(0, left - (Date.now() - t0));
+        };
+        t.onmouseenter = pause;
+        t.onmouseleave = arm;
+        t.onfocusin = pause;
+        t.onfocusout = arm;
+        arm();
+      }
+
+      function hideToast() {
+        $("toast").className = "toast";
+      }
+      /* 按钮唯一拼装入口：语义 × 尺寸 × 布局。
+         新增按钮走这里；静态模板里的按钮是历史存量，预算见 tools/test_web.mjs */
+      let sheetClose = null,
+        sheetDirty = false,
+        uiFocus = null;
+      /* 返回键：Sheet 与确认框各压一条 history，按返回时关最上层，
+         而不是直接把整个 WebUI 退掉。栈里存的是「怎么关这一层」 */
+
+      function openSheet(cfg) {
+        const wasOpen = !$("mask").hidden;
+        sheetDirty = false;
+        uiFocus = document.activeElement;
+        $("sh-t").textContent = cfg.title || "";
+        $("sh-b").innerHTML = "";
+        if (typeof cfg.body === "string") $("sh-b").innerHTML = cfg.body;
+        else if (cfg.body) $("sh-b").appendChild(cfg.body);
+        $("sh-f").innerHTML = "";
+        $("sh-f").hidden = !cfg.footer;
+        if (cfg.footer) for (const b of cfg.footer) $("sh-f").appendChild(b);
+        $("mask").hidden = false;
+        $("sheet").style.transform = "";
+        sheetClose = cfg.onClose || null;
+        if (!wasOpen) uiPush(sheetLayer);
+        if (cfg.after) cfg.after();
+        /* 打开就落到第一个输入框，省一次点击；没有输入框就落关闭按钮 */
+        const first = $("sh-b").querySelector("input:not([disabled]), textarea, select");
+        (first || $("sh-x")).focus({ preventScroll: true });
+      }
+
+      function sheetLayer() {
+        hideSheet();
+      }
+      /* 纯收起：不碰 history、不跑回调，供 popstate 与 closeSheet 共用 */
+
+      function hideSheet() {
+        $("mask").hidden = true;
+        $("sheet").style.transform = "";
+        sheetDirty = false;
+        const back = uiFocus;
+        uiFocus = null;
+        if (back && back.focus && document.contains(back)) back.focus({ preventScroll: true });
+      }
+
+      function closeSheet(force) {
+        if ($("mask").hidden) return;
+        if (!force && sheetDirty) {
+          confirmSheet({
+            title: "放弃修改？",
+            msg: "当前修改尚未保存。",
+            ok: "放弃",
+            danger: true,
+            onOk: () => {
+              sheetDirty = false;
+              closeSheet(true);
+            },
+          });
+          return;
+        }
+        hideSheet();
+        const cb = sheetClose;
+        sheetClose = null;
+        if (cb) cb();
+        uiPop(sheetLayer);
+      }
+      $("mask").addEventListener("click", (e) => {
+        if (e.target === $("mask")) closeSheet();
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if (!$("cmask").hidden) {
+            closeConfirm();
+            return;
+          }
+          if (!$("mask").hidden) {
+            closeSheet();
+            return;
+          }
+          document.querySelectorAll(".page2.on").forEach((p) => p.classList.remove("on"));
+          return;
+        }
+        /* Tab 不出框：焦点在最上层弹窗内循环，别跑到背后的页面上。
+           令牌闸门和确认框也是模态的，同样要拦 */
+        if (e.key !== "Tab") return;
+        const box = !$("gate").hidden
+          ? $("gate").querySelector(".box")
+          : !$("cmask").hidden
+            ? $("cmask").querySelector(".sheet")
+            : !$("mask").hidden
+              ? $("sheet")
+              : null;
+        if (!box) return;
+        const f = [...box.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
+          .filter((x) => !x.disabled && x.offsetParent !== null);
+        if (!f.length) return;
+        const first = f[0],
+          last = f[f.length - 1];
+        if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        } else if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      });
+      $("cmask").addEventListener("click", (e) => {
+        if (e.target === $("cmask")) closeConfirm();
+      });
+      (function drag() {
+        let y0 = 0,
+          dy = 0,
+          on = false;
+        const sh = $("sheet"),
+          g = $("grab");
+        g.addEventListener("pointerdown", (e) => {
+          on = true;
+          y0 = e.clientY;
+          dy = 0;
+          sh.style.transition = "none";
+          g.setPointerCapture(e.pointerId);
+        });
+        g.addEventListener("pointermove", (e) => {
+          if (!on) return;
+          dy = Math.max(0, e.clientY - y0);
+          sh.style.transform = "translateY(" + dy + "px)";
+        });
+        g.addEventListener("pointerup", () => {
+          on = false;
+          sh.style.transition = "";
+          if (dy > 88) {
+            closeSheet();
+            sh.style.transform = "";
+          } else sh.style.transform = "";
+        });
+      })();
+      /* 关闭确认框要把焦点还给触发它的按钮，否则读屏和键盘用户会掉回 body */
+      let cmFocus = null;
+
+      function confirmLayer() {
+        $("cmask").hidden = true;
+        const back = cmFocus;
+        cmFocus = null;
+        if (back && back.focus && document.contains(back)) back.focus({ preventScroll: true });
+      }
+
+      function closeConfirm() {
+        if (!$("cmask").hidden) uiPop(confirmLayer);
+      }
+
+      function confirmSheet(o) {
+        const wasOpen = !$("cmask").hidden;
+        if (!wasOpen) cmFocus = document.activeElement;
+        $("cm-t").textContent = o.title || "确认";
+        $("cm-b").innerHTML = '<p class="sub pmsg">' + esc(o.msg || "") + "</p>";
+        const f = $("cm-f");
+        f.innerHTML = "";
+        const c = document.createElement("button");
+        c.className = "btn ghost";
+        c.textContent = o.cancel || "取消";
+        c.setAttribute("data-act", "cm-cancel");
+        const k = document.createElement("button");
+        k.className = "btn" + (o.danger ? " danger" : "");
+        k.textContent = o.ok || "确定";
+        k.setAttribute("data-act", "cm-ok");
+        CM_OK = o.onOk || null;
+        f.appendChild(c);
+        f.appendChild(k);
+        $("cmask").hidden = false;
+        if (!wasOpen) uiPush(confirmLayer);
+        /* 危险操作默认焦点给「取消」，防手滑回车 */
+        (o.danger ? c : k).focus({ preventScroll: true });
+      }
+      const MORE = {};
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-morebar]");
+        if (!b) return;
+        const m = MORE[b.dataset.morebar];
+        if (!m) return;
+        const act = b.dataset.act;
+        if (act === "more" && m.more) m.more();
+        else if (act === "less" && m.less) m.less();
+        else return;
+        /* 重绘会换掉按钮：把焦点落到同一列表的反向按钮上，键盘用户不会丢焦点 */
+        const back = document.querySelector(
+          '[data-morebar="' + b.dataset.morebar + '"][data-act="' + (act === "more" ? "less" : "more") + '"]',
+        );
+        if (back) back.focus();
+      });
+
       function paintOffline() {
         const hero = $("o-hero");
         if (!hero) return;
@@ -2342,46 +2812,14 @@
         const sec = Math.max(1, Math.round((Date.now() - S.statusTs) / 1000));
         el.textContent = "离线 · 数据 " + fmtAgo(sec);
       }
-      function fmtAgo(sec) {
-        if (sec < 60) return sec + " 秒前";
-        if (sec < 3600) return Math.floor(sec / 60) + " 分钟前";
-        return Math.floor(sec / 3600) + " 小时前";
-      }
-      setInterval(() => {
-        if (S.online === false && !document.hidden) paintOffline();
-      }, 1000);
-      /* 开关的三种表达（class / 橙色 / aria）必须同步改，否则读屏和视觉会打架。
-         橙色只属于 RT：其余开关统一 --ok。是否橙色由 data-kind 决定，别按调用处猜 */
+
       function setSw(el, on, kind) {
         const rt = (kind || el.dataset.kind) === "rt";
         el.classList.toggle("on", on);
         el.classList.toggle("rt", on && rt);
         el.setAttribute("aria-checked", on ? "true" : "false");
       }
-      function busy(btn, on, label) {
-        if (!btn) return;
-        if (on) {
-          btn.__t = btn.textContent;
-          btn.disabled = true;
-          btn.textContent = label || "保存中…";
-        } else {
-          btn.disabled = false;
-          btn.textContent = btn.__t || btn.textContent;
-        }
-      }
-      function stripHTML(spec) {
-        const set = spec instanceof Set ? spec : specSet(spec);
-        const hi = set.size ? Math.max(...set) + 1 : 0;
-        const total = Math.max(hi, CORE.all.size, 1);
-        if (!total) return '<i class="off"></i>';
-        let html = "";
-        for (let i = 0; i < total; i++) {
-          const c = coreOf(i);
-          html +=
-            '<i class="' + (set.has(i) ? "on " + (c === "x" ? "all" : c) : "off") + '" title="cpu ' + i + '"></i>';
-        }
-        return html;
-      }
+
       function picker(initial, opt) {
         const o = opt || {};
         let spec = String(initial || "").trim();
@@ -2505,248 +2943,9 @@
           },
         };
       }
-      let sheetClose = null,
-        sheetDirty = false,
-        uiFocus = null;
-      /* 返回键：Sheet 与确认框各压一条 history，按返回时关最上层，
-         而不是直接把整个 WebUI 退掉。栈里存的是「怎么关这一层」 */
-      const UISTACK = [];
-      /* uiPop 自己也会 back()，那一下的 popstate 不能再当成「用户按返回」，
-         否则关掉确认框时会立刻被重新弹出来 */
-      let uiSelfBack = false;
-      function uiPush(close) {
-        try {
-          history.pushState({ ui: UISTACK.length + 1 }, "");
-        } catch (e) {
-          return; // file:// 或老 WebView 不允许 pushState，退化成不接管返回键
-        }
-        UISTACK.push(close);
-      }
-      /* 界面主动关闭：先把栈项摘掉再 back()，回来的 popstate 就不会重复关 */
-      function uiPop(close) {
-        const i = UISTACK.lastIndexOf(close);
-        if (i < 0) {
-          close();
-          return;
-        }
-        UISTACK.splice(i, 1);
-        close();
-        if (i === UISTACK.length) {
-          uiSelfBack = true;
-          history.back();
-        }
-      }
-      addEventListener("popstate", () => {
-        if (uiSelfBack) {
-          uiSelfBack = false;
-          return;
-        }
-        if (!UISTACK.length) return;
-        /* 有未保存修改时不能静默丢弃：把状态压回去，走一次确认流程 */
-        if (sheetDirty && !$("mask").hidden) {
-          try {
-            history.pushState({ ui: UISTACK.length }, "");
-          } catch (e) {}
-          closeSheet();
-          return;
-        }
-        UISTACK.pop()();
-      });
-      function openSheet(cfg) {
-        const wasOpen = !$("mask").hidden;
-        sheetDirty = false;
-        uiFocus = document.activeElement;
-        $("sh-t").textContent = cfg.title || "";
-        $("sh-b").innerHTML = "";
-        if (typeof cfg.body === "string") $("sh-b").innerHTML = cfg.body;
-        else if (cfg.body) $("sh-b").appendChild(cfg.body);
-        $("sh-f").innerHTML = "";
-        $("sh-f").hidden = !cfg.footer;
-        if (cfg.footer) for (const b of cfg.footer) $("sh-f").appendChild(b);
-        $("mask").hidden = false;
-        $("sheet").style.transform = "";
-        sheetClose = cfg.onClose || null;
-        if (!wasOpen) uiPush(sheetLayer);
-        if (cfg.after) cfg.after();
-        /* 打开就落到第一个输入框，省一次点击；没有输入框就落关闭按钮 */
-        const first = $("sh-b").querySelector("input:not([disabled]), textarea, select");
-        (first || $("sh-x")).focus({ preventScroll: true });
-      }
-      function sheetLayer() {
-        hideSheet();
-      }
-      /* 纯收起：不碰 history、不跑回调，供 popstate 与 closeSheet 共用 */
-      function hideSheet() {
-        $("mask").hidden = true;
-        $("sheet").style.transform = "";
-        sheetDirty = false;
-        const back = uiFocus;
-        uiFocus = null;
-        if (back && back.focus && document.contains(back)) back.focus({ preventScroll: true });
-      }
-      function closeSheet(force) {
-        if ($("mask").hidden) return;
-        if (!force && sheetDirty) {
-          confirmSheet({
-            title: "放弃修改？",
-            msg: "当前修改尚未保存。",
-            ok: "放弃",
-            danger: true,
-            onOk: () => {
-              sheetDirty = false;
-              closeSheet(true);
-            },
-          });
-          return;
-        }
-        hideSheet();
-        const cb = sheetClose;
-        sheetClose = null;
-        if (cb) cb();
-        uiPop(sheetLayer);
-      }
-      $("sh-x").onclick = () => closeSheet();
-      $("mask").addEventListener("click", (e) => {
-        if (e.target === $("mask")) closeSheet();
-      });
-      document.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          if (!$("cmask").hidden) {
-            closeConfirm();
-            return;
-          }
-          if (!$("mask").hidden) {
-            closeSheet();
-            return;
-          }
-          document.querySelectorAll(".page2.on").forEach((p) => p.classList.remove("on"));
-          return;
-        }
-        /* Tab 不出框：焦点在最上层弹窗内循环，别跑到背后的页面上。
-           令牌闸门和确认框也是模态的，同样要拦 */
-        if (e.key !== "Tab") return;
-        const box = !$("gate").hidden
-          ? $("gate").querySelector(".box")
-          : !$("cmask").hidden
-            ? $("cmask").querySelector(".sheet")
-            : !$("mask").hidden
-              ? $("sheet")
-              : null;
-        if (!box) return;
-        const f = [...box.querySelectorAll('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
-          .filter((x) => !x.disabled && x.offsetParent !== null);
-        if (!f.length) return;
-        const first = f[0],
-          last = f[f.length - 1];
-        if (!e.shiftKey && document.activeElement === last) {
-          e.preventDefault();
-          first.focus();
-        } else if (e.shiftKey && document.activeElement === first) {
-          e.preventDefault();
-          last.focus();
-        }
-      });
-      $("cmask").addEventListener("click", (e) => {
-        if (e.target === $("cmask")) closeConfirm();
-      });
-      (function drag() {
-        let y0 = 0,
-          dy = 0,
-          on = false;
-        const sh = $("sheet"),
-          g = $("grab");
-        g.addEventListener("pointerdown", (e) => {
-          on = true;
-          y0 = e.clientY;
-          dy = 0;
-          sh.style.transition = "none";
-          g.setPointerCapture(e.pointerId);
-        });
-        g.addEventListener("pointermove", (e) => {
-          if (!on) return;
-          dy = Math.max(0, e.clientY - y0);
-          sh.style.transform = "translateY(" + dy + "px)";
-        });
-        g.addEventListener("pointerup", () => {
-          on = false;
-          sh.style.transition = "";
-          if (dy > 88) {
-            closeSheet();
-            sh.style.transform = "";
-          } else sh.style.transform = "";
-        });
-      })();
-      /* 关闭确认框要把焦点还给触发它的按钮，否则读屏和键盘用户会掉回 body */
-      let cmFocus = null;
-      function confirmLayer() {
-        $("cmask").hidden = true;
-        const back = cmFocus;
-        cmFocus = null;
-        if (back && back.focus && document.contains(back)) back.focus({ preventScroll: true });
-      }
-      function closeConfirm() {
-        if (!$("cmask").hidden) uiPop(confirmLayer);
-      }
-      function confirmSheet(o) {
-        const wasOpen = !$("cmask").hidden;
-        if (!wasOpen) cmFocus = document.activeElement;
-        $("cm-t").textContent = o.title || "确认";
-        $("cm-b").innerHTML = '<p class="sub pmsg">' + esc(o.msg || "") + "</p>";
-        const f = $("cm-f");
-        f.innerHTML = "";
-        const c = document.createElement("button");
-        c.className = "btn ghost";
-        c.textContent = o.cancel || "取消";
-        c.onclick = closeConfirm;
-        const k = document.createElement("button");
-        k.className = "btn" + (o.danger ? " danger" : "");
-        k.textContent = o.ok || "确定";
-        k.onclick = () => {
-          closeConfirm();
-          o.onOk && o.onOk();
-        };
-        f.appendChild(c);
-        f.appendChild(k);
-        $("cmask").hidden = false;
-        if (!wasOpen) uiPush(confirmLayer);
-        /* 危险操作默认焦点给「取消」，防手滑回车 */
-        (o.danger ? c : k).focus({ preventScroll: true });
-      }
-      const BAD = /[;$`\\|&><()"']/;
+
       const CTRL = /[\x00-\x1f\x7f]/;
-      function pkgErr(s) {
-        s = String(s || "").trim();
-        if (!s) return "请输入应用包名";
-        if (s.length >= 128) return "包名过长";
-        if (CTRL.test(s) || BAD.test(s) || s.includes("#") || s.includes("//") || s.includes(".."))
-          return "包名含有非法字符";
-        if (s.includes("{") && s.endsWith("}")) return "包名含 { 且以 } 结尾时不支持包级规则";
-        return "";
-      }
-      function threadErr(s) {
-        s = String(s || "").trim();
-        if (!s) return "请输入线程名";
-        if (s.length >= 32) return "线程名过长（≤31）";
-        if (CTRL.test(s) || BAD.test(s) || /[{}]/.test(s) || s.includes("=")) return "线程名含有非法字符";
-        if (s.includes("#") || s.includes("//") || s.includes("..")) return "线程名含有非法字符";
-        return "";
-      }
-      function specErr(spec) {
-        if (!spec) return "请选择 CPU 核心";
-        if (spec.length >= 64) return "CPU 规格过长";
-        const set = specSet(spec);
-        if (!set.size) return "无法解析的 CPU 范围";
-        /* 保存前按本机核数拦一道：picker 里的红字是提示，这里是真正的门 */
-        const maxCore = CORE.all.size ? Math.max(...CORE.all) : -1;
-        if (maxCore >= 0 && [...set].some((i) => i > maxCore))
-          return "核编号超出本机范围（0-" + maxCore + "）";
-        return "";
-      }
-      const SG_HIDE = new Set();
-      document.addEventListener("pointerdown", (e) => {
-        if (!SG_HIDE.size || e.target.closest(".picker, .sg-wrap")) return;
-        for (const f of [...SG_HIDE]) if (!f(e.target)) SG_HIDE.delete(f);
-      });
+
       function attachSuggest(input, opt) {
         const o = opt || {};
         let box = null,
@@ -2838,27 +3037,56 @@
         });
         return { hide: hide };
       }
-      /*! pages js: overview */
-      const ls = {
-        get(k, d) {
+      const SG_HIDE = new Set();
+      document.addEventListener("pointerdown", (e) => {
+        if (!SG_HIDE.size || e.target.closest(".picker, .sg-wrap")) return;
+        for (const f of [...SG_HIDE]) if (!f(e.target)) SG_HIDE.delete(f);
+      });
+      const UISTACK = [];
+      /* uiPop 自己也会 back()，那一下的 popstate 不能再当成「用户按返回」，
+         否则关掉确认框时会立刻被重新弹出来 */
+
+      let uiSelfBack = false;
+
+      function uiPush(close) {
+        try {
+          history.pushState({ ui: UISTACK.length + 1 }, "");
+        } catch (e) {
+          return; // file:// 或老 WebView 不允许 pushState，退化成不接管返回键
+        }
+        UISTACK.push(close);
+      }
+      /* 界面主动关闭：先把栈项摘掉再 back()，回来的 popstate 就不会重复关 */
+
+      function uiPop(close) {
+        const i = UISTACK.lastIndexOf(close);
+        if (i < 0) {
+          close();
+          return;
+        }
+        UISTACK.splice(i, 1);
+        close();
+        if (i === UISTACK.length) {
+          uiSelfBack = true;
+          history.back();
+        }
+      }
+      addEventListener("popstate", () => {
+        if (uiSelfBack) {
+          uiSelfBack = false;
+          return;
+        }
+        if (!UISTACK.length) return;
+        /* 有未保存修改时不能静默丢弃：把状态压回去，走一次确认流程 */
+        if (sheetDirty && !$("mask").hidden) {
           try {
-            const v = localStorage.getItem(k);
-            return v == null ? d : v;
-          } catch (e) {
-            return d;
-          }
-        },
-        set(k, v) {
-          try {
-            localStorage.setItem(k, v);
+            history.pushState({ ui: UISTACK.length }, "");
           } catch (e) {}
-        },
-        del(k) {
-          try {
-            localStorage.removeItem(k);
-          } catch (e) {}
-        },
-      };
+          closeSheet();
+          return;
+        }
+        UISTACK.pop()();
+      });
       const jStatus = job("status", "*", 2e3, refreshStatus);
       job("diagov", "over", 1e4, async () => {
         await getDiag(true);
@@ -2868,27 +3096,35 @@
         await loadCfg(true);
         renderOver();
       });
+
       async function getDiag(force) {
         if (!force && S.diag && Date.now() - S.diagTs < 2500) return S.diag;
-        S.diag = (await api("/api/diag")) || {};
-        S.diagTs = Date.now();
+        const d = (await api("/api/diag")) || {};
+        setS({ diag: d, diagTs: Date.now() });
         return S.diag;
       }
+
       async function refreshStatus() {
-        const st = await api("/api/status");
-        S.status = st;
+        begin("status");
+        let st;
+        try {
+          st = await api("/api/status");
+        } catch (e) {
+          settle("status", e);
+          throw e;
+        }
+        settle("status");
+        setS({ status: st });
         setTopo(st);
         /* 界面刷新节奏与扫描间隔脱钩：扫描间隔可到 600s，状态点不能 10 分钟才更新 */
         jStatus.ms = Math.min(5, Math.max(2, num(st.interval) || 2)) * 1e3;
         setDot(true);
         $("top-sub").textContent = modeShort(st.mode) + " · v" + (st.version || "?");
-        if (S.tab === "over") renderOver();
-        if (S.tab === "rules") renderRules();
-        if (S.tab === "sched") renderLambda(st.lambda);
       }
       /* 「需注意」里每一条都必须说清楚是什么、为什么。
          只写「3 行格式无效」「绑核异常 5 项」等于让用户自己复盘：
          哪三行、错在哪、哪一类异常，都得在这里给出，点进去才是明细 */
+
       function issues() {
         const st = S.status || {},
           cf = S.cfg || {},
@@ -2954,6 +3190,7 @@
           });
         return out;
       }
+
       function renderOver() {
         const st = S.status || {},
           cf = S.cfg || {},
@@ -3063,6 +3300,7 @@
           .forEach((b) => b.classList.toggle("on", b.dataset.th === S.theme));
       }
       /* 液态玻璃开关：关掉就把底栏/顶栏切成实色，窗口背景仍然保留 */
+
       function applyGlass() {
         const on = S.glass !== false;
         document.documentElement.classList.toggle("noglass", !on);
@@ -3072,13 +3310,20 @@
           b.setAttribute("aria-checked", String(on));
         }
       }
+      /* 记住的是「上次选的样子」，所以两项都在改动后立刻落盘；
+         写失败不提示：样式已经生效，下次打开退回默认又不影响任何功能 */
+      function applyUiPrefs() {
+        applyTheme();
+        applyGlass();
+      }
       $("sw-glass").addEventListener("click", () => {
         S.glass = S.glass === false;
-        ls.set("appopt_glass", S.glass ? "1" : "0");
+
         applyGlass();
+        saveUi({ glass: S.glass }).catch(() => {});
         toast(S.glass ? "已开启磨砂玻璃" : "已改为实色底板");
       });
-      S.glass = ls.get("appopt_glass", "1") !== "0";
+      S.glass = true;
       applyGlass();
       if (window.matchMedia) {
         const mq = matchMedia("(prefers-color-scheme:dark)");
@@ -3092,8 +3337,9 @@
         if (!b) return;
         if (S.theme === b.dataset.th) return;
         S.theme = b.dataset.th;
-        ls.set("appopt_theme", S.theme);
+
         applyTheme();
+        saveUi({ theme: S.theme }).catch(() => {});
         toast(S.theme === "auto" ? "已跟随系统" : S.theme === "dark" ? "已切换为深色" : "已切换为浅色");
       });
       job("cfgset", "set", 1e4, async () => {
@@ -3104,6 +3350,7 @@
          开关散落在设置页与调度页（高级设置：显式接管 / 跟随 / 强制绑核），
          以前 loadCfg 只在 S.tab==="set" 时调 renderCfg，调度页那几颗开关
          点了以后 toast 说「已开启」，界面还是一颗关着的开关 */
+
       /* 分段控件（.seg）：选中格由一个 on 类决定。
          写回后靠「再拉一次 /api/config 然后重画」会有个时间差：POST 只保证
          文件写成功，内存里的生效配置由主循环重解析，慢一拍时立刻 GET 到的
@@ -3134,27 +3381,30 @@
           loadCfg(true).catch(() => {});
         }, ms || 600);
       }
+
       function paintCfg() {
         document.querySelectorAll("[data-bk]").forEach((b) => setSw(b, bkState(b.dataset.bk)));
-        if (!S.cfg) return;
         paintSegs();
-        if (S.tab === "set") renderCfg();
-        if (S.tab === "sched") renderSg();
       }
+
       async function loadCfg(quiet) {
         try {
           const d = await api("/api/config");
-          S.cfg = d;
-          paintCfg();
+          begin("cfg");
+          setS({ cfg: d });
+          settle("cfg");
           return d;
         } catch (e) {
+          settle("cfg", e);
           if (!quiet) toast(e.message, { type: "err" });
           throw e;
         }
       }
+
       function setVal(el, v) {
         if (el && document.activeElement !== el) el.value = v == null ? "" : String(v);
       }
+
       function renderCfg() {
         const d = S.cfg;
         if (!d) return;
@@ -3175,6 +3425,7 @@
         document.querySelectorAll("[data-bk]").forEach((b) => setSw(b, bkState(b.dataset.bk)));
         renderNames();
       }
+
       function bkState(k) {
         const c = S.cfg || {};
         if (k === "screen") return c.screen === "relax";
@@ -3234,13 +3485,16 @@
       });
       /* 三个文本/数值项共用一套「改了才出现保存按钮」的规则：
          输回原值就自动收起来，避免用户以为还有未保存的东西 */
+
       const SAVE_FIELDS = { interval: 1, cpuset: 1, file: 1 };
+
       function fieldDirty(k) {
         const c = S.cfg || {};
         if (k === "interval") return num($("set-int").value) !== num(c.interval);
         if (k === "cpuset") return $("set-cp").value.trim() !== String(c.cpuset_name || "");
         return $("set-cf").value.trim() !== String(c.config_file || "");
       }
+
       function syncField(k) {
         const d = fieldDirty(k);
         const btn = document.querySelector('[data-save="' + k + '"]');
@@ -3311,36 +3565,29 @@
       /* limit 是当前已渲染的条数：规则上千条时一次性拼字符串会卡住主线程，
          先铺 60 条，剩下的按「显示更多」增量加 */
       const PAGE = 60;
+
       const F = { q: "", ff: "all", limit: PAGE };
       MORE.rules = {
         more() { F.limit += PAGE; renderRules(); },
         less() { F.limit = PAGE; renderRules(); },
       };
-      const ICO_DEL = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg>';
+
       async function loadRules() {
         try {
           const d = await api("/api/rules");
-          S.rules = d;
+          setS({ rules: d });
           if (!S.status)
             try {
-              S.status = await api("/api/status");
-              setTopo(S.status);
+              const st = await api("/api/status");
+              setS({ status: st });
+              setTopo(st);
             } catch (e) {}
-          if (S.tab === "rules") renderRules();
         } catch (e) {
           toast(e.message, { type: "err" });
         }
       }
       job("rules", "rules", 3e4, loadRules);
-      function pkgHTML(p) {
-        const i = String(p).lastIndexOf(".");
-        return i > 0 ? esc(p.slice(0, i + 1)) + "<b>" + esc(p.slice(i + 1)) + "</b>" : "<b>" + esc(p) + "</b>";
-      }
-      function unionSpec(items) {
-        const s = new Set();
-        items.forEach((it) => specSet(it.spec).forEach((c) => s.add(c)));
-        return s;
-      }
+
       function filteredGroups() {
         const gs = (S.rules && S.rules.rules) || [];
         const q = F.q.trim().toLowerCase();
@@ -3356,6 +3603,7 @@
       }
       /* 格式无效的行要能让用户当场看到「哪一行、错在哪」。
          后端只给前 3 条样本（横幅一行放不下），其余只报总数 */
+
       function renderBadRules() {
         const st = S.status || {};
         const n = num(st.parse_fail);
@@ -3392,6 +3640,7 @@
       /* 线程名超长被截断、但规则仍然生效的行。
          不能混进上面那张「没有生效」的卡片：卡片写着「删掉」，用户照做就
          把一条本来能命中的规则删了。标题必须点明「已生效」和截断后的名字 */
+
       function renderNoteRules() {
         const st = S.status || {};
         const n = num(st.parse_note);
@@ -3426,6 +3675,7 @@
           "</div></div>";
         mount(box, head, n + "|" + rows.map((x) => x.line + x.text + x.why).join("|"));
       }
+
       function renderRules() {
         renderNoteRules();
         renderBadRules();
@@ -3490,6 +3740,7 @@
         mount(box, html + more, html + more);
       }
       /* 搜索防抖：逐字重排上百行会在低端机上掉帧，120ms 内只渲染最后那次 */
+
       let rqT = null;
       $("rq").addEventListener("input", () => {
         F.q = $("rq").value;
@@ -3531,14 +3782,17 @@
         openApp(row.dataset.pkg);
       });
       $("r-add").onclick = () => openApp(null);
+
       let edit = null;
+
       async function ensureTopo() {
         if (CORE.all.size) return;
         try {
-          if (!S.status) S.status = await api("/api/status");
+          if (!S.status) setS({ status: await api("/api/status") });
           setTopo(S.status);
         } catch (e) {}
       }
+
       async function openApp(pkg) {
         await ensureTopo();
         /* RT 与规则写在同一张表里，打开前必须拿到当前 RT 配置，
@@ -3840,6 +4094,7 @@
           box.appendChild(el);
         });
       }
+
       function collectEdit() {
         const jobs = [];
         for (let i = 0; i < edit.rows.length; i++) {
@@ -3861,6 +4116,7 @@
         if (ps) jobs.unshift({ thread: "", cpus: ps });
         return { jobs: jobs };
       }
+
       async function saveApp(btn) {
         if (btn.disabled) return;
         const pkg = $("e-pkg").value.trim();
@@ -3971,6 +4227,7 @@
           busy(btn, false);
         }
       }
+
       async function delApp(pkg, btn) {
         const g = ((S.rules && S.rules.rules) || []).find((x) => x.pkg === pkg);
         if (!g) return;
@@ -4008,11 +4265,13 @@
           },
         });
       }
+
       let candAll = false;
       MORE.cand = {
         more() { candAll = true; loadCand(); },
         less() { candAll = false; loadCand(); },
       };
+
       async function loadCand() {
         let items = [];
         try {
@@ -4085,6 +4344,7 @@
       /* 一键采纳：后端没有批量接口，逐条串行打 /api/candidate/accept。
          串行而非并发——每条都会改写配置文件并触发一次 config_reload_now。
          失败不中断，最后汇总；撤销只回滚已经写成功的那些 */
+
       async function acceptAllCand(btn) {
         const items = (S.cand || []).slice();
         if (!items.length) return;
@@ -4176,16 +4436,18 @@
         await Promise.all([loadCfg(true), loadRt(true)]);
         renderSched();
       });
+
       async function loadRt(quiet) {
         try {
-          S.rt = await api("/api/rt");
-          if (S.tab === "sched") renderSched();
-          return S.rt;
+          const d = await api("/api/rt");
+          setS({ rt: d });
+          return d;
         } catch (e) {
           if (!quiet) toast(e.message, { type: "err" });
           throw e;
         }
       }
+
       function renderSched() {
         renderRt();
         renderS7();
@@ -4198,6 +4460,7 @@
       /* λmod 与 RT 同构（off / global / per_app），但没有匹配方式与上限：
          用户只需要决定「这个包允许按建议改绑核吗」。名单由规则页的「λ」按钮维护，
          这一页只列已经开着的，点一下即可关掉 */
+
       function renderLambdaApps() {
         const c = S.cfg;
         if (!c) return;
@@ -4241,6 +4504,7 @@
           .join("");
         mount($("lm-apps"), html, html);
       }
+
       function renderRt() {
         const d = S.rt,
           c = S.cfg;
@@ -4313,9 +4577,11 @@
       }
       /* 应用级 RT 参数一律在规则页的应用编辑里改，调度页只读；
          这里只留一个按包名取当前配置的小工具 */
+
       function rtApp(pkg) {
         return ((S.rt && S.rt.apps) || []).find((x) => x.pkg === pkg);
       }
+
       function renderRtApps(d) {
         const mode = d.mode || "off";
         if (mode !== "per_app") {
@@ -4441,6 +4707,7 @@
           toast(err.message, { type: "err" });
         }
       });
+
       function renderS7() {
         const c = S.cfg;
         if (!c) return;
@@ -4536,6 +4803,7 @@
           toast(err.message, { type: "err" });
         }
       });
+
       function renderSg() {
         const c = S.cfg;
         if (!c) return;
@@ -4570,11 +4838,13 @@
       };
       /* 3.3.6 名单编辑：标签点一下即移除，回车/按钮新增。
          走的是 rule_edit 的累加语义，配置文件里其它行一字节不动 */
+
       const NAME_ED = [
         { list: "set-pin-list", inp: "set-pin-in", add: "set-pin-add", ep: "/api/pin/app" },
         { list: "set-bl-list", inp: "set-bl-in", add: "set-bl-add", ep: "/api/names", key: "blacklist" },
         { list: "set-ex-list", inp: "set-ex-in", add: "set-ex-add", ep: "/api/names", key: "exempt" },
       ];
+
       function renderNames() {
         const c = S.cfg || {};
         NAME_ED.forEach((ed) => {
@@ -4600,7 +4870,9 @@
         document.querySelectorAll("#seg-log button").forEach((b) => b.classList.toggle("on", b.dataset.ll === lv));
         $("log-src").textContent = "当前来自" + (c.log_source || "默认") + "；改这里会写 @log.level";
       }
+
       const PIN_IN = $("set-pin-in");
+
       function pinBody(raw) {
         const parts = String(raw || "").trim().split(/[ 	]+/);
         const pkg = parts[0] || "";
@@ -4610,6 +4882,7 @@
         if (thread && threadErr(thread)) return { err: threadErr(thread) };
         return { pkg: pkg, thread: thread };
       }
+
       async function namesWrite(ed, body) {
         try {
           await api(ed.ep, body);
@@ -4701,12 +4974,14 @@
       });
       /* 两个步进器只是候选值：改完才冒出「保存」，也才写配置。
          每个字段一个按钮（与设置页同一套规则），卡片标题与折叠条上只挂一个汇总提示 */
+
       function advDirty(k) {
         const c = S.cfg || {};
         return k === "rtmax"
           ? num($("v-rtmax").value) !== num(c.rt_max)
           : num($("v-rtts").value) !== num(c.rt_timeslice);
       }
+
       function syncAdv() {
         const a = advDirty("rtmax"),
           b = advDirty("rtts");
@@ -4768,26 +5043,7 @@
       /* 调度页的 λmod 模型详情跟着 status 走（2 秒一次，见 refreshStatus），
          不必为了它单独拉一次完整诊断 */
       /* 失败明细的时间：相对时间比绝对时间更容易判断「是不是刚才那次」 */
-      const agoTxt = (s) =>
-        s < 5
-          ? "刚刚"
-          : s < 60
-            ? s + " 秒前"
-            : s < 3600
-              ? Math.floor(s / 60) + " 分钟前"
-              : Math.floor(s / 3600) + " 小时前";
-      function statHTML(label, v, warn) {
-        const n = num(v);
-        return (
-          '<div class="stat' +
-          (warn && n > 0 ? " " + (warn === "e" ? "err" : "warn") : "") +
-          '"><b>' +
-          n +
-          "</b><span>" +
-          label +
-          "</span></div>"
-        );
-      }
+
       function renderDiag() {
         const d = S.diag || {},
           a = d.affinity || {};
@@ -4925,6 +5181,7 @@
          面板常驻——按「有没有数据」整块显示/隐藏，用户看到的就是一块时有时无的
          区域，分不清是没配好还是没采样。没数据时把卡在哪一步写出来。
          数据来自 /api/status 的 lambda 字段（2 秒一次），不再为这一块拉完整诊断 */
+
       function renderLambda(l) {
         const box = $("lm-model");
         if (!box) return;
@@ -5028,15 +5285,7 @@
           JSON.stringify(l),
         );
       }
-      function threadRows() {
-        const all = (S.diag && S.diag.threads) || [];
-        const q = DF.q.trim().toLowerCase();
-        return all.filter((t) => {
-          if (DF.f === "bad" && (t.ok || t.bg)) return false;
-          if (q && !((t.comm || "") + " " + (t.pkg || "") + " " + t.tid).toLowerCase().includes(q)) return false;
-          return true;
-        });
-      }
+
       function renderThreads() {
         const all = (S.diag && S.diag.threads) || [];
         const badN = all.filter((t) => !t.ok && !t.bg).length;
@@ -5120,6 +5369,7 @@
           renderThreads();
         },
       };
+
       function diagText() {
         const d = S.diag || {},
           a = d.affinity || {},
@@ -5192,6 +5442,7 @@
           );
         return L.join("\n");
       }
+
       async function copyText(t) {
         try {
           if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5226,36 +5477,9 @@
         if (await copyText(t)) toast("已复制");
         else toast("复制失败", { type: "err" });
       };
-      /*! boot */
-      /* 每个 .page 自己是滚动容器，display:none 一上一下就把 scrollTop 丢了。
-         切走前记一笔，切回来再放回去，翻长列表不用重新滚 */
-      const TABS = ["over", "rules", "sched", "diag", "set"];
-      function switchTab(t) {
-        if (!TABS.includes(t)) t = "over";
-        const prev = document.querySelector(".page.on");
-        if (prev) prev.__st = prev.scrollTop;
-        S.tab = t;
-        uiTab(t);
-        ls.set("appopt_tab", t);
-        document.querySelectorAll(".tab").forEach((b) => {
-          const on = b.dataset.tab === t;
-          b.classList.toggle("on", on);
-          b.setAttribute("aria-selected", on ? "true" : "false");
-          // roving tabindex：Tab 只停在当前项，其余靠方向键
-          b.tabIndex = on ? 0 : -1;
-        });
-        document.querySelectorAll(".page").forEach((p) => p.classList.toggle("on", p.dataset.pg === t));
-        const next = document.querySelector('.page[data-pg="' + t + '"]');
-        if (next && next.__st) requestAnimationFrame(() => (next.scrollTop = next.__st));
-        $("r-add").hidden = t !== "rules";
-        if (t === "over") renderOver();
-        if (t === "rules") loadCand();
-        if (t === "sched") renderSched();
-        if (t === "diag") renderDiag();
-        kick(t);
-      }
       /*! miuix chrome: dock indicator, collapsing title */
       const TAB_NAMES = { over: "概览", rules: "规则", sched: "调度", diag: "诊断", set: "设置" };
+
       function syncTop() {
         const p = document.querySelector(".page.on");
         /* 阈值必须很小：大标题从 top-h（52px）开始，滚过 4px 就会钻进顶栏，
@@ -5269,6 +5493,7 @@
           lt.style.opacity = k < 0.02 ? "" : String(Math.max(0, 1 - k * 1.7));
         }
       }
+
       function uiTab(t) {
         const bar = $("tabbar");
         const first = !bar.classList.contains("rdy");
@@ -5341,18 +5566,11 @@
         busy(btn, true, "验证中…");
         let ok = false,
           netErr = "";
-        const ctl = new AbortController();
-        const tm = setTimeout(() => ctl.abort(), 6e3);
         try {
-          const r = await fetch(API_BASE + "/api/status", {
-            headers: { "X-AppOpt-Token": v },
-            signal: ctl.signal,
-          });
-          ok = r.ok;
+          ok = await probeStatus(v);
         } catch (e) {
           netErr = e && e.name === "AbortError" ? "验证超时，请重试" : "无法连接本机服务";
         }
-        clearTimeout(tm);
         busy(btn, false);
         if (!ok) return bad(netErr || "令牌无效，请核对后重试");
         setToken(v);
@@ -5376,8 +5594,7 @@
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden) kick(S.tab);
       });
-      S.theme = ls.get("appopt_theme", "auto");
-      if (!["auto", "light", "dark"].includes(S.theme)) S.theme = "auto";
+      /* 主题与玻璃存在服务端 AppOpt.json，首帧先按 auto 画，收到 status 后校正 */
       applyTheme();
       /* 软件渲染（模拟器、关掉硬件加速的 WebView）下 backdrop-filter 每帧重算，
          滚动会从 60 帧掉到十几帧，而且常常渲染不出模糊。从 WebGL renderer 认出来，
@@ -5398,6 +5615,7 @@
           if (lose) lose.loseContext();
         } catch (e) {}
       })();
+
       const qtab = new URLSearchParams(location.search).get("tab");
       (async () => {
         tokenReady = initToken();
@@ -5405,13 +5623,66 @@
           await tokenReady;
         } catch (e) {}
         booted = true;
-        switchTab(qtab || ls.get("appopt_tab", "over"));
+        switchTab(qtab || "over");
         kick("*");
         try {
           await refreshStatus();
         } catch (e) {}
         if (!S.cfg) loadCfg(true).catch(() => {});
       })();
+      /*! boot */
+      /* 每个 .page 自己是滚动容器，display:none 一上一下就把 scrollTop 丢了。
+         切走前记一笔，切回来再放回去，翻长列表不用重新滚 */
+      const TABS = ["over", "rules", "sched", "diag", "set"];
+
+      /* 订阅：取数函数只管把结果写进 S，谁重绘由这里决定。
+         把「改数据」和「改 DOM」分开后，loadXxx 可以被任意后台任务复用，
+         不会再出现「同一个取数函数里顺手 if (S.tab === ...) render...」的交叉 */
+      sub("status", () => {
+        if (S.tab === "over") renderOver();
+        if (S.tab === "rules") renderRules();
+        if (S.tab === "sched" && S.status) renderLambda(S.status.lambda);
+      });
+      sub("diag", () => {
+        if (S.tab === "over") renderOver();
+        if (S.tab === "diag") renderDiag();
+      });
+      sub("cfg", () => {
+        paintCfg();
+        if (S.tab === "set") renderCfg();
+        if (S.tab === "sched") renderSg();
+      });
+      sub("rules", () => {
+        if (S.tab === "rules") renderRules();
+      });
+      sub("rt", () => {
+        if (S.tab === "sched") renderSched();
+      });
+
+      function switchTab(t) {
+        if (!TABS.includes(t)) t = "over";
+        const prev = document.querySelector(".page.on");
+        if (prev) prev.__st = prev.scrollTop;
+        S.tab = t;
+        uiTab(t);
+
+        document.querySelectorAll(".tab").forEach((b) => {
+          const on = b.dataset.tab === t;
+          b.classList.toggle("on", on);
+          b.setAttribute("aria-selected", on ? "true" : "false");
+          // roving tabindex：Tab 只停在当前项，其余靠方向键
+          b.tabIndex = on ? 0 : -1;
+        });
+        document.querySelectorAll(".page").forEach((p) => p.classList.toggle("on", p.dataset.pg === t));
+        const next = document.querySelector('.page[data-pg="' + t + '"]');
+        if (next && next.__st) requestAnimationFrame(() => (next.scrollTop = next.__st));
+        $("r-add").hidden = t !== "rules";
+        if (t === "over") renderOver();
+        if (t === "rules") loadCand();
+        if (t === "sched") renderSched();
+        if (t === "diag") renderDiag();
+        kick(t);
+      }
     </script>
   </body>
 </html>

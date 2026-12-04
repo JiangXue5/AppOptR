@@ -133,7 +133,12 @@ say "    web:   web/index.html ($(wc -c <"$ROOT/web/index.html") 字节)"
 # 前端的区间解析、语义名展开没有类型系统兜底，打错一个边界就会把线程绑到错核上。
 # 有 node 就跑一遍；没装也不拦着构建（产物本身不依赖 node）
 if command -v node >/dev/null 2>&1; then
+	# 源在 web/src，产物是 web/index.html。先确认两者一致，避免改了片段忘了拼
+	node "$ROOT/tools/build.mjs" --check \
+		|| die "web/index.html 与 web/src 不同步：先在仓库根跑 node tools/build.mjs"
+	node "$ROOT/tools/check_web.mjs" || die "web 分层/白名单/像素棘轮检查失败"
 	node "$ROOT/tools/test_web.mjs" || die "web 纯函数测试失败"
+	node "$ROOT/tools/test_model.mjs" || die "web model 层性质与快照测试失败"
 fi
 
 # ---------- 2. Rust 工具链 ----------

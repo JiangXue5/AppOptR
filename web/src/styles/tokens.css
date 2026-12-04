@@ -1,0 +1,211 @@
+      /* tokens: MIUIX palette */
+      :root {
+        --rt: #ff9500; --ok: #34c759; --warn: #ff9f0a;
+        --e: #34c759; --p: #3482ff; --hp: #af52de; --all: #8e8e93;
+        --warn-bg: rgba(255, 159, 10, 0.16);
+        --r: 16px; --rc: 10px;
+        --font: "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", system-ui, -apple-system, "PingFang SC", sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color-scheme: light dark;
+        --accent: #3482ff;
+        --accent-fill: #2f6fe4;
+        --accent-ink: #2a67d6;
+        --accent-fg: #fff;
+        --ok-t: #1d7a37;
+        --warn-t: #a35a00;
+        --err: #e94634;
+        --err-t: #c43324;
+        --err-fill: #d03a2a;
+        --badge-ink: #2a67d6;
+        --badge-p-ink: #2a67d6;
+        --e-ink: #1d7a37;
+        --p-ink: #1f5fc9;
+        --hp-ink: #7b34a6;
+        --toast-bg: #2b2b2b;
+        --toast-act: #7fb0ff;
+        --toast-x: #b5b5b5;
+        --toast-err-bg: #5a1d17;
+        --bg: #f7f7f7;
+        /* 极淡的纵向渐变：玻璃要把背后的东西拿来做折射，纯平底色下永远像块白板。
+           幅度小到看不出，只给 dock 与顶栏留一点明暗差 */
+        --bg-grad: linear-gradient(180deg, #fcfcfd 0%, var(--bg) 38%, #f3f3f5 100%);
+        --card: #fff;
+        --line: rgba(0,0,0,.09);
+        --line2: rgba(0,0,0,.06);
+        --fg: #000;
+        --sub: rgba(0,0,0,.6);
+        --chip: rgba(0,0,0,.05);
+        --field: #f0f0f0;
+        --btn2: rgba(0,0,0,.06);
+        --h2c: #666d8a;
+        --seg-on: #fff;
+        /* 分段控件选中项的文字：与 --accent-ink 分开，深色下需要更亮才够 4.5 */
+        --seg-fg: #2a67d6;
+        --sw-off: #d9d9d9;
+        --tert: rgba(52,130,255,.12);
+        /* toast 是深底，文字必须显式给白：--fg 在浅色下是黑的 */
+        --toast-fg: #fff;
+        /* tint 是「玻璃片的厚度」。MIUIX 原生的 0.08~0.12 之所以够，是因为它在
+           原生层还对背景做了饱和/亮度处理；WebView 只有 backdrop-filter，
+           0.12 叠在 #f7f7f7 上等于 #fbfbfb——和页面差 4 个色阶，片直接消失。
+           .5 既能透出背后的颜色，又托得住图标，是 CSS 能做到的平衡点 */
+        /* 不能是纯白：白玻璃上的白高光没有对比，永远看不见。
+           冷灰让玻璃比背后的白卡片低一档，边缘高光才现得出来 */
+        /* 白雾越厚越像磨砂，越薄越像玻璃。浅色也只留 22%→10% 的雾：
+           剩下的「片感」交给高斯模糊和边缘 1px 高光，不靠白纱盖 */
+        --glass: linear-gradient(180deg, rgba(250,251,253,.22), rgba(246,248,252,.10));
+        /* 顶栏只在滚动后出现，压住正文，透明度要高一些 */
+        --glass-top: linear-gradient(180deg, rgba(255,255,255,.78), rgba(255,255,255,.62));
+        /* 边缘高光 0.8dp、alpha 0.9，内晕 2.8dp——粗一点就廉价 */
+        --glass-edge: rgba(255,255,255,.9);
+        --glass-hi: rgba(255,255,255,1);
+        --glass-glow: rgba(255,255,255,.85);
+        /* 白玻璃叠在白页面上，唯一能读出「片」的就是边界：1px 灰线 + 双层投影。
+           高光在浅色下几乎不可见（白叠白），别指望它 */
+        --glass-shadow: 0 14px 34px rgba(0,0,0,.18),0 3px 10px rgba(0,0,0,.10),0 0 0 1px rgba(0,0,0,.11);
+        /* MIUIX：blur 20dp、saturate 130%。不要 brightness/contrast，
+           它们会放大底噪，模糊边缘起光晕；saturate 超 160 会艳 */
+        --glass-filter: blur(12px) saturate(1.15);
+        --glass-sheen: rgba(255,255,255,.28);
+        /* 镜面高光只允许出现在顶缘一条窄弧上。范围一大（原来 120%x52%）
+           就在玻璃上半部糊一层白纱：plus-lighter 是加法混合，白纱会直接
+           把背后的字冲平——看起来就是「白得发糊、透不出来」 */
+        --glass-mirror: rgba(255,255,255,.45);
+        --glass-side: rgba(255,255,255,.20);
+        --ind: rgba(52,130,255,.14);
+        --shadow: 0 6px 20px rgba(0,0,0,.14);
+        --glass-solid: #fff;
+      }
+      :root[data-theme="light"] { color-scheme: light; }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --accent: #277af7;
+        --accent-fill: #2a70e8;
+        --accent-ink: #5b9dff;
+        --accent-fg: #fff;
+        --ok-t: #34c759;
+        --warn-t: #ff9f0a;
+        --err: #f12522;
+        --err-t: #ff6b60;
+        --err-fill: #c0281f;
+        --badge-ink: #6aa7ff;
+        --badge-p-ink: #6aa7ff;
+        --e-ink: #5be07f;
+        --p-ink: #6aa7ff;
+        --hp-ink: #c98bff;
+        --toast-bg: #3a3a3c;
+        --toast-act: #7fb0ff;
+        --toast-x: #b9c0cc;
+        --toast-err-bg: #5a1d17;
+        --bg: #000;
+        --bg-grad: linear-gradient(180deg, #0d0d10 0%, var(--bg) 38%, #06060a 100%);
+        --card: #242424;
+        --line: rgba(255,255,255,.1);
+        --line2: rgba(255,255,255,.06);
+        --fg: #f2f2f2;
+        --sub: rgba(255,255,255,.55);
+        --chip: rgba(255,255,255,.08);
+        --field: #333;
+        --btn2: rgba(255,255,255,.1);
+        --h2c: #8f95ad;
+        --seg-on: #3a3a3a;
+        --seg-fg: #6aa7ff;
+        --sw-off: #505050;
+        --tert: rgba(39,122,247,.22);
+        /* 深色下页面是纯黑：用黑色 tint 加多少都还是黑，玻璃永远浮不起来。
+           白 tint 又不是「玻璃」，而是「白雾」——所以只留 3.5% 的雾
+           定一个极淡的形，其余全靠高斯模糊 + 边缘高光。要的就是透 */
+        --glass: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.008));
+        --glass-top: rgba(26,26,28,.78);
+        --glass-edge: rgba(255,255,255,.30);
+        --glass-hi: rgba(255,255,255,.55);
+        --glass-glow: rgba(255,255,255,.14);
+        --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
+        /* 高斯模糊，不做亮度/对比/饱和的「滤镜感」：深色底上 saturate 一高就发灰 */
+        --glass-filter: blur(12px) saturate(1.05);
+        --glass-sheen: rgba(255,255,255,.05);
+        --glass-mirror: rgba(255,255,255,.28);
+        --glass-side: rgba(255,255,255,.10);
+        --ind: rgba(255,255,255,.16);
+        --shadow: 0 6px 20px rgba(0,0,0,.5);
+        --glass-solid: #242424;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme]) {
+          --accent: #277af7;
+          --accent-fill: #2a70e8;
+          --accent-ink: #5b9dff;
+          --accent-fg: #fff;
+          --ok-t: #34c759;
+          --warn-t: #ff9f0a;
+          --err: #f12522;
+          --err-t: #ff6b60;
+          --err-fill: #c0281f;
+          --badge-ink: #6aa7ff;
+          --badge-p-ink: #6aa7ff;
+          --e-ink: #5be07f;
+          --p-ink: #6aa7ff;
+          --hp-ink: #c98bff;
+          --toast-bg: #3a3a3c;
+          --toast-act: #7fb0ff;
+          --toast-x: #b9c0cc;
+          --toast-err-bg: #5a1d17;
+          --bg: #000;
+          --bg-grad: linear-gradient(180deg, #0d0d10 0%, var(--bg) 38%, #06060a 100%);
+          --card: #242424;
+          --line: rgba(255,255,255,.1);
+          --line2: rgba(255,255,255,.06);
+          --fg: #f2f2f2;
+          --sub: rgba(255,255,255,.55);
+          --chip: rgba(255,255,255,.08);
+          --field: #333;
+          --btn2: rgba(255,255,255,.1);
+          --h2c: #8f95ad;
+          --seg-on: #3a3a3a;
+          --seg-fg: #6aa7ff;
+          --sw-off: #505050;
+          --tert: rgba(39,122,247,.22);
+          /* 深色下页面是纯黑：黑色 tint 加了还是黑，白 tint 厚了就是白雾。
+              只留 3.5%，其余靠高斯模糊和边缘高光 */
+          --glass: linear-gradient(180deg, rgba(255,255,255,.035), rgba(255,255,255,.008));
+          --glass-top: rgba(26,26,28,.78);
+          --glass-edge: rgba(255,255,255,.30);
+          --glass-hi: rgba(255,255,255,.55);
+          --glass-glow: rgba(255,255,255,.14);
+          --glass-shadow: 0 12px 30px rgba(0,0,0,.62),0 2px 8px rgba(0,0,0,.4),0 0 0 .5px rgba(255,255,255,.2);
+          --glass-filter: blur(12px) saturate(1.05);
+          --glass-sheen: rgba(255,255,255,.05);
+          --glass-mirror: rgba(255,255,255,.28);
+          --glass-side: rgba(255,255,255,.10);
+          --ind: rgba(255,255,255,.16);
+          --shadow: 0 6px 20px rgba(0,0,0,.5);
+          --glass-solid: #242424;
+        }
+      }
+
+      /* base */
+      
+      /* ═══════════════════════════════════════════════════════════════
+         AppOpt UI v2 — MIUIX 风格统一设计系统
+         结构：
+           0 token 补充  1 reset  2 外壳(顶栏/页面/底栏)  3 基础原件
+           4 卡片与行    5 各页面  6 浮层(sheet/toast/gate)  7 工具类
+         只有一种卡片语言：  .h2 分区标题  +  .card/.gl 圆角分组  +  .gi 偏好行
+         ═══════════════════════════════════════════════════════════════ */
+
+      /* ── 0 token 补充 ─────────────────────────────────────────── */
+      :root {
+        --r: 16px;
+        --rc: 12px;
+        --px: 12px; /* 页面左右留白（MIUIX 12dp） */
+        --in: 16px; /* 卡片内边距 */
+        --top-h: calc(52px + env(safe-area-inset-top));
+        --dock-h: 64px;
+        --dock-b: max(16px, calc(env(safe-area-inset-bottom) + 8px));
+        --dock-space: calc(var(--dock-h) + var(--dock-b) + 28px);
+        --spring: cubic-bezier(0.34, 1.4, 0.5, 1);
+        --hero-ok: linear-gradient(135deg, rgba(52, 199, 89, 0.20), rgba(52, 199, 89, 0.05) 70%);
+        --hero-warn: linear-gradient(135deg, rgba(255, 159, 10, 0.24), rgba(255, 159, 10, 0.06) 70%);
+        --hero-idle: linear-gradient(135deg, rgba(142, 142, 147, 0.16), rgba(142, 142, 147, 0.04) 70%);
+      }
+

@@ -219,11 +219,14 @@ eq(".mb12 这类“宽度 100%+外边距”的旧工具类已删除", html.inclu
 
 /* 配置写入后必须就地重画：loadCfg 以前只在设置页调 renderCfg，
    调度页的开关点了「已开启」但界面不动 */
-eq("loadCfg 统一走 paintCfg", /async function loadCfg\(quiet\)[\s\S]{0,220}paintCfg\(\)/.test(html), true);
+/* 取数函数只写状态，重绘由订阅触发：这样 loadCfg 不再到处 if (S.tab === ...) */
+eq("loadCfg 只写状态", /async function loadCfg\(quiet\)[\s\S]{0,240}setS\(\{ cfg: d \}\)/.test(html), true);
+eq("cfg 变化由订阅重画开关", /sub\("cfg",\s*\(\)\s*=>\s*\{[\s\S]{0,80}paintCfg\(\)/.test(html), true);
+eq("status 变化由订阅重画", /sub\("status",[\s\S]{0,160}renderOver\(\)/.test(html), true);
 eq("paintCfg 无条件刷新开关", /function paintCfg\(\)[\s\S]{0,160}data-bk/.test(html), true);
 eq("开关先翻界面再发请求", html.includes("setSw(b, on);"), true);
 /* 分段控件：点下去先翻面，别等一次可能读到旧值的 GET。
-   六个写回口都要挂 markSeg，且 paintCfg 必须带上分段校正 */
+   七个写回口都要挂 markSeg，且 paintCfg 必须带上分段校正 */
 eq("markSeg 存在", html.includes("function markSeg(id, attr, val)"), true);
 eq("paintCfg 校正分段", /function paintCfg\(\)[\s\S]{0,200}paintSegs\(\)/.test(html), true);
 eq("paintSegs 覆盖日志级别", html.includes('markSeg("seg-log", "data-ll"'), true);
@@ -233,8 +236,7 @@ for (const [id, attr] of [["seg-mode", "data-mode"], ["seg-lm", "data-lm"], ["se
 }
 
 /* 前后端字段绑定：面板读的键必须两端都在。后端改名或删字段时，前端拿到
-   undefined 只会静默显示空，不看代码发现不了（3.3.9/3.3.10 纯前端改动，
-   这类断言一条都没有） */
+   undefined 只会静默显示空，不看代码发现不了 */
 const webRs = readFileSync(join(root, "AppOpt/src/web.rs"), "utf8");
 const BOUND = [
   "pin_writes", "follow_merges", "external_widen", "external_narrow",
