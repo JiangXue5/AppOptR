@@ -193,6 +193,9 @@ struct Counters {
     fail: u64,
     rewrite: u64,
     cpuset: u64,
+    /// cpuset 写入时线程已退出（ESRCH）。这是竞态，不计失败；但完全不报
+    /// 会让「写失败 0」与真实现场对不上（写入其实发生了、只是线程没了）
+    cpuset_gone: u64,
     cap: u64,
     /// 回读不一致但组读不到的次数。单列的理由：这些线程既不是「被裁」，
     /// 也不是「被改写」，把它们记进任何一边都会让那个数字失去意义
@@ -673,7 +676,10 @@ pub fn note_cpuset_failure(tid: i32, dir: &str, fail: crate::apply_affinity::Cpu
     // 线程在两次写之间退出是竞态，不是 cpuset 故障。计进失败会让每分钟的摘要
     // 冒出一批「仍在重试」，把真正的失败盖掉，现场也可能抓在一个已死线程上
     if fail.errno() == Some(libc::ESRCH) {
+        // 进程累计（面板/退出对账看这个）与窗口累计（摘要看这个）各记一份：
+        // 只有进程累计的话，摘要每轮都报同一个总数，读者分不清「这一分钟还在发生」
         s.stats.cpuset_gone += 1;
+        s.counters.cpuset_gone += 1;
         return;
     }
     s.stats.cpuset_fail += 1;
@@ -2058,6 +2064,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
     let fails = std::mem::take(&mut s.counters.fail);
     let rewrites = std::mem::take(&mut s.counters.rewrite);
     let cpuset = std::mem::take(&mut s.counters.cpuset);
+    let cpuset_gone = std::mem::take(&mut s.counters.cpuset_gone);
     let sysgroup = std::mem::take(&mut s.counters.sysgroup);
     let unreach = std::mem::take(&mut s.counters.unreachable);
     let unreach_sample = s.samples.unreachable.take();
@@ -2153,6 +2160,19 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 SUMMARY_GAP.as_secs(),
                 s.stats.cpuset_fail,
                 scope
+            ),
+        );
+    }
+    if cpuset_gone > 0 {
+        // 单列的理由：它既不是失败（线程本来就要退），也不是什么都没发生
+        // （写确实失败在 ESRCH 上）。合并进任何一边都会让那边的数字失真
+        tag(
+            "提示",
+            &format!(
+                "cpuset 写入时线程已退出 {} 次（近 {} 秒，累计 {}）：竞态，不计入失败",
+                cpuset_gone,
+                SUMMARY_GAP.as_secs(),
+                s.stats.cpuset_gone
             ),
         );
     }

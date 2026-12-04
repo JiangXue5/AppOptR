@@ -3104,9 +3104,40 @@
          开关散落在设置页与调度页（高级设置：显式接管 / 跟随 / 强制绑核），
          以前 loadCfg 只在 S.tab==="set" 时调 renderCfg，调度页那几颗开关
          点了以后 toast 说「已开启」，界面还是一颗关着的开关 */
+      /* 分段控件（.seg）：选中格由一个 on 类决定。
+         写回后靠「再拉一次 /api/config 然后重画」会有个时间差：POST 只保证
+         文件写成功，内存里的生效配置由主循环重解析，慢一拍时立刻 GET 到的
+         还是旧值——按旧值重画等于把用户刚点的选择抹回去。日志级别就卡在
+         这一步：点了「调试」，900 毫秒后还是停在「常规」。
+         所以分两步：点下去先就地翻面（不依赖任何网络往返），落地后再用
+         服务端值校正。校正放在 paintSegs 里，任何一次 loadCfg 都会带上 */
+      function markSeg(id, attr, val) {
+        const el = $(id);
+        if (!el || val == null) return;
+        el.querySelectorAll("[" + attr + "]").forEach((b) =>
+          b.classList.toggle("on", b.getAttribute(attr) === String(val)),
+        );
+      }
+      function paintSegs() {
+        const c = S.cfg;
+        if (!c) return;
+        markSeg("seg-log", "data-ll", c.log_level || "inf");
+        markSeg("seg-group", "data-g", c.group === "mask" ? "mask" : "own");
+        markSeg("seg-unm", "data-u", c.unmatched || "keep");
+        markSeg("seg-s7", "data-s7", ["off", "shadow", "on"][num(c.sched_mode)] || "off");
+        markSeg("seg-mode", "data-mode", c.mode);
+      }
+      /* 「文件已写、内存还没换」的那一拍：600 毫秒后再拉一次配置。
+         拉到的值服务端已经落地，paintSegs 随之把乐观翻面校正成真相 */
+      function recheckCfg(ms) {
+        setTimeout(() => {
+          loadCfg(true).catch(() => {});
+        }, ms || 600);
+      }
       function paintCfg() {
         document.querySelectorAll("[data-bk]").forEach((b) => setSw(b, bkState(b.dataset.bk)));
         if (!S.cfg) return;
+        paintSegs();
         if (S.tab === "set") renderCfg();
         if (S.tab === "sched") renderSg();
       }
@@ -3191,9 +3222,11 @@
         const b = e.target.closest("[data-mode]");
         if (!b) return;
         try {
+          markSeg("seg-mode", "data-mode", b.dataset.mode);
           await api("/api/config", { mode: num(b.dataset.mode) });
           toast("已切换");
           await loadCfg(true);
+          recheckCfg();
           kick("sched");
         } catch (err) {
           toast(err.message, { type: "err" });
@@ -4362,10 +4395,12 @@
         const b = e.target.closest("[data-lm]");
         if (!b) return;
         try {
+          markSeg("seg-lm", "data-lm", b.dataset.lm);
           await api("/api/lambda", { mode: b.dataset.lm });
           toast("已切换");
           await loadCfg(true);
           renderLambdaApps();
+          recheckCfg();
         } catch (err) {
           toast(err.message, { type: "err" });
           /* 失败要拉回服务端现状，别让分段停在没写进配置的那一档 */
@@ -4394,10 +4429,13 @@
         const b = e.target.closest("[data-rt]");
         if (!b) return;
         try {
+          markSeg("seg-rt", "data-rt", b.dataset.rt);
           await api("/api/rt", { mode: b.dataset.rt });
           toast("已切换");
           await loadRt(true);
           await loadCfg(true);
+          /* RT 状态来自 /api/rt，与配置不是同一份数据，校正也要读那个口 */
+          setTimeout(() => loadRt(true).catch(() => {}), 600);
           kick("rules");
         } catch (err) {
           toast(err.message, { type: "err" });
@@ -4488,10 +4526,12 @@
         const b = e.target.closest("[data-s7]");
         if (!b) return;
         try {
+          markSeg("seg-s7", "data-s7", b.dataset.s7);
           const r = await api("/api/sched", { mode: b.dataset.s7 });
           toast(r.inactive ? "已写入，但当前只有 1 个核心层，不会生效" : "已切换");
           await loadCfg(true);
           renderS7();
+          recheckCfg();
         } catch (err) {
           toast(err.message, { type: "err" });
         }
@@ -4616,10 +4656,14 @@
         const b = e.target.closest("[data-ll]");
         if (!b) return;
         try {
+          markSeg("seg-log", "data-ll", b.dataset.ll);
           await api("/api/log", { level: b.dataset.ll });
           toast("已切换日志级别");
           await loadCfg(true);
           renderNames();
+          /* 日志门槛是全局原子量，重解析晚一拍时上面的重画会退回旧档；
+             再校正一次，用户点的那一档才算真正落到界面上 */
+          recheckCfg();
         } catch (err) {
           toast(err.message, { type: "err" });
         }
@@ -4628,10 +4672,12 @@
         const b = e.target.closest("[data-g]");
         if (!b) return;
         try {
+          markSeg("seg-group", "data-g", b.dataset.g);
           await api("/api/behavior", { key: "group", on: b.dataset.g === "own" });
           toast("已更新");
           await loadCfg(true);
           renderSg();
+          recheckCfg();
         } catch (err) {
           toast(err.message, { type: "err" });
         }
@@ -4643,10 +4689,12 @@
         const want = b.dataset.u;
         if (want === (S.cfg || {}).unmatched) return;
         try {
+          markSeg("seg-unm", "data-u", want);
           await api("/api/adv", { unmatched: want });
           toast(want === "all" ? "已放开全核" : "已改为保持原样");
           await loadCfg(true);
           renderRt();
+          recheckCfg();
         } catch (err) {
           toast(err.message, { type: "err" });
         }

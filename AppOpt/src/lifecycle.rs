@@ -950,9 +950,11 @@ pub struct OrphanReport {
     pub samples: Vec<String>,
 }
 
-/// 上一次「遗留线程」报告的 (found, managed, freed)。启动流程会调两次
-/// 清理，结论相同就只认第一次
-static LAST_LEGACY: std::sync::Mutex<Option<(usize, usize, usize)>> = std::sync::Mutex::new(None);
+/// 上一次「遗留线程」报告扫到的线程数。启动流程会调两次清理：第一次把
+/// 需要归还的搬回主体，第二次看到的是「已经搬好了」，`freed` 归零、
+/// `managed` 增多——两行数字不同但说的是同一批线程。按 `found` 去重，
+/// 同一批只报第一次
+static LAST_LEGACY: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 /// 启动时的安全对账。
 ///
@@ -1027,40 +1029,40 @@ pub fn sweep_orphans(cfg: &AppConfig) -> OrphanReport {
         }
     }
     if rep.found > 0 {
-        // 启动流程会调两次（cgroup 就绪一次、eBPF 就绪一次），结论一模一样。
-        // 真机日志开头因此出现两条逐字相同的「上次运行遗留」——第二条对读者
-        // 只是噪音，且会让人以为漏了一次清理
-        let key = (rep.found, rep.managed, rep.freed);
-        let dup = {
-            let mut last = LAST_LEGACY
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let dup = *last == Some(key);
-            *last = Some(key);
-            dup
-        };
-        if dup {
+        // 启动流程会调两次（cgroup 就绪一次、eBPF 就绪一次）。第一次搬完，
+        // 第二次的 `freed` 必然归零，两条日志给出相反结论（真机上出现过
+        // 「0 个仍匹配 / 101 个已不匹配」紧跟「101 个仍匹配 / 0 个已不匹配」）。
+        // 按扫到的线程数去重：同一批只报第一次
+        if legacy_dup(rep.found) {
             return rep;
         }
-        let mut line = format!(
-            "上次运行遗留 {} 个线程在 AppOpt 组：{} 个仍匹配规则（将重新接管），{} 个已不匹配",
-            rep.found,
-            rep.managed,
-            rep.found - rep.managed
-        );
-        if rep.freed > 0 {
-            line.push_str(&format!(
-                "，其中 {} 个已从子组移到主体全核（{}）",
-                rep.freed,
-                rep.samples.join("、")
-            ));
-        }
-        if rep.unknown > 0 {
-            line.push_str(&format!("，{} 个无法判断（保持原样）", rep.unknown));
-        }
-        crate::diag::tag("环境", &line);
+        crate::diag::tag("环境", &legacy_line(&rep));
     }
     rep
+}
+
+/// 同一批遗留线程只报第一次。抽成函数是为了能单测：
+/// 启动两次扫到同一批时，第二次的 `freed` 必然归零，照着数字去重会漏
+fn legacy_dup(found: usize) -> bool {
+    let mut last = LAST_LEGACY.lock().unwrap_or_else(|e| e.into_inner());
+    let dup = *last == Some(found);
+    *last = Some(found);
+    dup
+}
+
+/// 「上次运行遗留」文案。三段必须各自对应一个真实动作，不能用减法凑：
+/// `found - managed` 里还包含 `freed`（仍匹配规则、但账本没记录、
+/// 已被搬回主体的那些），把它们说成「已不匹配」是事实错误——真机上
+/// 同一批 101 个线程因此被描述成相反的两种状态
+fn legacy_line(rep: &OrphanReport) -> String {
+    let mut line = format!(
+        "上次运行遗留 {} 个线程在 AppOpt 组：{} 个仍匹配规则（将重新接管），{} 个已移回主体全核（待重新接管），{} 个原样保留",
+        rep.found, rep.managed, rep.freed, rep.unknown
+    );
+    if rep.freed > 0 && !rep.samples.is_empty() {
+        line.push_str(&format!("（主体 {}）", rep.samples.join("、")));
+    }
+    line
 }
 
 /// `AppOpt` 主体与每个子目录的 tasks 路径。顺序上主体在前：
@@ -1457,5 +1459,46 @@ mod tests {
         assert_eq!(abs_cgroup("/top-app"), "/dev/cpuset/top-app");
         assert_eq!(abs_cgroup("/"), "/dev/cpuset");
         assert_eq!(abs_cgroup("/dev/cpuset/top-app"), "/dev/cpuset/top-app");
+    }
+
+    /// A：遗留文案三段自洽。真机现场是「101 个已不匹配」，而它们其实
+    /// 全部仍匹配规则、只是账本里没有记录被搬回了主体
+    #[test]
+    fn legacy_line_splits_freed_from_unmatched() {
+        let rep = OrphanReport {
+            found: 101,
+            managed: 0,
+            freed: 101,
+            unknown: 0,
+            samples: vec!["RenderThread>4-6".to_string()],
+        };
+        let line = legacy_line(&rep);
+        assert!(
+            line.contains("0 个仍匹配规则"),
+            "仍匹配的计数要对得上：{line}"
+        );
+        assert!(
+            line.contains("101 个已移回主体全核"),
+            "搬回主体的要单独说：{line}"
+        );
+        assert!(
+            line.contains("0 个原样保留"),
+            "unknown 要显式给 0，不能省：{line}"
+        );
+        assert!(
+            !line.contains("已不匹配"),
+            "仍匹配规则却被说成不匹配，就是这次要修的错：{line}"
+        );
+        assert!(line.contains("RenderThread>4-6"), "样本要带上：{line}");
+    }
+
+    /// A 配套：同一批线程第二次扫到时不得再报（第二次 freed 归零，
+    /// 按数字去重会漏，只能按扫到的线程数）
+    #[test]
+    fn legacy_dedup_keys_on_found() {
+        // 用不常见的数字，避免与其它测试互相踩全局状态
+        assert!(!legacy_dup(987_654));
+        assert!(legacy_dup(987_654), "同批第二次应当被抑制");
+        assert!(!legacy_dup(987_655), "换了一批就不能吞掉");
     }
 }

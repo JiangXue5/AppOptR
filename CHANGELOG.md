@@ -31,8 +31,10 @@
 - **`@group=mask` 真的不迁组**：`cpuset_arg` 加 `group_own`。文档承诺「只写
   sched_setaffinity」，此前只关组归属校验、迁移照旧
 - **接管不再压过后台 floor**：`takeover` 只决定「迁不迁」，不决定「迁到哪」。
-  新增 `takeover_keeps_background_floor` / `dir_follows_final_target` /
-  `mask_does_not_migrate` 三条单测
+  新增 `takeover_keeps_background_floor` / `mask_does_not_migrate` 三条单测
+  （第三条 `dir_follows_final_target` 后来改名并入
+  `cache.rs` 的 `dir_is_envelope_of_rule_and_floor` /
+  `dir_expands_for_out_of_envelope_target`，此处按现名回记）
 - **EINVAL 兜底打「迁组」日志**：`4-6 → 0-3（EINVAL 兜底：原组与目标无交集）`，
   不再让用户以为是别的模块抢归属
 - **归因分「谁的组」**：`unreachable_note`、`note_retarget_giveup`、

@@ -446,6 +446,11 @@ fn main() {
     // 循环里写进 map 的，在这里打「就绪」会让「组件  eBPF 白名单已配置」
     // 落到它后面，启动块看着像没收尾。改到第一轮白名单处理完之后再打
     let mut announced = false;
+    // 首轮循环不等于「用户改了配置」：启动时 CONFIG_UPDATED 是刻意置位的
+    // （否则 sched/RT/日志级别不会首次生效），但启动阶段已经扫过一次孤儿，
+    // 账本此刻是空的。若首轮照常走 release+sweep，等于把 101 个线程
+    // 「搬出再搬进」一遍，还多出第二条自相矛盾的遗留日志
+    let mut first_pass = true;
     // 仅自动模式失败一次即放弃；强制 eBPF 需持续重试，强制 proc 无需 eBPF
     if ebpf_state.is_none() && MODE_FORCE.load(Ordering::Relaxed) == 0 {
         EBPF_GAVE_UP.store(true, Ordering::Relaxed);
@@ -592,11 +597,7 @@ fn main() {
             }
             // 规则可能被删掉了：先把不再受管的线程还回原组，再回收空目录。
             // 顺序不能反——线程还留在子组里，目录就不是空的，GC 只会白跑一趟
-            let rep = crate::lifecycle::release_unmanaged(&cfg, false);
-            // 名单变了就必须扫：账本只记「本轮之前接管过」的线程，
-            // 而被外部塞进组、或上个进程被 kill -9 留下的线程不在账本里，
-            // 只看释放结果会漏掉它们。sweep 内部按新规则重新判定归属，
-            // 仍匹配的只计数不动，不会把刚接管的线程放走
+            // 名单基线首轮也要记录，否则第一次感知不到「用户改了黑名单」
             let guard = {
                 let mut b: Vec<String> = cfg.blacklist.iter().cloned().collect();
                 let mut e: Vec<String> = cfg.exempt.iter().cloned().collect();
@@ -606,8 +607,19 @@ fn main() {
             };
             let guard_changed = prev_guard.as_ref() != Some(&guard);
             prev_guard = Some(guard);
-            if guard_changed || rep.released > 0 || rep.dropped > 0 {
-                crate::lifecycle::sweep_orphans(&cfg);
+            if first_pass {
+                // 启动时 main.rs 已经 sweep_orphans 过一次，账本为空：
+                // 这一轮再 release+sweep 只会把线程搬出再搬进（真机上表现为
+                // 两条相反的遗留日志）。首轮只做「让新配置生效」这件事
+            } else {
+                let rep = crate::lifecycle::release_unmanaged(&cfg, false);
+                // 名单变了就必须扫：账本只记「本轮之前接管过」的线程，
+                // 而被外部塞进组、或上个进程被 kill -9 留下的线程不在账本里，
+                // 只看释放结果会漏掉它们。sweep 内部按新规则重新判定归属，
+                // 仍匹配的只计数不动，不会把刚接管的线程放走
+                if guard_changed || rep.released > 0 || rep.dropped > 0 {
+                    crate::lifecycle::sweep_orphans(&cfg);
+                }
             }
             // 只改规则时模式不变，set_mode 会直接返回；不单独唤醒，
             // 新规则最坏要等一个休眠间隔（30 秒）才参与判定
@@ -637,6 +649,8 @@ fn main() {
                 crate::diag::tag("配置", &format!("回收 {} 个空 cpuset 目录", removed));
             }
         }
+        // 首轮结束。之后每次 CONFIG_UPDATED 都是真的用户侧改动
+        first_pass = false;
 
         // 恢复失败的记录按 30 秒重试。这类线程的规则已经撤了，不会再有
         // 配置变化把它带回上面的分支；不主动重试就只能等退出时才还。

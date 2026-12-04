@@ -444,7 +444,13 @@ pub fn ebpf_init() -> Option<EbpfState> {
         .and_then(|p| p.parent().map(|p| p.join("AppOpt-ebpf")))?;
 
     if !ebpf_path.exists() {
-        crate::diag_warn!("eBPF 未找到 {}，回退到 /proc 轮询", ebpf_path.display());
+        // 这条以前只说「未找到路径」，读者会以为是自己删了文件。真实成因
+        // 是架构包里没打这个对象（build.sh --skip-ebpf 曾整段跳过拷贝），
+        // 点名说「未安装」并给出补装办法，比让人去猜路径强
+        crate::diag_warn!(
+            "eBPF 未安装：{} 不存在，已回退 /proc 轮询（重装模块或换用带 AppOpt-ebpf 的架构包）",
+            ebpf_path.display()
+        );
         return None;
     }
 
