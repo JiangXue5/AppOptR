@@ -76,6 +76,22 @@ pub fn tag(tag: &str, line: &str) {
     crate::log::emit(crate::log::Level::Info, tag, line)
 }
 
+/// 线程在日志里的唯一写法：`comm(tid)[pkg]`。
+///
+/// 这里原来有三处各拼一遍（`note_widen_residual` / `note_sysgroup_skip` /
+/// `note_group_retarget`），主线程口径还不一致——面板写「主线程」，日志写 `comm`。
+/// 统一成一个纯函数后，改写法只需改这里，且能脱机单测。
+///
+/// `comm` 为空（内核没给名字）退化成 `tid N`；`pkg` 为空不追加方括号。
+pub(crate) fn thread_label(tid: i32, comm: &str, pkg: Option<&str>) -> String {
+    let pkg = pkg.unwrap_or("");
+    match (comm.is_empty(), pkg.is_empty()) {
+        (true, _) => format!("tid {tid}"),
+        (false, true) => format!("{comm}({tid})"),
+        (false, false) => format!("{comm}({tid})[{pkg}]"),
+    }
+}
+
 /// 组件级信息行（eBPF / Web / RT / inotify）。做成宏是为了不重新排格式串的
 /// 参数——这些 `println!` 全是带占位符的，逐条手改最容易把顺序改错
 #[macro_export]
@@ -976,19 +992,14 @@ pub fn note_widen_residual(tid: i32, comm: &str, want: &CpuSet, before: &CpuSet)
     if !s.seen.retarget.insert(key) {
         return;
     }
-    let name = if comm.is_empty() {
-        format!("tid {}", tid)
-    } else {
-        format!("{}({})", comm, tid)
-    };
+    let name = thread_label(tid, comm, None);
     let line = format!(
         "{} 读到 {} → 已写宽到 {}（组允许完整目标，旧值是上一轮写窄留下的）",
         name,
         before.to_range_string(),
         want.to_range_string()
     );
-    tag("写宽", &line);
-    push_event(s, line);
+    emit_line(s, "写宽", line);
 }
 
 /// 校验时读回与期望不一致：记录分类与现场样本。
@@ -1198,8 +1209,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         DriftKind::Clip => {
             if s.seen.clip_why.insert(why_key) {
                 let line = clip_reason(&sample.expect, &sample.actual, &sample.cpuset);
-                tag("裁剪", &line);
-                push_event(s, line);
+                                emit_line(s, "裁剪", line);
             }
         }
         DriftKind::Shifted => {
@@ -1214,8 +1224,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
                     sample.actual,
                     sample.cpuset
                 );
-                tag("挪簇", &line);
-                push_event(s, line);
+                                emit_line(s, "挪簇", line);
             }
         }
         DriftKind::Reset => {
@@ -1251,8 +1260,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
             }
             if s.seen.reset_lines < 3 {
                 s.seen.reset_lines += 1;
-                tag("改写", &line);
-                push_event(s, line);
+                                emit_line(s, "改写", line);
             } else if s.seen.reset_lines == 3 {
                 s.seen.reset_lines += 1;
                 tag(
@@ -1570,11 +1578,7 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
         .get(&tid)
         .map(|(p, _)| p.as_str())
         .unwrap_or("");
-    let name = match (comm.is_empty(), pkg.is_empty()) {
-        (true, _) => format!("tid {}", tid),
-        (false, true) => format!("{}({})", comm, tid),
-        (false, false) => format!("{}({})[{}]", comm, tid, pkg),
-    };
+    let name = thread_label(tid, comm, Some(pkg));
     let eff = eff.filter(|s| !s.is_empty()).unwrap_or("未知");
     // 自家组被跳过是模块缺陷，不是系统限制：这句必须与系统组区分
     if group == SysGroup::Own {
@@ -1584,8 +1588,7 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
             eff,
             want.to_range_string()
         );
-        tag("跳过", &line);
-        push_event(s, line);
+                emit_line(s, "跳过", line);
         return;
     }
     // label 自带「组」字（后台组 / 其他组），模板里不能再补一个
@@ -1597,8 +1600,7 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
         eff,
         want.to_range_string()
     );
-    tag("跳过", &line);
-    push_event(s, line);
+        emit_line(s, "跳过", line);
 }
 
 /// 校验轮里整批因系统分组被跳过。逐线程播报会把日志刷满，
@@ -1623,8 +1625,7 @@ pub fn note_sysgroup_batch(n: u64, hint: Option<(SysGroup, String)>) {
         group.label(),
         eff
     );
-    tag("跳过", &line);
-    push_event(s, line);
+        emit_line(s, "跳过", line);
 }
 
 /// 校验轮结束时登记全局状态：受管多少、此刻符合多少、多少被系统组挡住。
@@ -1714,8 +1715,7 @@ pub fn note_group_clip(group: SysGroup, want: &CpuSet, got: &CpuSet, eff: &str) 
         want.to_range_string(),
         got.to_range_string()
     );
-    tag("裁剪", &line);
-    push_event(s, line);
+        emit_line(s, "裁剪", line);
 }
 
 /// 绑核主路径读了一次 `/proc/<tid>/cgroup`。只累加，不打印：
@@ -1847,22 +1847,15 @@ pub fn note_group_fix(tid: i32, dir: &str, comm: &str) {
 pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
     // 锁内只计数与去重；读组、拼字符串、写事件都在锁外。这条路径在
     // 「规则与组长期无交集」时会反复触发，持锁做 IO 会拖住全局日志。
-    // 注意第一段必须单独成块：guard 不先释放，下面第二次 sink() 就是自锁
+    // 收尾走 emit_line：它自己取一次锁且不重入，3.3.8 那次
+    // 「第二个 sink() 落在第一个 guard 作用域里」的自锁从结构上不可能再出现。
     let name = {
         let mut guard = sink();
         let Some(s) = guard.as_mut() else { return };
         s.counters.retarget += 1;
         s.stats.retarget += 1;
-        let (pkg, _) = s
-            .thread_pkg
-            .get(&tid)
-            .cloned()
-            .unwrap_or_else(|| (String::new(), false));
-        let name = match (comm.is_empty(), pkg.is_empty()) {
-            (true, _) => format!("tid {}", tid),
-            (false, true) => format!("{}({})", comm, tid),
-            (false, false) => format!("{}({})[{}]", comm, tid, pkg),
-        };
+        let (pkg, _) = s.thread_pkg.get(&tid).cloned().unwrap_or_default();
+        let name = thread_label(tid, comm, Some(pkg.as_str()));
         // 同一线程同一目标只解释一次：换组之后结论确实变了，键里带上了实际集合
         let key = format!("{}@{}>{}", name, want.to_range_string(), got.to_range_string());
         if !s.seen.retarget.insert(key) {
@@ -1878,10 +1871,9 @@ pub fn note_group_retarget(tid: i32, comm: &str, want: &CpuSet, got: &CpuSet) {
         got.to_range_string(),
         group
     );
-    tag("重绑", &line);
     let mut guard = sink();
     if let Some(s) = guard.as_mut() {
-        push_event(s, line);
+        emit_line(s, "重绑", line);
     }
 }
 
@@ -1959,8 +1951,7 @@ pub fn watch_cpu_online() -> Option<(String, String)> {
                  接下来一轮校验会把它们全部重绑）",
                 old, now
             );
-            tag("事件", &line);
-            push_event(s, line);
+                        emit_line(s, "事件", line);
             Some((old, now))
         }
         _ => None,
@@ -2033,6 +2024,19 @@ fn push_event(s: &mut Sink, line: String) {
         s.events.pop_front();
     }
     s.events.push_back(line);
+}
+
+/// 一行日志的唯一出口（调用方已持有 Sink）：入事件环 + 写 stderr。
+///
+/// 以前是调用点自己写 `tag()` 再 `push_event()`，两行成对出现 10 次；
+/// `note_group_retarget` 还曾在同一作用域里二次 `sink()`，3.3.8 真卡过一次自锁。
+/// 收成一个调用后，「先写文件、后进环」这种写反的顺序也不可能再出现。
+///
+/// 顺序固定「事件环 → stderr」：两者是不同的读者（面板 / 日志文件），
+/// 同一行内部先后不影响任何一方的可读性。
+fn emit_line(s: &mut Sink, tag_name: &str, line: String) {
+    push_event(s, line.clone());
+    tag(tag_name, &line);
 }
 
 /// 主循环低频调用：每 60 秒给一条「总账」，有异常才追加明细行。
@@ -2779,8 +2783,7 @@ impl JankSampler {
                     worst.affinity,
                     worst.cpu
                 );
-                tag("事件", &line);
-                push_event(s, line);
+                                emit_line(s, "事件", line);
             }
         }
 
