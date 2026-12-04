@@ -361,6 +361,10 @@ fn main() {
         }
     };
 
+    // 启动也要应用全局运行参数：日志门槛在解析结果里，但只有发布配置时
+    // 才会被推进 log::LEVEL。以前启动直接塞进 CURRENT_CONFIG、跳过这一步，
+    // 于是 `@log.level` 从开机起就无效，界面来源一直显示「默认」
+    crate::config::apply_runtime_globals(&initial_config);
     {
         let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
         *guard = Some(Arc::new(initial_config));

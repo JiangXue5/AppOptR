@@ -2323,6 +2323,20 @@ fn content_sig(file: &str, topo: &CpuTopology) -> Option<u64> {
     Some(h)
 }
 
+/// 发布配置时同步「不进策略指纹、也不影响绑核」的全局运行参数。
+///
+/// 日志门槛最容易漏：它只在「读不到内容」那条兜底分支里被应用过，
+/// 而 Web 点一下日志级别走的是正常内容变更路径——解析出的 `log_level`
+/// 从此没进过 `log::LEVEL`。现象是：toast 说「已切换」，日志档位没变，
+/// 紧接着回读 `/api/config` 拿到的还是旧值，按钮又被重画回原档
+/// （真机现场：点「调试」闪一下又回「常规」，来源一直显示「默认」）
+pub fn apply_runtime_globals(cfg: &AppConfig) {
+    match cfg.log_level {
+        Some(l) => crate::log::set_level(l),
+        None => crate::log::fallback_to_env(),
+    }
+}
+
 fn config_reload(last_mtime: &mut i64) {
     // 串行化：配置线程与 Web 的十来个调用点会并发进来，交错发布会让下面
     // 「拓扑已应用」的记账与实际生效的配置对不上
@@ -2357,6 +2371,9 @@ fn config_reload(last_mtime: &mut i64) {
         RELOAD_SIG.store(sig, Ordering::Relaxed);
         RELOAD_SIG_SET.store(true, Ordering::Release);
         {
+            // 先应用全局参数再发布：两条发布路径必须做同一件事，
+            // 少做一处就是「配置生效了、日志档位没生效」
+            apply_runtime_globals(&new_cfg);
             let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
             *guard = Some(Arc::new(new_cfg));
         }
@@ -2373,10 +2390,7 @@ fn config_reload(last_mtime: &mut i64) {
     {
         // 日志门槛跟配置走：配置里写了就是权威，删掉该键回落到环境变量。
         // 放在发布点而不是解析点，避免「解析了但配置被判无效」时也改了全局状态
-        match new_cfg.log_level {
-            Some(l) => crate::log::set_level(l),
-            None => crate::log::fallback_to_env(),
-        }
+        apply_runtime_globals(&new_cfg);
         let mut guard = lock_ignore_poison(&CURRENT_CONFIG);
         *guard = Some(Arc::new(new_cfg));
     }
@@ -2604,6 +2618,29 @@ mod tests {
         let t2 = topo_of(&[0, 1, 2, 3], &[4, 5], &[6]);
         assert_ne!(a, content_sig(p, &t2).unwrap());
         let _ = fs::remove_file(p);
+    }
+
+
+    /// 3.3.11：日志级别这条链以前只在「读不到内容」的兜底分支里落地，
+    /// 正常内容变更（Web 改日志级别就走这条）发布配置时从不碰 log::LEVEL，
+    /// 于是界面显示「已切换」、档位没变，回读又把按钮打回原档
+    #[test]
+    fn apply_runtime_globals_sets_log_level() {
+        let t = topo_of(&[0, 1, 2, 3], &[4, 5, 6], &[7]);
+        let p = format!("/tmp/appopt_lvl_{}.conf", std::process::id());
+        fs::write(&p, "@log.level=dbg\ncom.a=4-6\n").unwrap();
+        let mut m: i64 = -1;
+        let cfg = load_config(&p, &t, &mut m).expect("带 @log.level 的配置要能解析");
+        assert_eq!(cfg.log_level, Some(crate::log::Level::Debug));
+        apply_runtime_globals(&cfg);
+        assert_eq!(
+            crate::log::current(),
+            crate::log::Level::Debug,
+            "发布配置时必须把解析出的档位推进 log::LEVEL"
+        );
+        // 复位，别把并行测试的日志一起关掉
+        crate::log::set_level(crate::log::Level::Info);
+        let _ = fs::remove_file(&p);
     }
 
     #[test]
