@@ -127,12 +127,39 @@ impl Clone for ManagedTask {
 type Ledger = HashMap<i32, ManagedTask>;
 
 /// 账本按 tid 索引。`Option` 只是为了让 `HashMap::new` 能出现在 static 里，
-/// 首次使用时初始化
+/// 首次使用时初始化。
+///
+/// **这是唯一事实源**（B1a 起）。必须是进程级单例：`ProcCache` 有两处会被
+/// 整体新建（`ebpf_mode.rs` 每次 `ebpf_init()`、`proc_mode.rs` 回落 /proc 模式），
+/// 账本若挂在它上面，eBPF 一挂就清空——恰恰是最需要退出恢复信息的时刻。
+static TAKEOVERS: Mutex<Option<Ledger>> = Mutex::new(None);
+
+/// 过渡期镜像。B1a 期间与 `TAKEOVERS` 双写，**没有任何读者**，只用于对账
+/// 发现「漏写的路径」：两侧独立演进，漏写哪边都会在下一轮对账里露出来。
+/// B1b 收敛写入点后降为退出补救最小字段（tid + identity + original_affinity）。
 static LEDGER: Mutex<Option<Ledger>> = Mutex::new(None);
 
-fn with_ledger<R>(f: impl FnOnce(&mut Ledger) -> R) -> R {
-    let mut guard = lock_ignore_poison(&LEDGER);
-    f(guard.get_or_insert_with(HashMap::new))
+/// 写：两侧同时落，返回事实源那一侧的结果。
+///
+/// 两把锁按 `TAKEOVERS → LEDGER` 的固定顺序同时持有，中间不放：若先放一把
+/// 再去抢另一把，两个写线程在两侧的交错顺序可能不同，终态就会漂移——而这种
+/// 漂移正是对账要发现的东西，不能由对账机制自己制造出来。
+///
+/// 闭包会被执行两次，因此必须幂等且不捕获外部可变状态；账本的写入都是纯
+/// HashMap 操作，满足这一点。
+fn with_ledger<R>(mut f: impl FnMut(&mut Ledger) -> R) -> R {
+    let mut gt = lock_ignore_poison(&TAKEOVERS);
+    let mut gl = lock_ignore_poison(&LEDGER);
+    let out = f(gt.get_or_insert_with(HashMap::new));
+    f(gl.get_or_insert_with(HashMap::new));
+    out
+}
+
+/// 读：只碰事实源。过渡期两侧应当一致，读哪边结果都一样；读侧先切过来，
+/// B1b 删镜像时这些路径不用再动一遍。
+fn read_ledger<R>(mut f: impl FnMut(&Ledger) -> R) -> R {
+    let mut g = lock_ignore_poison(&TAKEOVERS);
+    f(g.get_or_insert_with(HashMap::new))
 }
 
 /// 全局账本是单例：跨模块（lifecycle / rt / cache）的用例都会动它，
@@ -176,23 +203,23 @@ pub fn ledger_clear() {
 
 #[cfg(test)]
 pub fn ledger_has(tid: i32) -> bool {
-    with_ledger(|l| l.contains_key(&tid))
+    read_ledger(|l| l.contains_key(&tid))
 }
 
 /// 该 tid 有没有账本记录。孤儿扫描用它区分「上个进程被 kill -9 留下的」
 /// 与「本轮正在管的」：只有前者需要搬回主体重新记原始状态
 pub(crate) fn recorded(tid: i32) -> bool {
-    with_ledger(|l| l.contains_key(&tid))
+    read_ledger(|l| l.contains_key(&tid))
 }
 
 #[cfg(test)]
 pub fn ledger_pkgs() -> Vec<String> {
-    with_ledger(|l| l.values().map(|m| m.owner_pkg.clone()).collect())
+    read_ledger(|l| l.values().map(|m| m.owner_pkg.clone()).collect())
 }
 
 #[cfg(test)]
 pub fn ledger_state(tid: i32) -> Option<ManagedState> {
-    with_ledger(|l| l.get(&tid).map(|m| m.state))
+    read_ledger(|l| l.get(&tid).map(|m| m.state))
 }
 
 /// 读 `/proc/<tid>/stat` 拿身份。
@@ -284,7 +311,8 @@ pub fn note_managed(
             ManagedTask {
                 identity,
                 comm: comm.to_string(),
-                original_cpuset: original.0,
+                // 闭包会跑两遍（双写），这里不能 move：第二遍要拿到同一个值
+                original_cpuset: original.0.clone(),
                 original_affinity: original.1,
                 last_applied_cpuset: cpuset_dir.to_string(),
                 last_applied_affinity: *applied,
@@ -360,7 +388,7 @@ pub fn note_rt(identity: TaskIdentity, pkg: &str, comm: &str, allowed: &CpuSet) 
 /// 一次查出「这个号是不是被复用了」和「本线程的 RT 记录」。
 /// 分成两次调用要拿两次锁，而这两件事本来就是同一条记录的两种答案
 pub fn rt_lookup(tid: i32, id: &TaskIdentity) -> (bool, Option<RtTag>) {
-    with_ledger(|l| match l.get(&tid) {
+    read_ledger(|l| match l.get(&tid) {
         Some(m) if !m.identity.same_thread(id) => (true, None),
         Some(m) => (false, m.rt),
         None => (false, None),
@@ -369,7 +397,7 @@ pub fn rt_lookup(tid: i32, id: &TaskIdentity) -> (bool, Option<RtTag>) {
 
 /// 不做身份校验的版本。只给「已经核对过身份、或线程已经不在了」的路径用
 pub fn rt_owned_raw(tid: i32) -> Option<RtTag> {
-    with_ledger(|l| l.get(&tid).and_then(|m| m.rt))
+    read_ledger(|l| l.get(&tid).and_then(|m| m.rt))
 }
 
 /// 降级成功：只清 rt 这一格。记录本身要留着——亲和性可能还被我们握着
@@ -423,7 +451,7 @@ pub struct RtRecord {
 
 /// 当前由本模块提升的线程快照
 pub fn rt_records() -> Vec<RtRecord> {
-    with_ledger(|l| {
+    read_ledger(|l| {
         l.iter()
             .filter_map(|(&tid, m)| {
                 Some(RtRecord {
@@ -441,7 +469,7 @@ pub fn rt_records() -> Vec<RtRecord> {
 /// 某进程名下被提升的线程数。配额判断用，直接数账本，不另存计数器——
 /// 计数器与集合不同步时，配额会算错，且错的方向是「多提升几条」
 pub fn rt_count(tgid: i32) -> usize {
-    with_ledger(|l| {
+    read_ledger(|l| {
         l.values()
             .filter(|m| m.rt.is_some() && m.identity.tgid == tgid)
             .count()
@@ -460,7 +488,7 @@ pub fn rt_count(tgid: i32) -> usize {
 /// 每个进程可以有自己的主循环。跨进程同名是另一回事——`:sandbox` 这类
 /// 子进程也有自己的 `RenderThread`，按应用去重会把真实线程误降级
 pub fn rt_named_by_other(pkg: &str, comm: &str, tid: i32, tgid: i32) -> bool {
-    with_ledger(|l| {
+    read_ledger(|l| {
         l.values().any(|m| {
             m.identity.tid != tid
                 && m.identity.tgid == tgid
@@ -492,16 +520,118 @@ pub fn forget_pid(pid: i32) {
 
 /// 当前接管的线程数。Web 诊断与启动对账用
 pub fn managed_count() -> usize {
-    with_ledger(|l| l.len())
+    read_ledger(|l| l.len())
 }
 
 /// 处于 RecoveryRequired 的线程数
 pub fn recovery_required() -> usize {
-    with_ledger(|l| {
+    read_ledger(|l| {
         l.values()
             .filter(|m| m.state == ManagedState::RecoveryRequired)
             .count()
     })
+}
+
+/// 一次双写对账的结果。**过渡期专用**：B1b 删掉镜像后，整个类型与
+/// `reconcile_ledgers` 一并移除，调用点也只此一处。
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct LedgerDrift {
+    /// 只在事实源里有：镜像漏写，或镜像侧删除失败
+    pub only_trusted: Vec<i32>,
+    /// 只在镜像里有：事实源漏写，或事实源侧删除失败
+    pub only_mirror: Vec<i32>,
+    /// 两侧同键但内容不同（身份、状态、最后写入、RT 归属）
+    pub differing: Vec<i32>,
+}
+
+impl LedgerDrift {
+    pub fn total(&self) -> usize {
+        self.only_trusted.len() + self.only_mirror.len() + self.differing.len()
+    }
+
+    /// 一句话摘要。数字都要给出来：只说「不一致」无法回答是漏写还是漏删
+    pub fn summary(&self) -> String {
+        format!(
+            "{} 条不一致：事实源独有 {}、镜像独有 {}、内容不同 {}",
+            self.total(),
+            self.only_trusted.len(),
+            self.only_mirror.len(),
+            self.differing.len()
+        )
+    }
+
+    /// 前几条 tid，带上各自的归属，方便直接照着号去 /proc 里查
+    pub fn sample(&self, n: usize) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (kind, ids) in [
+            ("事实源独有", &self.only_trusted),
+            ("镜像独有", &self.only_mirror),
+            ("内容不同", &self.differing),
+        ] {
+            if ids.is_empty() {
+                continue;
+            }
+            let head: Vec<String> = ids.iter().take(n).map(|t| t.to_string()).collect();
+            parts.push(format!("{} {}", kind, head.join(",")));
+        }
+        parts.join("；")
+    }
+}
+
+/// 双写对账：比较 `TAKEOVERS` 与 `LEDGER` 的键集与内容。
+///
+/// **只报不一致，不自动修。** 修了就等于拿一条可能有 bug 的路径去覆盖
+/// 另一条，两边都不再可信；过渡期的价值恰恰是让分歧暴露出来，由人定位
+/// 是哪条写入路径漏了（v3 就漏过 proc 模式那处 `note_applied`）。
+///
+/// 两把锁同时持有：比较期间两侧不能有写入插入，否则会把「恰好错开的一瞬」
+/// 报成不一致，真正的漏写反而被噪声淹没。
+pub fn reconcile_ledgers() -> LedgerDrift {
+    let gt = lock_ignore_poison(&TAKEOVERS);
+    let gl = lock_ignore_poison(&LEDGER);
+    let mut d = LedgerDrift::default();
+    let Some(t) = gt.as_ref() else {
+        // 事实源还没建：镜像若已有内容，说明有路径绕过了 with_ledger
+        if let Some(l) = gl.as_ref() {
+            d.only_mirror = l.keys().copied().collect();
+            d.only_mirror.sort_unstable();
+        }
+        return d;
+    };
+    for (&tid, a) in t {
+        match gl.as_ref().and_then(|l| l.get(&tid)) {
+            None => d.only_trusted.push(tid),
+            Some(b) if !same_record(a, b) => d.differing.push(tid),
+            Some(_) => {}
+        }
+    }
+    if let Some(l) = gl.as_ref() {
+        for &tid in l.keys() {
+            if !t.contains_key(&tid) {
+                d.only_mirror.push(tid);
+            }
+        }
+    }
+    d.only_trusted.sort_unstable();
+    d.only_mirror.sort_unstable();
+    d.differing.sort_unstable();
+    d
+}
+
+/// 两条记录是否表达同一件事。逐字段比而不是只比 tid：两侧同键不同值
+/// 是更难发现的一类漂移——比如某条路径更新了最后写入却没更新镜像，
+/// 对账若只看键集就会漏掉。
+fn same_record(a: &ManagedTask, b: &ManagedTask) -> bool {
+    a.identity.same_thread(&b.identity)
+        && a.identity.tgid == b.identity.tgid
+        && a.comm == b.comm
+        && a.original_cpuset == b.original_cpuset
+        && a.original_affinity == b.original_affinity
+        && a.last_applied_cpuset == b.last_applied_cpuset
+        && a.last_applied_affinity == b.last_applied_affinity
+        && a.owner_pkg == b.owner_pkg
+        && a.rt == b.rt
+        && a.state == b.state
 }
 
 /// 释放判定。抽成纯函数是为了能脱离真实 cgroup 单测：
@@ -694,7 +824,7 @@ fn restore(rec: &ManagedTask, in_own: bool) -> Result<(), (i32, &'static str)> {
 /// 线程不该留在我们的组里。身份与组归属两项检查照做——这两项判断的是
 /// 「这个号还是不是那条线程」，不是「别人有没有动过它」。
 pub fn release_unmanaged(cfg: &AppConfig, force: bool) -> ReleaseReport {
-    let list: Vec<ManagedTask> = with_ledger(|l| l.values().cloned().collect());
+    let list: Vec<ManagedTask> = read_ledger(|l| l.values().cloned().collect());
     release_list(cfg, force, list)
 }
 
@@ -704,7 +834,7 @@ pub fn release_unmanaged(cfg: &AppConfig, force: bool) -> ReleaseReport {
 /// 的记录把整套账本连字符串一起克隆，再对每个健康线程各读一次 stat 与 comm——
 /// 受管线程一多，这份白工就是每秒几十次 open。重试只需要待恢复的那几条。
 pub fn retry_recovery(cfg: &AppConfig) -> ReleaseReport {
-    let list: Vec<ManagedTask> = with_ledger(|l| {
+    let list: Vec<ManagedTask> = read_ledger(|l| {
         l.values()
             .filter(|m| m.state == ManagedState::RecoveryRequired)
             .cloned()
@@ -1288,11 +1418,11 @@ mod tests {
                 start_time: 1,
             };
             with_ledger(|l| {
-                l.insert(tid, m);
+                l.insert(tid, m.clone());
             });
         }
         forget_pid(9_000);
-        let left: Vec<i32> = with_ledger(|l| l.keys().copied().collect());
+        let left: Vec<i32> = read_ledger(|l| l.keys().copied().collect());
         with_ledger(|l| l.clear());
         assert_eq!(left, vec![102], "只该剩下别的进程那条");
     }
@@ -1359,14 +1489,14 @@ mod tests {
         };
         pending.state = ManagedState::RecoveryRequired;
         with_ledger(|l| {
-            l.insert(900_001, healthy);
-            l.insert(900_002, pending);
+            l.insert(900_001, healthy.clone());
+            l.insert(900_002, pending.clone());
         });
 
         // 两个 tid 都不存在：真要做判定，两条都会被清掉。
         // 只清一条才说明过滤生效
         let rep = retry_recovery(&AppConfig::empty());
-        let left: Vec<i32> = with_ledger(|l| l.keys().copied().collect());
+        let left: Vec<i32> = read_ledger(|l| l.keys().copied().collect());
         with_ledger(|l| l.clear());
         assert_eq!(left, vec![900_001], "健康记录不该被重试路径碰到");
         assert_eq!(rep.dropped, 1);
@@ -1500,5 +1630,114 @@ mod tests {
         assert!(!legacy_dup(987_654));
         assert!(legacy_dup(987_654), "同批第二次应当被抑制");
         assert!(!legacy_dup(987_655), "换了一批就不能吞掉");
+    }
+
+    /// B1a：正常写接口写一条，两侧都要有且内容一致。
+    /// 这条守的是双写本身没写错——漏了哪一侧，下一条测试就能报出来，
+    /// 但先要保证「写对了」这件事有基线
+    #[test]
+    fn double_write_lands_on_both_sides() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+        m.identity = TaskIdentity {
+            tid: 800_001,
+            tgid: 800_000,
+            start_time: 7,
+        };
+        with_ledger(|l| {
+            l.insert(800_001, m.clone());
+        });
+        assert_eq!(read_ledger(|l| l.len()), 1, "事实源要有这条");
+        let mirrored = {
+            let g = crate::lock_ignore_poison(&LEDGER);
+            g.as_ref().map_or(0, |l| l.len())
+        };
+        assert_eq!(mirrored, 1, "镜像也要有这条");
+        assert_eq!(reconcile_ledgers().total(), 0, "双写后不该有漂移");
+        with_ledger(|l| l.clear());
+    }
+
+    /// B1a：只写镜像（模拟某条路径漏了事实源）。对账必须报「镜像独有」，
+    /// 且**不自动修**——修了就等于用一条可疑路径覆盖另一条，
+    /// 过渡期要的是把分歧暴露出来，不是把它抹平
+    #[test]
+    fn reconcile_reports_mirror_only_without_healing() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+        m.identity = TaskIdentity {
+            tid: 800_101,
+            tgid: 800_100,
+            start_time: 7,
+        };
+        {
+            let mut g = crate::lock_ignore_poison(&LEDGER);
+            g.get_or_insert_with(HashMap::new).insert(800_101, m);
+        }
+        let d = reconcile_ledgers();
+        assert_eq!(d.only_mirror, vec![800_101]);
+        assert!(d.only_trusted.is_empty());
+        assert!(d.summary().contains("镜像独有 1"), "{}", d.summary());
+        // 对账不许顺手修：再对一次，分歧仍在
+        assert_eq!(reconcile_ledgers().total(), 1, "对账不能自己修掉");
+        with_ledger(|l| l.clear());
+    }
+
+    /// B1a：同键不同内容。只比键集的实现会漏掉这一类——某条路径更新了
+    /// 「最后写入」却没同步另一侧，两侧键集完全一致，但事实已经分叉
+    #[test]
+    fn reconcile_reports_field_drift() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+        m.identity = TaskIdentity {
+            tid: 800_201,
+            tgid: 800_200,
+            start_time: 7,
+        };
+        with_ledger(|l| {
+            l.insert(800_201, m.clone());
+        });
+        {
+            let mut g = crate::lock_ignore_poison(&LEDGER);
+            let mm = g
+                .get_or_insert_with(HashMap::new)
+                .get_mut(&800_201)
+                .expect("镜像里该有这条");
+            mm.last_applied_cpuset = "0-3".to_string();
+        }
+        let d = reconcile_ledgers();
+        assert_eq!(d.differing, vec![800_201]);
+        assert_eq!(d.sample(5), "内容不同 800201");
+        with_ledger(|l| l.clear());
+    }
+
+    /// B1a 验收条款的自动化版本：连续 10 次重建后键集仍完整。
+    ///
+    /// 「重建」指的是 `ProcCache` 被整体新建——eBPF 初始化、配置热重载、
+    /// 回落 /proc 模式都会走这一步。v3 的错误正是把账本挂在那上面，
+    /// 一次重建就把退出恢复信息丢干净。这里每轮新建一个缓存并写入一条，
+    /// 十轮之后账本必须一条不少、两侧不分叉。
+    #[test]
+    fn ledger_survives_ten_cache_rebuilds() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        for round in 0..10i32 {
+            let _fresh = crate::cache::ProcCache::new();
+            let tid = 810_000 + round;
+            let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+            m.identity = TaskIdentity {
+                tid,
+                tgid: 810_000,
+                start_time: 1,
+            };
+            with_ledger(|l| {
+                l.insert(tid, m.clone());
+            });
+        }
+        assert_eq!(read_ledger(|l| l.len()), 10, "十轮之后一条都不能少");
+        assert_eq!(reconcile_ledgers().total(), 0, "重建不该让两侧分叉");
+        with_ledger(|l| l.clear());
     }
 }

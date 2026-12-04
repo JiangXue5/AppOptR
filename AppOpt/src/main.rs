@@ -435,6 +435,10 @@ fn main() {
     // 恢复失败记录的重试周期。只在配置变化时扫一遍的话，一次 EPERM/EINVAL
     // 要等到用户下次改配置才会再试，这期间线程一直停在被限制的集合里
     let mut recovery_deadline = Instant::now();
+    // 账本双写对账周期（3.4.0 B1a 过渡期）。上一次的不一致条数：
+    // 只在「出现」或「条数变化」时报，正常恒为 0，报成周期行会把日志淹掉
+    let mut ledger_deadline = Instant::now();
+    let mut last_drift = 0usize;
     // 上一版的黑名单/豁免。这两个名单一改，判断依据就整体变了：账本里没有
     // 记录的线程（上次运行遗留、被外部塞进组）此刻才算「已经不受管」，
     // 必须无条件扫一遍组目录。其余配置改动仍按释放结果决定要不要扫
@@ -916,6 +920,29 @@ fn main() {
             let cache = proc_state.get_or_insert_with(ProcScanState::new);
             cache.request_full_scan();
             affinity_deadline = Instant::now();
+        }
+
+        // 账本双写对账（3.4.0 B1a 过渡期）。`TAKEOVERS` 与 `LEDGER` 同时写，
+        // 任何一条写入路径只落了其中一侧，都会在这里露出来——v3 就漏过
+        // proc 模式那处 `note_applied`，只写镜像、事实源没有。
+        //
+        // 只报不修：拿一条可能有 bug 的路径去覆盖另一条，两边都不再可信。
+        // 60 秒一次，比一次完整缓存重建的周期短，能把漂移定位到最近那次改动。
+        if ledger_deadline.elapsed() >= Duration::from_secs(60) {
+            ledger_deadline = Instant::now();
+            let drift = crate::lifecycle::reconcile_ledgers();
+            if drift.total() != last_drift {
+                if drift.total() == 0 {
+                    crate::diag::tag("账本", "双写对账恢复一致");
+                } else {
+                    crate::diag::tag(
+                        "账本",
+                        &format!("双写{}；只报不修，用于定位漏写的写入路径", drift.summary()),
+                    );
+                    crate::diag::tag("账本", &format!("差异：{}", drift.sample(5)));
+                }
+                last_drift = drift.total();
+            }
         }
 
         // Auto Assign：只写候选文件，不碰主配置。关掉开关时清空内存观察，
