@@ -46,7 +46,7 @@ function grab(name) {
   throw new Error("function " + name + " 花括号没配平");
 }
 
-const names = ["parseRanges", "fmtRanges", "semanticVisible", "parseSpec", "specSet"];
+const names = ["parseRanges", "fmtRanges", "semanticVisible", "parseSpec", "specSet", "btnHTML", "moreBarHTML"];
 const src = names.map(grab).join("\n");
 
 /* 8 核三簇拓扑：0-3 小核、4-5 中核、6-7 大核 */
@@ -63,7 +63,7 @@ const ctx = {
 };
 vm.createContext(ctx);
 vm.runInContext(src, ctx);
-const { parseRanges, fmtRanges, parseSpec, specSet } = ctx;
+const { parseRanges, fmtRanges, parseSpec, specSet, btnHTML, moreBarHTML } = ctx;
 
 let pass = 0;
 const fails = [];
@@ -176,6 +176,38 @@ eq("深色变量名一致", Object.keys(vDark).sort(), Object.keys(vMedia).sort(
 for (const k of Object.keys(vDark)) {
   if (k in vMedia) eq("深色变量 " + k + " 取值一致", vDark[k], vMedia[k]);
 }
+
+
+/* btnHTML：语义 × 尺寸 × 布局，类名顺序固定，别让各处再手写 */
+eq("btn 默认", btnHTML({ label: "确定" }).includes('class="btn"'), true);
+eq("btn secondary+md+block", btnHTML({ label: "收起", kind: "secondary", size: "md", layout: "block" }).includes('class="btn ghost md block"'), true);
+eq("btn danger+sm+grow", btnHTML({ label: "删", kind: "danger", size: "sm", layout: "grow" }).includes('class="btn danger sm grow"'), true);
+eq("btn 带 id 与 data", btnHTML({ label: "x", id: "b1", attrs: 'data-act="more"' }).includes('id="b1" data-act="more"'), true);
+eq("btn 禁用语", btnHTML({ label: "x", disabled: true }).includes(" disabled"), true);
+
+/* 收纳条：只有 4 种状态，任何一种多出按钮都是回归 */
+eq("没有更多也不展开 → 不显示", moreBarHTML({ id: "x", total: 5, shown: 5 }), "");
+eq("空列表 → 不显示", moreBarHTML({ id: "x", total: 0, shown: 0 }), "");
+const collapsed = moreBarHTML({ id: "diag", total: 9, shown: 6, unit: "条" });
+eq("折叠态只有“显示更多”", collapsed.includes("显示更多（还有 3 条）") && !collapsed.includes("收起"), true);
+eq("折叠态走 block 变体", collapsed.includes('class="morebar block"'), true);
+const expanded = moreBarHTML({ id: "diag", total: 9, shown: 6, unit: "条", expanded: true });
+eq("展开且还有更多 → 两个按钮", expanded.includes("显示更多（还有 3 条）") && expanded.includes("收起"), true);
+eq("展开态两个按钮都带 data-morebar", (expanded.match(/data-morebar="diag"/g) || []).length, 2);
+const onlyLess = moreBarHTML({ id: "diag", total: 6, shown: 6, unit: "条", expanded: true });
+eq("展开且没有更多 → 只有收起", onlyLess.includes("收起") && !onlyLess.includes("显示更多"), true);
+eq("row 变体", moreBarHTML({ id: "rules", total: 8, shown: 3, unit: "个", variant: "row" }).includes('class="morebar row"'), true);
+
+/* 静态护栏：这四类写法一律不许再出现，出现即失败，不靠人眼 */
+const btnClasses = [...html.matchAll(/class="([^"]*)"/g)]
+  .map((m) => m[1].split(/\s+/))
+  .filter((cs) => cs.includes("btn"));
+eq("没有 wide 与 mb* 同现", btnClasses.some((cs) => cs.includes("wide") && cs.some((c) => c.startsWith("mb"))), false);
+eq("手写 class=btn 数量不超过预算", (html.match(/class="btn/g) || []).length <= 16, true);
+eq("诊断底栏是容器不是按钮", html.includes('<div class="morebar" id="d-more">'), true);
+eq("三处列表都走 data-morebar", ["diag", "rules", "cand"].every((id) => html.includes('MORE.' + id)), true);
+eq("旧的 data-more 分页分支已删除", html.includes('closest("[data-more]")'), false);
+eq(".mb12 这类“宽度 100%+外边距”的旧工具类已删除", html.includes(".mb12 {"), false);
 
 if (fails.length) {
   console.error("失败 " + fails.length + " 项，通过 " + pass + " 项\n");

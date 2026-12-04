@@ -506,6 +506,11 @@
       .btn.danger { background: var(--err-fill); color: #fff; }
       .btn.sm { min-height: 34px; padding: 6px 13px; border-radius: 12px; font-size: 13px; }
       .btn.wide { width: 100%; }
+      /* 布局档：block 自己带卡片左右外边距，绝不再叠 width:100%——宽度按卡片内容宽算，
+         外面还有 --in 外边距，右侧会被 .card 的 overflow:hidden 裁成直角（#d-more 就这么被裁过） */
+      .btn.block { display: flex; width: calc(100% - 2 * var(--in)); margin: 0 var(--in) 14px; }
+      .btn.grow { flex: 1 1 0; min-width: 0; }
+      .btn.md { min-height: 42px; padding: 9px 16px; border-radius: 14px; font-size: 14px; }
       .icon { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; border-radius: 14px; color: var(--sub); }
       .icon:active { background: var(--chip); }
       .icon svg { width: 20px; height: 20px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
@@ -808,7 +813,12 @@
       .rrow .l2 { display: flex; align-items: center; gap: 12px; }
       .rrow .l2 .strip { flex: 1; }
       .rrow .l2 .c { flex-shrink: 0; font-size: 12.5px; color: var(--sub); }
-      .more-row { margin: 0; border-radius: 0; width: 100%; }
+      /* 列表收纳条：诊断 / 规则 / 候选三处共用，只有 block 与 row 两个变体 */
+      .morebar { display: flex; gap: 8px; margin: 0 var(--in) 14px; }
+      .morebar:empty { display: none; }
+      .morebar .btn { flex: 1 1 0; min-width: 0; }
+      .morebar.row { margin: 0; border-top: 1px solid var(--line2); }
+      .morebar.row .btn { border-radius: 0; min-height: 48px; }
       .cand { display: flex; flex-direction: column; gap: 6px; padding: 12px var(--in); }
       .cand + .cand { border-top: 1px solid var(--line2); }
       .cand-th { font-size: 14px; font-weight: 600; }
@@ -879,7 +889,6 @@
       .cfoot { padding: 4px var(--in) 14px; line-height: 1.6; }
       .cfoot.err { color: var(--err-t); }
       .mb10 { margin-bottom: 12px; }
-      .mb12 { margin: 0 var(--in) 14px; }
       .jrow { display: grid; grid-template-columns: 1fr 84px; align-items: center; gap: 4px 10px; padding: 11px var(--in); font-size: 13px; }
       .jrow + .jrow { border-top: 1px solid var(--line2); }
       .jrow .bar { height: 6px; overflow: hidden; border-radius: 3px; background: var(--chip); }
@@ -1447,7 +1456,7 @@
                   <input id="d-q" class="qin" placeholder="搜索" aria-label="搜索诊断线程" />
                 </div>
                 <div class="tbl" id="d-th"></div>
-                <button class="btn ghost wide mb12" id="d-more" hidden>加载更多</button>
+                <div class="morebar" id="d-more"></div>
                 <div class="sub cfoot">
                   期望=规则要求的集合（降档生效时是小核），实际=内核当前值。后台线程被压在小核属正常结果，不计入失败。
                 </div>
@@ -2202,6 +2211,70 @@
       function hideToast() {
         $("toast").className = "toast";
       }
+      /* 按钮唯一拼装入口：语义 × 尺寸 × 布局。
+         新增按钮走这里；静态模板里的按钮是历史存量，预算见 tools/test_web.mjs */
+      function btnHTML(o) {
+        const kind = o.kind === "secondary" ? "ghost" : o.kind === "danger" ? "danger" : "";
+        const size = o.size === "md" ? "md" : o.size === "sm" ? "sm" : "";
+        const layout = o.layout === "block" ? "block" : o.layout === "grow" ? "grow" : "";
+        const cls = ["btn", kind, size, layout].filter(Boolean).join(" ");
+        return (
+          '<button class="' + cls + '"' +
+          (o.id ? ' id="' + o.id + '"' : "") +
+          (o.ariaLabel ? ' aria-label="' + o.ariaLabel + '"' : "") +
+          (o.disabled ? " disabled" : "") +
+          (o.attrs ? " " + o.attrs : "") +
+          ">" + o.label + "</button>"
+        );
+      }
+
+      /* 列表收纳：折叠 → “显示更多（还有 N 条）”，展开 → “收起”。
+         纯函数，状态由调用方给；测试直接从 index.html 里抠出来跑 */
+      function moreBarHTML(o) {
+        const rest = Math.max(0, (o.total || 0) - (o.shown || 0));
+        const unit = o.unit || "条";
+        const more = rest
+          ? btnHTML({
+              label: "显示更多（还有 " + rest + " " + unit + "）",
+              kind: "secondary",
+              layout: "grow",
+              attrs:
+                'data-morebar="' + o.id + '" data-act="more" aria-expanded="false"' +
+                (o.controls ? ' aria-controls="' + o.controls + '"' : ""),
+            })
+          : "";
+        const less = o.expanded
+          ? btnHTML({
+              label: "收起",
+              kind: "secondary",
+              layout: "grow",
+              attrs:
+                'data-morebar="' + o.id + '" data-act="less" aria-expanded="true"' +
+                (o.controls ? ' aria-controls="' + o.controls + '"' : ""),
+            })
+          : "";
+        if (!more && !less) return "";
+        return '<div class="morebar ' + (o.variant === "row" ? "row" : "block") + '">' + more + less + "</div>";
+      }
+
+      /* 三处列表各自只声明“多显示多少 / 收回到多少”，样式与文案全在 moreBarHTML 里 */
+      const MORE = {};
+      document.addEventListener("click", (e) => {
+        const b = e.target.closest("[data-morebar]");
+        if (!b) return;
+        const m = MORE[b.dataset.morebar];
+        if (!m) return;
+        const act = b.dataset.act;
+        if (act === "more" && m.more) m.more();
+        else if (act === "less" && m.less) m.less();
+        else return;
+        /* 重绘会换掉按钮：把焦点落到同一列表的反向按钮上，键盘用户不会丢焦点 */
+        const back = document.querySelector(
+          '[data-morebar="' + b.dataset.morebar + '"][data-act="' + (act === "more" ? "less" : "more") + '"]',
+        );
+        if (back) back.focus();
+      });
+
       function mount(el, html, sig) {
         if (!el) return;
         const s = sig === undefined ? html : sig;
@@ -3187,6 +3260,10 @@
          先铺 60 条，剩下的按「显示更多」增量加 */
       const PAGE = 60;
       const F = { q: "", ff: "all", limit: PAGE };
+      MORE.rules = {
+        more() { F.limit += PAGE; renderRules(); },
+        less() { F.limit = PAGE; renderRules(); },
+      };
       const ICO_DEL = '<svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3m-8 0l1 13h8l1-13"/></svg>';
       async function loadRules() {
         try {
@@ -3350,12 +3427,15 @@
             );
           })
           .join("");
-        const more =
-          gs.length > shown.length
-            ? '<button class="btn ghost wide more-row" data-more="1">显示更多（还有 ' +
-              (gs.length - shown.length) +
-              " 个）</button>"
-            : "";
+        const more = moreBarHTML({
+          id: "rules",
+          total: gs.length,
+          shown: shown.length,
+          unit: "个",
+          expanded: F.limit > PAGE,
+          controls: "r-list",
+          variant: "row",
+        });
         mount(box, html + more, html + more);
       }
       /* 搜索防抖：逐字重排上百行会在低端机上掉帧，120ms 内只渲染最后那次 */
@@ -3386,11 +3466,6 @@
       $("r-list").addEventListener("click", async (e) => {
         if (e.target.closest('[data-act="add"]')) {
           openApp(null);
-          return;
-        }
-        if (e.target.closest("[data-more]")) {
-          F.limit += PAGE;
-          renderRules();
           return;
         }
         const row = e.target.closest("[data-pkg]");
@@ -3883,6 +3958,10 @@
         });
       }
       let candAll = false;
+      MORE.cand = {
+        more() { candAll = true; loadCand(); },
+        less() { candAll = false; loadCand(); },
+      };
       async function loadCand() {
         let items = [];
         try {
@@ -3929,14 +4008,24 @@
                 "</button></div></div>",
             )
             .join("") +
+          (items.length > 3
+            ? moreBarHTML({
+                id: "cand",
+                total: items.length,
+                shown: rows.length,
+                unit: "条",
+                expanded: candAll,
+                controls: "r-cand",
+                variant: "row",
+              })
+            : "") +
           (items.length > 1
             ? '<div class="cand-foot">' +
-              '<button class="btn" id="cand-accept-all">全部采纳 ' +
-              items.length +
-              " 条</button>" +
-              (items.length > 3
-                ? '<button class="btn ghost" id="cand-more">' + (candAll ? "收起" : "查看全部") + "</button>"
-                : "") +
+              btnHTML({
+                label: "全部采纳 " + items.length + " 条",
+                layout: "grow",
+                attrs: 'id="cand-accept-all"',
+              }) +
               "</div>"
             : "") +
           "</div>";
@@ -3995,11 +4084,6 @@
           no = e.target.closest("[data-cno]");
         if (e.target.closest("#cand-accept-all")) {
           acceptAllCand(e.target.closest("#cand-accept-all"));
-          return;
-        }
-        if (e.target.closest("#cand-more")) {
-          candAll = !candAll;
-          loadCand();
           return;
         }
         if (!ok && !no) return;
@@ -4932,7 +5016,19 @@
                 "</div>",
           show.length + "|" + JSON.stringify(show),
         );
-        $("d-more").hidden = rows.length <= DF.page * 50;
+        mount(
+          $("d-more"),
+          moreBarHTML({
+            id: "diag",
+            total: rows.length,
+            shown: show.length,
+            unit: "条",
+            expanded: DF.page > 1,
+            controls: "d-th",
+            variant: "block",
+          }),
+          rows.length + "|" + DF.page,
+        );
       }
       $("d-tf").addEventListener("click", (e) => {
         const b = e.target.closest("[data-tf]");
@@ -4947,9 +5043,17 @@
         DF.page = 1;
         renderThreads();
       });
-      $("d-more").onclick = () => {
-        DF.page++;
-        renderThreads();
+      MORE.diag = {
+        more() {
+          DF.page++;
+          renderThreads();
+        },
+        less() {
+          DF.page = 1;
+          renderThreads();
+          const t = $("d-th");
+          if (t) t.scrollTop = 0;
+        },
       };
       function diagText() {
         const d = S.diag || {},
