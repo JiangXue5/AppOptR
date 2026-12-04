@@ -626,6 +626,39 @@ fn err_json(code: u16, msg: &str) -> (u16, String) {
     (code, json!({ "ok": false, "err": msg }).to_string())
 }
 
+/// 请求体解析：18 个 handler 曾各写一遍同一段 `let Ok(v) = from_slice… else`，
+/// 连 400 文案都一字不差。收在这里，文案只有一处可改。
+fn body_json(req: &Request) -> Result<Value, (u16, String)> {
+    serde_json::from_slice::<Value>(&req.body).map_err(|_| err_json(400, "请求体不是合法 JSON"))
+}
+
+/// 纯成功回执（不带附加字段）。带 `list` / `levels` 等字段的仍各自拼。
+fn ok_json() -> (u16, String) {
+    (200, json!({ "ok": true }).to_string())
+}
+
+/// `RuleEdit` → HTTP 的映射。`Ok` 归一成 `ok_json`，是否重载由调用方决定。
+fn rule_err(e: RuleEdit) -> (u16, String) {
+    match e {
+        RuleEdit::Ok => ok_json(),
+        RuleEdit::NotFound => err_json(404, "规则不存在"),
+        RuleEdit::Conflict => err_json(409, "状态冲突"),
+        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
+        RuleEdit::IoErr => err_json(500, "配置文件写入失败"),
+    }
+}
+
+/// 写规则的统一收尾：`Ok` 先重载再回执，其余按 `rule_err` 映射。
+///
+/// 调用方若在 `Ok` 时还有额外动作（例如撤销 auto_assign 候选），**必须自己先做**，
+/// 不要塞进这里——`config_reload_now()` 与那些动作的先后被 v4 点名过，顺序会乱。
+fn rule_apply(r: RuleEdit) -> (u16, String) {
+    if matches!(r, RuleEdit::Ok) {
+        config_reload_now();
+    }
+    rule_err(r)
+}
+
 fn current_cfg() -> Option<std::sync::Arc<crate::config::AppConfig>> {
     lock_ignore_poison(&CURRENT_CONFIG).clone()
 }
@@ -848,8 +881,9 @@ fn candidates_json() -> String {
 /// 确认候选：先用 `rule_upsert` 写正式规则，成功后才把候选行删掉。
 /// 顺序不能反——先删候选再写规则失败，用户会同时失去建议和规则
 fn candidate_accept_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let (Some(pkg), Some(thread)) = (v["pkg"].as_str(), v["thread"].as_str()) else {
         return err_json(400, "缺少 pkg 或 thread 字段");
@@ -864,34 +898,36 @@ fn candidate_accept_api(req: &Request) -> (u16, String) {
     };
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
     match rule_upsert(&file, &cand.pkg, &cand.thread, &cand.cpus) {
+        // Ok 时的额外动作必须先于 reload：撤销候选要在配置落地之前算完
         RuleEdit::Ok => {
             crate::auto_assign::remove(&cand.pkg, &cand.thread);
             config_reload_now();
-            (200, json!({ "ok": true }).to_string())
+            ok_json()
         }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
+        other => rule_err(other),
     }
 }
 
 /// 忽略一条候选：只删候选行，不动正式规则
 fn candidate_del_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let (Some(pkg), Some(thread)) = (v["pkg"].as_str(), v["thread"].as_str()) else {
         return err_json(400, "缺少 pkg 或 thread 字段");
     };
     if crate::auto_assign::remove(pkg, thread) {
-        (200, json!({ "ok": true }).to_string())
+        ok_json()
     } else {
         err_json(404, "候选不存在")
     }
 }
 
 fn rule_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let (Some(pkg), Some(cpus)) = (
         v["pkg"].as_str().map(str::trim),
@@ -920,19 +956,13 @@ fn rule_api(req: &Request) -> (u16, String) {
     }
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match rule_upsert(&file, pkg, thread, cpus) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(rule_upsert(&file, pkg, thread, cpus))
 }
 
 fn rule_del_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(pkg) = v["pkg"].as_str().map(str::trim) else {
         return err_json(400, "缺少 pkg 字段");
@@ -945,21 +975,13 @@ fn rule_del_api(req: &Request) -> (u16, String) {
     } else {
         rule_delete(&file, pkg, thread)
     };
-    match result {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::NotFound => err_json(404, "规则不存在"),
-        RuleEdit::Conflict => err_json(409, "状态冲突"),
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        RuleEdit::IoErr => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(result)
 }
 
 fn rule_rename_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let (Some(old), Some(new)) = (
         v["old"].as_str().map(str::trim),
@@ -974,26 +996,27 @@ fn rule_rename_api(req: &Request) -> (u16, String) {
         return err_json(400, "包名含 { 且以 } 结尾时不可作为重命名目标");
     }
     if old == new {
-        return (200, json!({ "ok": true }).to_string());
+        return ok_json();
     }
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
     match rule_rename(&file, old, new) {
         RuleEdit::Ok => {
             config_reload_now();
-            (200, json!({ "ok": true }).to_string())
+            ok_json()
         }
+        // 这两条文案与 rule_err 不同：改名失败要区分「旧的没了」和「新的重名」
         RuleEdit::NotFound => err_json(404, "原包名不存在"),
         RuleEdit::Conflict => err_json(409, "目标包名已存在规则"),
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        RuleEdit::IoErr => err_json(500, "配置文件写入失败"),
+        other => rule_err(other),
     }
 }
 
 /// 输入建议
 fn suggest_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let q = v["q"].as_str().map(str::trim).unwrap_or("");
     if q.len() > 64 {
@@ -1563,8 +1586,9 @@ fn rt_json() -> String {
 
 /// 切换全局 RT 模式，可同时改每应用上限与时间片
 fn rt_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(mode) = v["mode"].as_str() else {
         return err_json(400, "缺少 mode 字段");
@@ -1584,20 +1608,14 @@ fn rt_api(req: &Request) -> (u16, String) {
     };
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match rt_configure(&file, mode, max, ts) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(rt_configure(&file, mode, max, ts))
 }
 
 /// 单个应用的 RT 开关与规则。关闭等同于删除该条目，保持配置文件干净
 fn rt_app_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(pkg) = v["pkg"].as_str().map(str::trim) else {
         return err_json(400, "缺少 pkg 字段");
@@ -1660,14 +1678,7 @@ fn rt_app_api(req: &Request) -> (u16, String) {
     };
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match rt_app_set(&file, pkg, &spec) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(rt_app_set(&file, pkg, &spec))
 }
 
 /// 切换 λmod 的生效范围：off / global / per_app。
@@ -1676,8 +1687,9 @@ fn rt_app_api(req: &Request) -> (u16, String) {
 /// 面板会写明「还没有应用启用」。反过来先勾选也允许——名单在 off 模式下
 /// 就已经写进配置，切过去立即生效，不用二次等待
 fn lambda_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(mode) = v["mode"].as_str() else {
         return err_json(400, "缺少 mode 字段");
@@ -1686,14 +1698,7 @@ fn lambda_api(req: &Request) -> (u16, String) {
         return err_json(400, "无效的模式");
     }
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match lambda_set(&file, mode) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(lambda_set(&file, mode))
 }
 
 /// 单个应用的 λmod 开关。
@@ -1701,8 +1706,9 @@ fn lambda_api(req: &Request) -> (u16, String) {
 /// global 模式下拒绝：名单仍会被写进配置，但 `enabled()` 恒真，界面会显示
 /// 「这个包没开」而实际所有包都在跑——宁可让用户先切模式
 fn lambda_app_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(pkg) = v["pkg"].as_str().map(str::trim) else {
         return err_json(400, "缺少 pkg 字段");
@@ -1715,20 +1721,14 @@ fn lambda_app_api(req: &Request) -> (u16, String) {
     }
     let enabled = v["enabled"].as_bool().unwrap_or(true);
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match lambda_app_set(&file, pkg, enabled) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(lambda_app_set(&file, pkg, enabled))
 }
 
 /// S7 三档开关，只写 `@sched=`，不牵动其它键
 fn sched_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(mode) = v["mode"].as_str() else {
         return err_json(400, "缺少 mode 字段");
@@ -1750,16 +1750,16 @@ fn sched_api(req: &Request) -> (u16, String) {
                 json!({ "ok": true, "levels": levels, "inactive": inactive }).to_string(),
             )
         }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
+        other => rule_err(other),
     }
 }
 
 /// 行为开关：`@screen`、`@group`。一次只改一个键，
 /// 与 `@sched` 走同一条路径（写盘 → 立即重载），改完日志里的策略行会自证
 fn behavior_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let key = match v["key"].as_str() {
         Some("screen") => BehaviorKey::Screen,
@@ -1779,20 +1779,14 @@ fn behavior_api(req: &Request) -> (u16, String) {
     };
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match behavior_set(&file, key, on) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(behavior_set(&file, key, on))
 }
 
 /// 接管名单：`@pin.app=<包名> [线程名]`，`on=false` 删除该条
 fn pin_app_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let Some(pkg) = v["pkg"].as_str().filter(|p| !p.is_empty()) else {
         return err_json(400, "缺少 pkg 字段");
@@ -1808,21 +1802,15 @@ fn pin_app_api(req: &Request) -> (u16, String) {
         return err_json(400, "缺少 on 字段（true / false）");
     };
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match pin_app_set(&file, pkg, &thread, on) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(pin_app_set(&file, pkg, &thread, on))
 }
 
 /// 名单增删：`key` 只允许 blacklist / exempt，防止这个端点被当成
 /// 任意指令的万能通道（那会把用户的注释和行序一起重排）
 fn names_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let key = match v["key"].as_str() {
         Some("blacklist") => "blacklist",
@@ -1840,20 +1828,14 @@ fn names_api(req: &Request) -> (u16, String) {
         return err_json(400, "缺少 on 字段（true / false）");
     };
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match names_set(&file, key, pkg, on) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(names_set(&file, key, pkg, on))
 }
 
 /// 日志级别：`level` 为空表示删掉 `@log.level`，回落到环境变量
 fn log_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let level = match v["level"].as_str() {
         Some("") | Some("auto") | None => None,
@@ -1870,16 +1852,16 @@ fn log_api(req: &Request) -> (u16, String) {
             config_reload_now();
             (200, json!({ "ok": true, "source": crate::log::source_label() }).to_string())
         }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
+        other => rule_err(other),
     }
 }
 
 /// 界面偏好：主题与玻璃。两项都可选，不带就保持原值；
 /// 不带任何一项直接拒绝，避免空写一次 AppOpt.json
 fn ui_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let theme = match v["theme"].as_str() {
         None => None,
@@ -1910,8 +1892,9 @@ fn ui_api(req: &Request) -> (u16, String) {
 /// 进阶参数：`@unmatched`、`@rt.max`、`@rt.timeslice`。三项都可选，
 /// 但不带的项保持原值不动，一项都不带直接拒绝，避免空写一次文件
 fn adv_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let unmatched = match v["unmatched"].as_str() {
         Some("keep") => Some("keep"),
@@ -1949,19 +1932,13 @@ fn adv_api(req: &Request) -> (u16, String) {
     }
 
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
-    match adv_configure(&file, unmatched, rt_max, rt_ts, sysgroup) {
-        RuleEdit::Ok => {
-            config_reload_now();
-            (200, json!({ "ok": true }).to_string())
-        }
-        RuleEdit::Malformed => err_json(409, "配置文件存在未闭合块，请修复后重试"),
-        _ => err_json(500, "配置文件写入失败"),
-    }
+    rule_apply(adv_configure(&file, unmatched, rt_max, rt_ts, sysgroup))
 }
 
 fn config_set_api(req: &Request) -> (u16, String) {
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&req.body) else {
-        return err_json(400, "请求体不是合法 JSON");
+    let v = match body_json(req) {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let mode = v["mode"].as_u64();
     let interval = v["interval"].as_u64();
@@ -2022,7 +1999,7 @@ fn config_set_api(req: &Request) -> (u16, String) {
     }
 
     settings_save();
-    (200, json!({ "ok": true }).to_string())
+    ok_json()
 }
 
 pub const SETTINGS_FILE: &str = "./AppOpt.json";
