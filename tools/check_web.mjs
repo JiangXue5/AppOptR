@@ -94,6 +94,26 @@ for (const f of files) {
   if (n > 620) warn.push(`${f.rel}: ${n} 行，建议再拆（阈值 620）`);
 }
 
+/* 七、顶层声明集合：3.3.13 拆文件时整块漏搬了 agoTxt / fmtAgo，诊断页白屏。
+   基线只许加不许减；确实改名或删除，就同步改 tools/web-decls.txt。 */
+const declared = new Set();
+for (const f of files) {
+  const lines = f.text.split("\n").filter((l) => l.trim());
+  const top = Math.min(...lines.map((l) => l.match(/^\s*/)[0].length));
+  for (const l of lines) {
+    const m = l.match(/^(\s*)(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)/);
+    if (m && m[1].length === top) declared.add(m[2]);
+  }
+}
+const baseline = readFileSync(join(ROOT, "tools", "web-decls.txt"), "utf8")
+  .split("\n")
+  .map((s) => s.trim())
+  .filter((s) => s && !s.startsWith("#"));
+for (const name of baseline)
+  if (!declared.has(name)) fails.push(`顶层声明 ${name} 不见了（拆文件漏搬？确认后从 tools/web-decls.txt 删除）`);
+for (const name of declared)
+  if (!baseline.includes(name)) warn.push(`新顶层声明 ${name}：请加进 tools/web-decls.txt`);
+
 if (warn.length) for (const w of warn) console.log("可以更好：" + w);
 if (fails.length) {
   for (const f of fails) console.error("✗ " + f);

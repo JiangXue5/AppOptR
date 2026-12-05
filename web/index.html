@@ -1820,7 +1820,7 @@
     <div class="toast" id="toast" role="status" aria-live="polite"><span class="msg"></span></div>
 
     <script>
-      /*! util: esc fmtUp parseRanges fmtRanges */
+      /*! util: esc fmtUp fmtAgo agoTxt parseRanges fmtRanges */
       const esc = (s) =>
         String(s ?? "")
           .replace(/&/g, "&amp;")
@@ -1836,6 +1836,20 @@
           m = Math.floor((s % 3600) / 60);
         return d > 0 ? d + " 天 " + h + " 小时" : h > 0 ? h + " 小时 " + m + " 分" : m > 0 ? m + " 分" : "刚刚";
       }
+      function fmtAgo(sec) {
+        if (sec < 60) return sec + " 秒前";
+        if (sec < 3600) return Math.floor(sec / 60) + " 分钟前";
+        return Math.floor(sec / 3600) + " 小时前";
+      }
+      /* 失败明细的时间：相对时间比绝对时间更容易判断「是不是刚才那次」 */
+      const agoTxt = (s) =>
+        s < 5
+          ? "刚刚"
+          : s < 60
+            ? s + " 秒前"
+            : s < 3600
+              ? Math.floor(s / 60) + " 分钟前"
+              : Math.floor(s / 3600) + " 小时前";
       const modeLabel = (m) => (m === "ebpf" ? "eBPF 事件驱动" : "Proc 轮询");
       const modeShort = (m) => (m === "ebpf" ? "eBPF" : "Proc");
       function parseRanges(str) {
