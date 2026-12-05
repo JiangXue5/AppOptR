@@ -2180,7 +2180,12 @@ fn cap_mode_tail(respect: bool) -> &'static str {
 /// 总账第一项永远是「此刻受管多少、一致多少」，明细跟在后面。上一版把
 /// 「近 60 秒被改了 N 次」放在最前，被真机读成「一直没绑上」，这一条
 /// 在 2.5.4~2.5.7 反复出现过三次，不能再靠措辞补救，只能靠布局
-pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool, round: u64) {
+pub fn periodic_summary(
+    current: &SchedSnapshot,
+    sysgroup_respect: bool,
+    round: u64,
+    d_round: u64,
+) {
     crate::log::rotate();
     let now = Instant::now();
     let mut guard = sink();
@@ -2389,13 +2394,14 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool, round: 
             // 轮次与回读并排：回读 147 万的那份日志里看不出是 101 轮里
             // 每轮读了一万多遍，还是轮次被桶事件拉高了几倍（N13 前哨）
             if round > 0 {
-                line.push_str(&format!(" ｜ 轮次 {}", round));
+                // 累计与本窗口并列：只给累计值时，读者无法判断这一分钟多读了
+                // 是因为轮次变快，还是同一轮里重复读
+                line.push_str(&format!(" ｜ 轮次 {}（本窗口 {}）", round, d_round));
                 if group_read > 0 {
-                    // 每轮回读多少：20–90 是稳态，上百说明桶事件把轮次拉高，
-                    // 或同一轮里同一条线程被读了很多遍
+                    // 分母必须是本窗口轮次，否则比值随运行时间单调下降（N17）
                     line.push_str(&format!(
                         " ｜ 回读/轮 {:.1}",
-                        group_read as f64 / round as f64
+                        group_read as f64 / d_round.max(1) as f64
                     ));
                 }
             }

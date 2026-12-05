@@ -353,12 +353,19 @@ pub fn thread_cgroup_counted(tid: i32) -> Option<String> {
 
 /// 组路径（`/top-app` 这类）对应的生效集合。优先用内核导出值，
 /// 读不到再按父链交集自己算
+/// cpuset 挂载点 + 组路径 → 绝对目录。这是模块内**唯一**知道挂载点的地方：
+/// 以前 `group_effective` 补了前缀、`note_bucket_cpus_changed` 没补，于是桶事件
+/// 每次读 `/top-app/cpus` 都失败，去抖里 `cur` 恒为空、`changed` 恒真
+pub fn group_dir(path: &str) -> String {
+    format!("/dev/cpuset{}", path.trim_end_matches('/'))
+}
+
 pub fn group_effective(path: &str) -> Option<String> {
     debug_assert!(
         !crate::diag::sink_held(),
         "group_effective 读 cgroupfs，不应在 SINK 锁内调用"
     );
-    let dir = format!("/dev/cpuset{}", path.trim_end_matches('/'));
+    let dir = group_dir(path);
     effective_at(&dir)
 }
 
@@ -694,7 +701,7 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
     // 0-7 → 0-7，每次都在清退避，30 秒阶梯从来没跑完过
     static MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
         std::sync::Mutex::new(None);
-    let cur = group_cpus(bucket).unwrap_or_default();
+    let cur = group_cpus(&group_dir(bucket)).unwrap_or_default();
     let (changed, old) = {
         let mut g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
         let m = g.get_or_insert_with(HashMap::new);
@@ -736,12 +743,14 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
 /// `cpus` 事件去抖的纯计算部分：值没变（且读到了）就算没变。
 /// 空串表示读不到——读不到不能当「没变」，否则真变更会被吞掉
 fn cpus_memo_changed(m: &mut HashMap<String, String>, bucket: &str, cur: &str) -> bool {
-    match m.get(bucket) {
-        Some(prev) if prev == cur && !cur.is_empty() => false,
-        _ => {
-            m.insert(bucket.to_string(), cur.to_string());
-            true
-        }
+    // 读不到 ≠ 变了：读失败时返回 false，且**不写 memo**——否则失败值会被
+    // 固化成基准，下一次读到真值反而算一次「变更」
+    if cur.is_empty() {
+        return false;
+    }
+    match m.insert(bucket.to_string(), cur.to_string()) {
+        Some(prev) if prev == cur => false,
+        _ => true,
     }
 }
 
@@ -2539,10 +2548,21 @@ mod tests {
         assert!(!cpus_memo_changed(&mut m, "/top-app", "0-7"));
         assert!(!cpus_memo_changed(&mut m, "/top-app", "0-7"));
         assert!(cpus_memo_changed(&mut m, "/top-app", "0-6"));
-        // 读不到不是「没变」：下一次读到值必须算变更
-        assert!(cpus_memo_changed(&mut m, "/background", ""));
+        // 读不到 ≠ 变了：返回 false 且不写 memo——把失败值固化成基准，
+        // 下一次读到真值反而会被当成一次变更
+        assert!(!cpus_memo_changed(&mut m, "/background", ""));
+        assert!(m.get("/background").is_none());
         assert!(cpus_memo_changed(&mut m, "/background", "0-3"));
-        assert!(cpus_memo_changed(&mut m, "/background", ""));
+        assert!(!cpus_memo_changed(&mut m, "/background", ""));
+    }
+
+    /// 组路径必须补成绝对目录：`group_cpus` 直接拼 `{dir}/cpus`，
+    /// 传 `/top-app` 会读成 `/top-app/cpus`（N16 的根因）
+    #[test]
+    fn group_dir_adds_mount_point_once() {
+        assert_eq!(group_dir("/top-app"), "/dev/cpuset/top-app");
+        assert_eq!(group_dir("/top-app/"), "/dev/cpuset/top-app");
+        assert_eq!(group_dir("/"), "/dev/cpuset");
     }
 
     /// 整表作废之后必须真的重新读：桶的 cpus 被改时，旧缓存会让这一轮

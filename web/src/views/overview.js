@@ -79,17 +79,21 @@
             r: "事件缓冲区（RingBuf 256 KB）写满，产生速度快于读取；已自动全量对账重扫一次，调度结果不受影响。持续增长说明线程创建/改名过于频繁",
             go: "diag",
           });
-        const cut = num(af.ineffective),
-          unreach = num(af.unreachable),
+        const unreach = num(af.unreachable),
           /* 累计失败只增不减，用它会让首页永远挂一条警告；近 10 分钟的
              新鲜样本才有意义。旧服务端没有这个字段时退回累计值 */
           fail = num(af.failed_fresh ?? af.failed),
-          stuck = num(af.stuck);
-        const bad = fail + cut + unreach + num(af.cpuset_fail) + stuck;
+          stuck = num(af.stuck),
+          /* 「被裁剪」只是「写成功但回读仍窄」：组上限、系统在写与读之间
+             搬了线程、组集合读不到，三种来源里前两种下一轮会自愈。以前把
+             它算进首页告警，真机 100 分钟里 1 次就让首页挂了一天「1 项需注意」 */
+          clipUnknown = num(af.clip_unknown);
+        const bad = fail + unreach + num(af.cpuset_fail) + stuck + clipUnknown;
         if (bad > 0) {
           const why = [];
           if (fail) why.push("写入失败 " + fail + "（近 10 分钟，errno 见诊断页）");
-          if (cut + stuck) why.push("被内核裁小 " + (cut + stuck) + "（目标核不在该组可用范围）");
+          if (stuck) why.push("线程卡在重试里 " + stuck + "（见诊断页）");
+          if (clipUnknown) why.push("组集合读不到，无法归因 " + clipUnknown + "（见诊断页）");
           if (unreach) why.push("无交集 " + unreach + "（规则目标与该组完全不重叠）");
           if (num(af.cpuset_fail)) why.push("cpuset 目录写入失败 " + num(af.cpuset_fail));
           out.push({ t: "绑核异常 " + bad + " 项", r: why.join("；"), go: "diag" });

@@ -36,7 +36,7 @@ use std::env;
 use std::fs;
 use std::os::unix::io::AsRawFd;
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,6 +65,8 @@ pub const MAX_PKG_LEN: usize = 128;
 pub const MAX_THREAD_LEN: usize = 32;
 
 pub static CONFIG_UPDATED: AtomicBool = AtomicBool::new(false);
+/// 上一份总账打出的累计轮次，用来算「本窗口轮次」
+static LAST_ROUND: AtomicU64 = AtomicU64::new(0);
 
 /// 自动模式下 eBPF 初始化失败后的放弃标记，用户强制切换时清除
 pub static EBPF_GAVE_UP: AtomicBool = AtomicBool::new(false);
@@ -1104,7 +1106,14 @@ fn main() {
                 (None, Some(ps)) => ps.cache.round(),
                 _ => 0,
             };
-            diag::periodic_summary(&sched_state.snapshot(), cfg.sysgroup_respect, round);
+            // 窗口轮次：分子是窗口回读、分母若是累计轮次，比值只会单调下降
+            let d_round = round.saturating_sub(LAST_ROUND.swap(round, Ordering::Relaxed));
+            diag::periodic_summary(
+                &sched_state.snapshot(),
+                cfg.sysgroup_respect,
+                round,
+                d_round,
+            );
         }
 
         // web 状态统计，低频更新避免高频事件循环下的额外开销
