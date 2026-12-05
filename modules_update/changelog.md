@@ -1,13 +1,14 @@
-### v3.4.0-beta9更新日志
-### 3.7c 渲染零采样 + 补测
+### v3.4.0-beta10更新日志
+### 3.8 自愈降噪 + clip_reason 三分支 + 启动文案
 
-- `diag_fmt::drift_line(&Drift)` 去掉 `now_cpus/now_eff` 两个参数，**打印阶段不再读组**，日志里不会出现「判定后组又变了」；判定证据与判定同源
-- `Snapshot.clip_view`（判定时的 expect/actual/cpuset/cpus/eff/tick）经 `/api/diag` 暴露，`web::diag_affinity` 在**请求时**读一次「现在」并给出 `changed`；日志零采样，面板按需并列
-- 诊断面板：「被裁剪」旁新增「组上限裁窄 / 其它写入方 / 组未知」三格与最近样本行（判定时 vs 现在）
-- `cpuset::near_write` 抽出并补边界用例（0/999 算紧随，1000/5000/None 不算）
-- 三态之和 ≠ 总数时打「内部计数不一致」；`ineffective_states_are_counted_separately` 断言三格分别增长
+- 首页「需注意」只留**需要用户动作**的项（写入失败 / cpuset 写入失败 / 规则格式无效）；无交集、被裁剪、退避、事件丢弃、线程名截断移到诊断页「已自愈（不进首页）」，带数值与解释
+- 退避类加护栏：同一批线程连续 5 分钟仍在退避，才升一条首页提示
+- 日志标签「跳过」→「已迁组」：无交集默认 INF；同一线程连续 3 分钟还在才升 WRN
+- 「裁剪」文案按判定时记录的「我方上次写入」分三支：写的就是这个窄集合（残留）/ 写的是更宽集合（之后被外部收窄，按「改写」查厂商 boost）/ 10 分钟内没写过（外部组件）；判定处一次取齐，渲染只回放
+- 启动「上次运行遗留」改为「220 个已移回主体全核（其中 0 个仍匹配规则，会在下一轮重新接管）」，不再自相矛盾
 
 ### 验证
 
-- `cargo test --release`：526 passed / 2 failed / 2 ignored（失败仍为两条 proot 环境用例）
-- web：`build.mjs` 231286 字节、22 片段、141、20、9 视图，`preflight` 0 失败
+- `cargo test --release`：529 passed / 2 failed / 2 ignored（失败仍为两条 proot 环境用例）
+- 新增 3 条用例：`clip_reason_external_narrow`、`unreach_warn_after_waits_three_minutes`、`legacy_line_consistent`；`test_views` 增加「自愈类不进首页」
+- web：`build.mjs` 231123 字节、22 片段、141、20、9 视图

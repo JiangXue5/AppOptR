@@ -226,9 +226,29 @@ check("无新鲜失败仍显示警告", () => {
   if (got.includes("写入失败")) throw new Error("failed_fresh=0 时仍在报写入失败");
 });
 
+/* N21：自愈类不进首页。只给「无交集 / 退避 / 组未知 / 事件丢弃 / 名字截断」，
+   issues() 必须为空——这些都由我方下一轮自动恢复，不需要用户动作 */
+apply({
+  status: Object.assign({}, status, { dropped: 12, parse_note: 1, parse_fail: 0 }),
+  diag: Object.assign({}, diag, {
+    affinity: Object.assign({}, diag.affinity, {
+      failed: 0,
+      failed_fresh: 0,
+      unreachable: 3,
+      stuck: 2,
+      clip_unknown: 1,
+      cpuset_fail: 0,
+    }),
+  }),
+});
+check("自愈类不进首页", () => {
+  const got = run("JSON.stringify(issues())");
+  if (got !== "[]") throw new Error("只有自愈计数时首页仍有条目: " + got);
+});
+
 if (fails.length) {
   console.error("视图渲染冒烟失败：");
   for (const f of fails) console.error("  ✗ " + f);
   process.exit(1);
 }
-console.log("视图渲染冒烟通过：9 个视图，fixture 含失败明细");
+console.log("视图渲染冒烟通过：9 个视图，fixture 含失败明细；自愈类不进首页");

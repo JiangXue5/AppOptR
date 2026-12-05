@@ -96,6 +96,16 @@
               "。日志里只印判定时读数，跨时刻对比看这里。</div></div>"
             : "") +
           grp(
+            "已自愈（不进首页）",
+            "这些计数由我方下一轮改写、退避重试或全量复核自动恢复，不需要改配置或提权，所以不进首页；连续 5 分钟不退的退避会单独升一条首页提示。",
+            statHTML("无交集", a.unreachable) +
+              statHTML("被裁剪", a.ineffective) +
+              statHTML("暂停重绑", a.stuck) +
+              statHTML("组未知", a.clip_unknown) +
+              statHTML("事件丢弃", (S.status || {}).dropped) +
+              statHTML("线程名截断", (S.status || {}).parse_note),
+          ) +
+          grp(
             "外部写入",
             "boost=先加核、1.5 秒内又复位成组 cpus（SchedBoost 指纹）；外部加核=组不限制却被加了核；挪核=回读与目标互不包含。它们只做归因，不改变绑定行为。",
             statHTML("外部加核", a.external_widen) +

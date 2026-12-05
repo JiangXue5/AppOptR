@@ -1206,8 +1206,8 @@ fn legacy_dup(found: usize) -> bool {
 /// 同一批 101 个线程因此被描述成相反的两种状态
 fn legacy_line(rep: &OrphanReport) -> String {
     let mut line = format!(
-        "上次运行遗留 {} 个线程在 AppOpt 组：{} 个仍匹配规则（将重新接管），{} 个已移回主体全核（待重新接管），{} 个原样保留",
-        rep.found, rep.managed, rep.freed, rep.unknown
+        "上次运行遗留 {} 个线程在 AppOpt 组：{} 个已移回主体全核（其中 {} 个仍匹配规则，会在下一轮重新接管），{} 个原样保留",
+        rep.found, rep.freed, rep.managed, rep.unknown
     );
     if rep.freed > 0 && !rep.samples.is_empty() {
         line.push_str(&format!("（主体 {}）", rep.samples.join("、")));
@@ -1830,5 +1830,25 @@ mod tests {
         assert_eq!(read_ledger(|l| l.len()), 10, "十轮之后一条都不能少");
         assert_eq!(reconcile_ledgers().total(), 0, "重建不该让两侧分叉");
         with_ledger(|l| l.clear());
+    }
+
+    /// 启动遗留那句不能说成「0 个仍匹配」又「220 个待重新接管」：
+    /// 两者在同一句里互斥，真机上每次启动都会打印
+    #[test]
+    fn legacy_line_consistent() {
+        let rep = OrphanReport {
+            found: 220,
+            managed: 0,
+            freed: 220,
+            unknown: 0,
+            samples: Vec::new(),
+        };
+        let line = legacy_line(&rep);
+        assert!(
+            line.contains("220 个已移回主体全核（其中 0 个仍匹配规则，会在下一轮重新接管）"),
+            "{}",
+            line
+        );
+        assert!(!line.contains("0 个仍匹配规则（将重新接管）"), "{}", line);
     }
 }

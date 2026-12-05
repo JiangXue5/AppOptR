@@ -47,6 +47,7 @@ pub struct GroupSnap {
 /// 写后回读与目标的关系。四态，与 `diag::CapVerdict` 一一对应，
 /// 只多一个 `Empty`（组与目标完全不相交，属配置冲突）
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg(test)]
 pub enum SnapVerdict {
     /// 内核按组求交后就是这个集合，再写也写不宽
     Cap,
@@ -104,6 +105,7 @@ impl GroupSnap {
     }
 
     /// 回读归类。判定只看这一份快照，写前写后同源
+    #[cfg(test)]
     pub fn verdict(&self, want: &CpuSet, actual: &CpuSet) -> SnapVerdict {
         // 判据只有 `verdict::classify` 一处；这里只是把它映射成沿用多年的
         // 三态枚举，别在这里另写一遍交集逻辑（N19：同一谓词三处实现，

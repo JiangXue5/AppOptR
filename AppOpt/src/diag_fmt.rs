@@ -58,6 +58,10 @@ pub(crate) struct Drift {
     /// 该 tid 就是进程主线程。主线程的 comm 被内核截到 15 字节，
     /// 日志里显示成包名残段，不标注会让读者以为出现了另一个进程
     pub is_main: bool,
+    /// 判定那一刻「我方上次写这个线程的掩码」与距今秒数。判定时取一次，
+    /// 打印只回放：渲染路径不许再访问共享状态（3.7c 立规），否则日志里
+    /// 的「1 秒前」可能来自另一个时刻，和正文自相矛盾
+    pub mine: Option<(String, u64)>,
 }
 
 /// 裁剪的差集归因。抽成纯函数是为了能脱离本机 CPU 拓扑单测：
@@ -435,6 +439,7 @@ mod tests {
             exported: true,
             tick: 7,
             is_main: true,
+            mine: None,
         };
         assert_eq!(sample_tag(&d), "主线程(13732)[com.tencent.tmgp.osgame]");
         let orphan = Drift {
@@ -459,6 +464,7 @@ mod tests {
             exported: true,
             tick: 12,
             is_main: false,
+            mine: None,
         };
         let line = drift_line(&d);
         assert!(line.contains("组 cpus=0-3 effective=0-3"), "{}", line);

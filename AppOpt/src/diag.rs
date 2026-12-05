@@ -74,7 +74,7 @@ pub fn uptime() -> f64 {
 ///
 /// 这样 `grep ' 改写 '` 就是「谁动过我的线程」，`grep ' 失败 '` 就是「真正
 /// 的绑定错误」，不必逐行读叙述。标签集合是封闭的：
-/// `启动 环境 配置 规则 策略 组件 就绪`（启动块）+ `改写 裁剪 跳过 失败 周期 事件 警告`（运行块）
+/// `启动 环境 配置 规则 策略 组件 就绪`（启动块）+ `改写 裁剪 已迁组 失败 周期 事件 警告`（运行块）
 pub fn tag(tag: &str, line: &str) {
     // 薄封装：147 处调用点一行不改就拿到级别能力；格式仍是
     // `[+Xs] INF <两字标签> <正文>`，老 grep 全部继续命中
@@ -378,6 +378,8 @@ struct Sink {
     retarget_giveup: HashMap<i32, Instant>,
     /// 每条线程各自的最近一次失败播报，避免持续失败刷屏
     fail_tid: HashMap<(i32, i32), Instant>,
+    /// 无交集线程首次出现的时刻：同一线程连续 3 分钟还在才升级成 WRN
+    unreach_since: HashMap<i32, Instant>,
     last_jank_log: Instant,
     /// 本周期计数与样本，两者都不跨周期
     counters: Counters,
@@ -463,6 +465,7 @@ fn sink() -> SinkGuard {
         last_fail_log: None,
         retarget_giveup: HashMap::new(),
         fail_tid: HashMap::new(),
+        unreach_since: HashMap::new(),
         last_jank_log: now,
         counters: Counters::default(),
         samples: Samples::default(),
@@ -493,7 +496,7 @@ pub fn announce() {
     tag(
         "就绪",
         "运行中。格式 [+秒] 标签 内容；运行期标签：改写(外部改了亲和性) \
-         裁剪(被组裁小) 跳过(规则与所在组无交集) 失败(写不进去) 重绑(目标过期，已按当前组改写) \
+         裁剪(被组裁小) 已迁组(规则与所在组无交集，本轮已按目标迁组) 失败(写不进去) 重绑(目标过期，已按当前组改写) \
          命中(按哪条规则绑的) 周期(每 60 秒一行汇总) 事件(S7) 目标(策略来源变化) \
          PMU(采样观察) 配额(PMU Shadow 配额对照)",
     );
@@ -623,7 +626,18 @@ pub fn note_failure(tid: i32, comm: &str, want: &CpuSet, errno: i32) {
     // why 在记录样本时已经算过，这里直接复用，避免再次读 /proc
     if !why.is_empty() {
         push_event(s, why.clone());
-        tag("跳过", &why);
+        // 「无交集」多数在下一轮就自愈（我方按目标迁组），不该当故障刷 WRN。
+        // 同一线程连续 3 分钟还撞上，才值得升成警告
+        let first = *s.unreach_since.entry(tid).or_insert(now);
+        if unreach_warn_after(now.duration_since(first)) {
+            crate::log::emit(crate::log::Level::Warn, "已迁组", &why);
+        } else {
+            tag("已迁组", &why);
+        }
+        if s.unreach_since.len() > 512 {
+            s.unreach_since
+                .retain(|_, at| now.duration_since(*at) < Duration::from_secs(180));
+        }
     }
 }
 
@@ -1263,6 +1277,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         eff: snap.eff.clone(),
         exported: snap.exported,
         tick: snap.tick,
+        mine: crate::cpuset::last_mask_write_of(tid),
     };
     let key = format!("{}→{}", sample.expect, sample.actual);
     *s.samples
@@ -1500,19 +1515,34 @@ fn group_clip_reason(d: &Drift, want: &CpuSet) -> String {
                 hit.to_range_string()
             ),
             None => {
-                // 归因：这个子集是我方上一轮写的，还是外部组件写的
-                let mine = match crate::cpuset::last_mask_write_of(d.tid) {
-                    Some((cpus, sec)) if sec <= 600 => {
-                        format!("；我方上次写它 {}（{} 秒前）", cpus, sec)
+                // 归因分三支：写的就是这个窄集合（残留）、写的是更宽的集合
+                // （之后被外部收窄）、根本没写过。判定时已把上次写入记进
+                // Drift，这里只回放——渲染路径不再读任何共享状态
+                let actual_set = crate::cpuset::parse_cpu_ranges(&d.actual, None);
+                let mine = match &d.mine {
+                    Some((cpus, sec)) if *sec <= 600 => {
+                        let wrote = crate::cpuset::parse_cpu_ranges(cpus, None);
+                        if wrote == actual_set {
+                            "；我方上一轮写的就是这个更窄的集合（残留窄掩码），本轮按目标写宽（自动，不用改规则）"
+                                .to_string()
+                        } else if actual_set.subset_of(&wrote) {
+                            format!(
+                                "；我方上一轮写的是更宽的 {}（{} 秒前），之后被外部收窄——按「改写」查厂商 boost/AMS（规则不用改）",
+                                cpus, sec
+                            )
+                        } else {
+                            format!(
+                                "；我方上次写的是 {}（{} 秒前），与这次回读不同，更像之后被外部改过（规则不用改）",
+                                cpus, sec
+                            )
+                        }
                     }
-                    _ => "；我方 10 分钟内没写过它，更像外部组件写的".to_string(),
+                    _ => "；我方 10 分钟内没写过它，更像外部组件写的（规则不用改）".to_string(),
                 };
                 format!(
                     "期望 {} 实际 {}（校验时读回）；{} 里的核都在线，{}({}，{}) 也包含它们，\
-                     所以不是组裁的。最常见的是上一轮在更窄的组里写过、掩码留成了子集\
-                     （残留窄掩码）——本进程会按目标写宽（自动，不用改规则）{}{}",
-                    expect, actual, expect, gpath, cpus_note, eff_note, mine,
-                    "；若同一线程反复出现，再按「改写」查外部写入方（厂商 boost/HAL）"
+                     所以不是组裁的{}。若同一线程反复出现，按「改写」查外部写入方（厂商 boost/HAL）",
+                    expect, actual, expect, gpath, cpus_note, eff_note, mine
                 )
             }
         }
@@ -1681,6 +1711,7 @@ pub fn note_ineffective(
             (p, sn.cpus.clone(), sn.eff.clone(), sn.exported, sn.tick)
         }
     };
+    let mine = crate::cpuset::last_mask_write_of(tid);
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     if s.samples.ineffective.len() < 2 {
@@ -1696,8 +1727,14 @@ pub fn note_ineffective(
             eff,
             exported,
             tick,
+            mine,
         });
     }
+}
+
+/// 无交集要不要升级成 WRN：同一线程连续 3 分钟还在才算
+fn unreach_warn_after(age: Duration) -> bool {
+    age >= Duration::from_secs(180)
 }
 
 /// 因「写了也白写」而跳过的一次重绑
@@ -1738,7 +1775,7 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
             eff,
             want.to_range_string()
         );
-                emit_line(s, "跳过", line);
+                        emit_line(s, "已迁组", line);
         return;
     }
     // label 自带「组」字（后台组 / 其他组），模板里不能再补一个
@@ -1750,7 +1787,7 @@ pub fn note_sysgroup_skip(tid: i32, comm: &str, group: SysGroup, want: &CpuSet, 
         eff,
         want.to_range_string()
     );
-        emit_line(s, "跳过", line);
+        emit_line(s, "已迁组", line);
 }
 
 /// 校验轮里整批因系统分组被跳过。逐线程播报会把日志刷满，
@@ -1775,7 +1812,7 @@ pub fn note_sysgroup_batch(n: u64, hint: Option<(SysGroup, String)>) {
         group.label(),
         eff
     );
-        emit_line(s, "跳过", line);
+        emit_line(s, "已迁组", line);
 }
 
 /// 校验轮结束时登记全局状态：受管多少、此刻符合多少、多少被系统组挡住。
@@ -2442,11 +2479,11 @@ pub fn periodic_summary(
                 )
             }
             None => format!(
-                "另有 {} 个线程的目标集合与所在组无交集（累计 {}），已跳过",
+                "另有 {} 个线程的目标集合与所在组无交集（累计 {}），已按目标迁组",
                 unreach, s.stats.unreachable
             ),
         };
-        tag("跳过", &body);
+        tag("已迁组", &body);
     }
     // 重绑不是失败：这些线程的目标在规划之后被系统挪了组，已经就地按新组
     // 写回。放在「跳过」之后、「总账」之前——它解释的是「为什么这一分钟
@@ -3734,6 +3771,7 @@ mod tests {
             exported: true,
             tick: 1,
             is_main: false,
+            mine: None,
         };
         let line = clip_reason(&d);
         assert!(line.contains("期望"), "{}", line);
@@ -3761,6 +3799,7 @@ mod tests {
             exported: true,
             tick: 1,
             is_main: false,
+            mine: None,
         };
         let line = clip_reason(&d);
         assert!(line.contains("取交只能是 0-3"), "{}", line);
@@ -3811,6 +3850,7 @@ mod tests {
                 exported: true,
                 tick: 1,
                 is_main: false,
+            mine: None,
             };
             let line = clip_reason(&d);
             assert!(
@@ -3820,6 +3860,39 @@ mod tests {
                 line
             );
         }
+    }
+
+    /// N22：写宽之后被外部收窄，文案必须指向外部写入方，不能再说「残留」。
+    /// 三支各一条，断言字符串能区分「残留 / 外部收窄 / 没写过」
+    #[test]
+    fn clip_reason_external_narrow() {
+        let mk = |actual: &str, mine: Option<(String, u64)>| Drift {
+            tid: 2_000_000_011,
+            comm: "T".to_string(),
+            pkg: String::new(),
+            expect: "0-3".to_string(),
+            actual: actual.to_string(),
+            cpuset: "/AppOpt/0-3".to_string(),
+            cpus: Some("0-3".to_string()),
+            eff: Some("0-3".to_string()),
+            exported: true,
+            tick: 1,
+            is_main: false,
+            mine,
+        };
+        let ext = clip_reason(&mk("0-1", Some(("0-3".to_string(), 1))));
+        assert!(ext.contains("之后被外部收窄"), "{}", ext);
+        let res = clip_reason(&mk("0-1", Some(("0-1".to_string(), 5))));
+        assert!(res.contains("残留窄掩码"), "{}", res);
+        let none = clip_reason(&mk("0-1", None));
+        assert!(none.contains("10 分钟内没写过"), "{}", none);
+    }
+
+    /// 无交集只在连续 3 分钟还在时才升 WRN：边界取 180 秒，179 秒仍算自愈中
+    #[test]
+    fn unreach_warn_after_waits_three_minutes() {
+        assert!(!unreach_warn_after(Duration::from_secs(179)));
+        assert!(unreach_warn_after(Duration::from_secs(180)));
     }
 
     /// EINVAL 之后按当前组重算并写成功的这一条，不能算进「失败 / 无效参数」：
