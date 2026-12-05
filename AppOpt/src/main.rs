@@ -30,6 +30,7 @@ mod rule_match;
 mod sched;
 mod screen;
 mod snap;
+mod verdict;
 mod web;
 
 use std::env;
@@ -774,6 +775,11 @@ fn main() {
                 let ch = crate::cpuset::note_bucket_cpus_changed(&format!("/{b}"));
                 if let Some(d) = ch.describe() {
                     detail.push(d);
+                }
+                if let Some(ms) = ch.since_ms
+                    && ch.changed
+                {
+                    detail.push(format!("距我方上次写该桶 {}ms", ms));
                 }
                 area.or(&ch.area);
             }

@@ -25,6 +25,7 @@ use crate::diag_fmt::{
 use crate::lock_ignore_poison;
 use crate::roles::{Role, role_of};
 use crate::sched::{SKIP_ALLOW, SKIP_LABELS, SKIP_ROLE, SchedSnapshot};
+use crate::verdict::{self, Kind, VerdictCtx};
 
 /// 事件环上限。比 S7 的 8 条更宽一点，够看清一次抖动的前后因果
 const EVENT_CAP: usize = 12;
@@ -150,6 +151,10 @@ pub struct AffinityStats {
     pub follow_merges: u64,
     /// 写入成功后回读仍不一致：cpuset 把它裁掉了，重绑不会生效
     pub ineffective: u64,
+    /// 见 `Counters::clip_group`：三态之和等于 `ineffective`
+    pub clip_group: u64,
+    pub clip_other: u64,
+    pub clip_unknown: u64,
     /// 写完两次连读给出两个不同掩码：外部组件与模块同时写，
     /// 单列一档。它既不是组裁，也不该落退避
     pub ineffective_race: u64,
@@ -223,6 +228,15 @@ struct Counters {
     sysgroup: u64,
     unreachable: u64,
     ineffective: u64,
+    /// 系统桶 `cpus` 真变更次数，以及其中「发生在我方写该桶后 1 秒内」的次数。
+    /// 前者是 H1/H2 的分母，后者是分子；没有这组数，任何「对攻」结论都是猜
+    bucket_events: u64,
+    bucket_near: u64,
+    /// 「被裁剪」三态：组上限裁窄 / 其它写入方 / 组集合读不到。三者之和
+    /// 必须等于 `ineffective`；首页只在第三态报警（N20）
+    clip_group: u64,
+    clip_other: u64,
+    clip_unknown: u64,
     /// 写完连读两次不一致（外部抢写）的次数
     race: u64,
     boost: u64,
@@ -889,8 +903,10 @@ pub enum CapVerdict {
         path: String,
         eff: Option<String>,
     },
-    /// 组读到了，但读回不是组上限能解释的（离线核、外部写入）
-    NotCap,
+    /// 组读到了，但读回不是组上限能解释的（离线核、外部写入）。
+    /// 随附判定现场的副本：写后处理器要拿它归因，**不许再读一次组**
+    /// （N18：判定与打印各读一次，才会出现「组 cpus=0-3」却说「不是组上限」）
+    NotCap { ctx: Option<VerdictCtx> },
     /// 组归属或生效集合读不到：线程刚退出、/proc 竞态、组正在改写
     Unknown,
 }
@@ -906,14 +922,15 @@ pub enum CapVerdict {
 /// `Empty`（组与目标完全不相交）按 `NotCap` 处理——回读是别的集合，
 /// 不是「组把它裁到这么多」，不能记成组上限替配置冲突背锅
 fn classify_cap(snap: &crate::snap::GroupSnap, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
-    use crate::snap::SnapVerdict as V;
-    match snap.verdict(expect, actual) {
-        V::Cap => CapVerdict::Cap {
+    match verdict::classify(expect, actual, snap.allowed().as_ref()).0 {
+        Kind::Cap => CapVerdict::Cap {
             path: String::new(),
             eff: snap.eff.clone(),
         },
-        V::NotCap | V::Empty => CapVerdict::NotCap,
-        V::Unknown => CapVerdict::Unknown,
+        Kind::Unknown => CapVerdict::Unknown,
+        // Empty 也算「不是组上限」：组与目标不相交时回读是别的集合，
+        // 记成组上限等于替配置冲突背锅（历史行为，保持不变）
+        _ => CapVerdict::NotCap { ctx: None },
     }
 }
 
@@ -927,9 +944,20 @@ fn cap_verdict(tid: i32, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
         return CapVerdict::Unknown;
     };
     let snap = crate::snap::of(&path);
+    let ctx = VerdictCtx {
+        tid,
+        start_time: None,
+        path: path.clone(),
+        cpus: snap.cpus.clone(),
+        eff: snap.eff.clone(),
+        exported: snap.exported,
+        tick: snap.tick,
+    };
     match classify_cap(&snap, expect, actual) {
         CapVerdict::Cap { eff, .. } => CapVerdict::Cap { path, eff },
-        other => other,
+        // 判定现场随结果一起带出：写后归因直接用，不再二次读组
+        CapVerdict::NotCap { .. } => CapVerdict::NotCap { ctx: Some(ctx) },
+        CapVerdict::Unknown => CapVerdict::Unknown,
     }
 }
 
@@ -994,7 +1022,7 @@ pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) ->
             }
             CapVerdict::Unknown
         }
-        CapVerdict::NotCap => CapVerdict::NotCap,
+        CapVerdict::NotCap { ctx } => CapVerdict::NotCap { ctx },
     }
 }
 
@@ -1098,7 +1126,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
     let capped = if kind == DriftKind::Clip {
         cap_verdict(tid, expect, actual)
     } else {
-        CapVerdict::NotCap
+        CapVerdict::NotCap { ctx: None }
     };
     // 超集还有个常见来源：系统改桶 `cpus` 后，内核把组内线程的掩码直接
     // 设成新集合。此时「实际 == 组 cpus」是内核行为，不是外部组件在抢，
@@ -1139,7 +1167,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
             }
             return false;
         }
-        CapVerdict::NotCap => {}
+        CapVerdict::NotCap { .. } => {}
     }
     if bucket_reset {
         s.counters.bucket_reset += 1;
@@ -1588,12 +1616,50 @@ pub fn note_ineffective_race(tid: i32, comm: &str, want: &CpuSet, a: &CpuSet, b:
     }
 }
 
-pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
+/// 写成功、回读仍窄。`ctx` 是判定那一刻的组现场（`cap_verdict` 带出来的），
+/// 有它就不再读组——读第二次就可能读到另一个世界（N18）
+pub fn note_ineffective(
+    tid: i32,
+    comm: &str,
+    want: &CpuSet,
+    after: &CpuSet,
+    ctx: Option<&VerdictCtx>,
+) {
+    // 三态归因：组上限裁窄、其它写入方裁窄、组集合读不到。判据与
+    // verdict::classify 同源，不再各写一套
+    let state = match ctx {
+        Some(c) => match verdict::allowed_from(c.cpus.as_deref(), c.eff.as_deref()) {
+            Some(allowed) if c.exported => {
+                if verdict::classify(want, after, Some(&allowed)).0 == Kind::Cap {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 2,
+        },
+        // 没有现场（老调用点）：按「读不到」计，宁可少报警也不要误报
+        None => 2,
+    };
     let (need_sample, pkg, is_main) = {
         let mut guard = sink();
         let Some(s) = guard.as_mut() else { return };
         s.stats.ineffective += 1;
         s.counters.ineffective += 1;
+        match state {
+            0 => {
+                s.counters.clip_group += 1;
+                s.stats.clip_group += 1;
+            }
+            1 => {
+                s.counters.clip_other += 1;
+                s.stats.clip_other += 1;
+            }
+            _ => {
+                s.counters.clip_unknown += 1;
+                s.stats.clip_unknown += 1;
+            }
+        }
         let (pkg, is_main) = s
             .thread_pkg
             .get(&tid)
@@ -1606,8 +1672,15 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
     }
     // 现场采集放锁外：样例每个窗口最多 2 条，但这条路径本身是热路径，
     // 不该让 /proc 与 cgroup 的读落在全局日志锁里
-    let cpuset = read_thread_cpuset(tid);
-    let snap = crate::snap::of(&cpuset);
+    // 有判定现场就回放它，没有才读一次（旧调用点 / 组读不到）
+    let (cpuset, cpus, eff, exported, tick) = match ctx {
+        Some(c) => (c.path.clone(), c.cpus.clone(), c.eff.clone(), c.exported, c.tick),
+        None => {
+            let p = read_thread_cpuset(tid);
+            let sn = crate::snap::of(&p);
+            (p, sn.cpus.clone(), sn.eff.clone(), sn.exported, sn.tick)
+        }
+    };
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     if s.samples.ineffective.len() < 2 {
@@ -1619,10 +1692,10 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             expect: want.to_range_string(),
             actual: after.to_range_string(),
             cpuset,
-            cpus: snap.cpus.clone(),
-            eff: snap.eff.clone(),
-            exported: snap.exported,
-            tick: snap.tick,
+            cpus,
+            eff,
+            exported,
+            tick,
         });
     }
 }
@@ -1803,6 +1876,17 @@ pub fn note_group_clip(group: SysGroup, want: &CpuSet, got: &CpuSet, eff: &str) 
 /// 「写后回读浪费」，这两个数一减就看出来了（N13 前哨）
 static READS_WINDOW: AtomicU64 = AtomicU64::new(0);
 static READS_AFTER_WRITE: AtomicU64 = AtomicU64::new(0);
+
+/// 一次「系统桶 cpus 真变更」：`near` = 发生在我方写该桶后 1 秒内。
+/// 只计数，不做判定——H1/H2 要靠 24 小时样本上的 k/N 才下结论
+pub fn note_bucket_change(near: bool) {
+    let mut guard = sink();
+    let Some(s) = guard.as_mut() else { return };
+    s.counters.bucket_events += 1;
+    if near {
+        s.counters.bucket_near += 1;
+    }
+}
 
 pub fn note_group_read() {
     READS_WINDOW.fetch_add(1, Ordering::Relaxed);
@@ -2214,7 +2298,12 @@ pub fn periodic_summary(
     let suspect_n = std::mem::take(&mut s.counters.boost_suspect);
     let ext_w = std::mem::take(&mut s.counters.external_widen);
     let ext_n = std::mem::take(&mut s.counters.external_narrow);
+    let bucket_events = std::mem::take(&mut s.counters.bucket_events);
+    let bucket_near = std::mem::take(&mut s.counters.bucket_near);
     let ineff_n = std::mem::take(&mut s.counters.ineffective);
+    let clip_group = std::mem::take(&mut s.counters.clip_group);
+    let clip_other = std::mem::take(&mut s.counters.clip_other);
+    let clip_unknown = std::mem::take(&mut s.counters.clip_unknown);
     let ineff = std::mem::take(&mut s.samples.ineffective);
     let widen_heal = std::mem::take(&mut s.counters.widen_heal);
     let rewiden = std::mem::take(&mut s.counters.rewiden);
@@ -2546,6 +2635,16 @@ pub fn periodic_summary(
             tag("周期", &format!("组上限高频线程 {}", list.join("、")));
         }
     }
+    if bucket_events > 0 {
+        tag(
+            "周期",
+            &format!(
+                "桶变更 {} 次：{} 次在我方写该桶后 1 秒内（疑似对攻），其余更像系统侧；\
+                 连续观察 k/N，过半才按 H1 定方案",
+                bucket_events, bucket_near
+            ),
+        );
+    }
     if ineff_n > 0 {
         // 退避只在真的落了 STUCK 时才有：`stuck` 为 0 却写「按 30/120/300 秒
         // 退避」，读者会以为线程被搁置半分钟，实际下一轮就重算
@@ -2557,8 +2656,9 @@ pub fn periodic_summary(
         tag(
             "裁剪",
             &format!(
-                "{} 个线程写入返回成功但回读仍不一致（不是组的上限），{}",
-                ineff_n, how
+                "{} 个线程写入成功但回读仍窄：组上限裁窄 {}、其它写入方裁窄 {}、\
+                 组集合读不到 {}（三者之和应为总数），{}",
+                ineff_n, clip_group, clip_other, clip_unknown, how
             ),
         );
         for d in ineff {
@@ -3354,7 +3454,7 @@ mod tests {
         // 同组但读回只剩 4，还少一个，属于真裁剪
         assert_eq!(
             classify_cap(&snap(Some("0-5")), &set_of(&[4, 5, 6]), &set_of(&[4])),
-            NotCap
+            NotCap { ctx: None }
         );
         // 读回比交集还大：不是组上限能解释的
         assert_eq!(
@@ -3363,12 +3463,12 @@ mod tests {
                 &set_of(&[4, 5, 6]),
                 &set_of(&[4, 5, 6])
             ),
-            NotCap
+            NotCap { ctx: None }
         );
         // 交集为空（后台组 0-3）时，任何非空读回都不是「组上限」
         assert_eq!(
             classify_cap(&snap(Some("0-3")), &set_of(&[4, 5, 6]), &set_of(&[0, 1])),
-            NotCap
+            NotCap { ctx: None }
         );
         // 生效集合读不到：**这是「不知道」，不是「不是组上限」**。
         // 3.2.8 及之前把它判成 NotCap，于是「组一时读不出来」被记成

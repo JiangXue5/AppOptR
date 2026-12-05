@@ -783,7 +783,7 @@ fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backo
         // 组上限：内核按组求交，再写也不会变，不记故障
         diag::CapVerdict::Cap { .. } => {}
         diag::CapVerdict::Unknown => {}
-        diag::CapVerdict::NotCap => {
+        diag::CapVerdict::NotCap { ctx } => {
             // 组允许完整目标 → 不是组裁的，重写一次就能恢复
             let wrote = after.subset_of(want) && want.set_affinity(tid).is_ok();
             if wrote {
@@ -807,7 +807,7 @@ fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backo
             if may_backoff {
                 stuck_mark(tid, want);
             }
-            diag::note_ineffective(tid, comm, want, after);
+            diag::note_ineffective(tid, comm, want, after, ctx.as_ref());
         }
     }
 }

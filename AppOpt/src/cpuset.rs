@@ -675,6 +675,9 @@ pub struct BucketChange {
     pub old: Option<String>,
     pub new: String,
     pub area: CpuSet,
+    /// 距我方上一次往**这个桶**里写线程多少毫秒（`None` = 本次启动没写过）。
+    /// H1（对攻）看的是「改动紧随我方写」；H2（系统侧）则随机分布
+    pub since_ms: Option<u64>,
 }
 
 impl BucketChange {
@@ -709,6 +712,11 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
         (cpus_memo_changed(m, bucket, &cur), prev)
     };
     let name = bucket.trim_matches('/').to_string();
+    let since_ms = since_bucket_write(&format!("/{}", name.trim_matches('/')));
+    if changed {
+        // 归因计数：1 秒内算「紧随我方写」（H1），否则更可能是系统侧（H2）
+        crate::diag::note_bucket_change(since_ms.is_some_and(|ms| ms < 1_000));
+    }
     if !changed {
         return BucketChange {
             name,
@@ -716,6 +724,7 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
             old,
             new: cur,
             area: CpuSet::new(),
+            since_ms,
         };
     }
     // 组的 cpus 真的变了：这一轮已冻结的组现场立刻不成立。不清快照，
@@ -737,6 +746,7 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
         old,
         new: cur,
         area,
+        since_ms,
     }
 }
 
@@ -1196,7 +1206,31 @@ pub fn attach_task(path: &str, tid: i32) -> io::Result<()> {
         cur.position() as usize
     };
     let mut f = fs::OpenOptions::new().append(true).open(path)?;
-    f.write_all(&buf[..n])
+    f.write_all(&buf[..n])?;
+    if let Some(b) = bucket_of(path) {
+        let mut g = BUCKET_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashMap::new).insert(b, Instant::now());
+    }
+    Ok(())
+}
+
+/// 我方写线程的桶时间戳。只用来回答「这次桶变更离我方写多远」，
+/// 不参与任何判定；读不到就算了，不补默认值
+static BUCKET_WRITES: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// `/dev/cpuset/background/top/tasks` → `/background`。系统桶的第一段就是
+/// 桶名；`/dev/cpuset/AppOpt/...` 归到 `/AppOpt`（自建组，不是系统桶）
+fn bucket_of(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/dev/cpuset")?;
+    let mut it = rest.trim_start_matches('/').split('/');
+    let head = it.next().filter(|s| !s.is_empty())?;
+    Some(format!("/{head}"))
+}
+
+/// 距我方上次往该桶写线程多少毫秒；`None` = 本次启动没写过
+fn since_bucket_write(bucket: &str) -> Option<u64> {
+    let g = BUCKET_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()?.get(bucket).map(|t| t.elapsed().as_millis() as u64)
 }
 
 /// 把挂载路径换成 cgroup 内的相对路径。
@@ -2521,6 +2555,20 @@ mod tests {
         assert!(last_mask_write_of(910_777).is_none());
     }
 
+    /// 桶归属只取第一段：系统桶名就是第一段，自建组归到 base 名下
+    #[test]
+    fn bucket_of_uses_first_segment() {
+        assert_eq!(
+            bucket_of("/dev/cpuset/background/top/tasks").as_deref(),
+            Some("/background")
+        );
+        assert_eq!(
+            bucket_of("/dev/cpuset/AppOpt/4-6/tasks").as_deref(),
+            Some("/AppOpt")
+        );
+        assert_eq!(bucket_of("/proc/123/tasks"), None);
+    }
+
     /// 桶变更行必须带旧值→新值；原值重写不给这一行
     #[test]
     fn bucket_change_describe_names_old_and_new() {
@@ -2530,6 +2578,7 @@ mod tests {
             old: Some("0-5".into()),
             new: "0-7".into(),
             area: parse_cpu_ranges("0-7", None),
+            since_ms: None,
         };
         assert_eq!(ch.describe().as_deref(), Some("foreground 0-5→0-7"));
         let same = BucketChange {
