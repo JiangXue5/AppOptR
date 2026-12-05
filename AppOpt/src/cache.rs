@@ -321,6 +321,30 @@ fn mig_recent(tid: i32) -> bool {
     false
 }
 
+/// 一次 `task_apply` 的决策结果：目标、来源，以及 `commit` 需要的上下文。
+///
+/// 决策与写入之间只传这个结构体，`commit` 不再回头读缓存里「上一轮的样子」；
+/// B1b 把账本写入挪出热路径时，改的是 `commit`，判断逻辑一行不用动
+struct Planned {
+    target: crate::policy::Target,
+    /// S7 落点是否仍然有效；`None` 时调用方删掉落点（与拆分前一致）
+    keep: Option<CpuSet>,
+    take_group: bool,
+    floor: Option<CpuSet>,
+    group: SysGroup,
+    group_eff: Option<CpuSet>,
+    pinned: bool,
+    exempt: bool,
+    reuse: bool,
+    /// 本轮读到的 cgroup 路径；短路时为 `None`
+    path: Option<String>,
+    /// 规划用的生效集合字符串（已过 `plan_eff`），只给跳过日志用
+    eff: Option<String>,
+    prev_applied: bool,
+    prev_cpus: Option<CpuSet>,
+    follow: Option<CpuSet>,
+}
+
 impl ProcCache {
     pub fn new() -> Self {
         Self {
@@ -411,7 +435,11 @@ impl ProcCache {
         comm_to_pkg(pid, comm, cfg).or_else(|| self.tasks.get(&pid).map(|e| e.pkg.clone()))
     }
 
-    /// 计算并应用线程亲和性，保护已有线程规则绑定防止降级
+    /// 计算并应用线程亲和性，保护已有线程规则绑定防止降级。
+    ///
+    /// 分三段：`observe_thread`（匹配前观测）→ `plan_for_thread`（只读缓存
+    /// 与配置，算出目标）→ `commit`（目录、写入、账本、回读）。决策与写入
+    /// 分开，B1b 把账本写入挪到主循环时只需要动 `commit`
     pub fn task_apply<F>(
         &mut self,
         tid: i32,
@@ -428,19 +456,7 @@ impl ProcCache {
         // 只按 has_thread_rules 传，会让「只有包级规则但开了 Auto Assign」的包
         // 永远拿不到 comm，候选也就永远生成不出来
         let thread_name = if cfg.needs_comm(pkg) { comm } else { "" };
-        // 只登记已经通过 pkg_owned 校验、且确实命中规则的包：日志里的每条
-        // 样例都要能回答「这是谁的线程」，否则 `HWC release` 这种名字
-        // 说它是游戏进程还是 surfaceflinger 的，全凭读者猜
-        crate::diag::bind_pkg(tid, pkg, tid == pid);
-        // 必须在规则匹配之前观察：Auto Assign 要看到「当前没命中任何线程规则」
-        // 的线程，否则只能建议已配过的线程，等于没有建议。
-        // 后台样本不进建议：线程在后台挂满五分钟同样「活得久」，按总存活时长
-        // 判定会把「一直没在跑」算成「高置信度」，采纳后连后台都绑大核，
-        // 与前后台降档正好对打。判不出前后台时按前台算，宁可多建议一条
-        if cfg.auto_assign {
-            let fg = !crate::background::app_background(pid).unwrap_or(false);
-            crate::auto_assign::note(pkg, thread_name, tid, fg);
-        }
+        Self::observe_thread(tid, pid, pkg, thread_name, cfg);
         let Some(mut result) = thread_affinity(pkg, thread_name, cfg) else {
             // 改名后不再命中任何规则：缓存里的名字仍要更新，否则 S7 角色和
             // RT 资格会一直按旧名字判定（`rt::reconcile` 用的就是缓存里的
@@ -460,7 +476,6 @@ impl ProcCache {
                 result.hit_pattern,
             );
         }
-
         if !result.is_thread_rule && self.tasks.get(&tid).is_some_and(|old| old.is_thread_rule) {
             // 线程规则撤掉、落到包级兜底：亲和性不动，但名字得跟着更新。
             // 返回 true 之后调用方会按 `e.comm` 复核 RT，所以这里只改名字
@@ -469,7 +484,51 @@ impl ProcCache {
             }
             return true;
         }
+        let planned = self.plan_for_thread(tid, pid, pkg, comm, thread_name, cfg, &mut result);
+        // 目标变了才重新计时：稳态复核不算一次迁移
+        if matches!(planned.target.source, PolicySource::Lambda)
+            && planned.prev_cpus.is_none_or(|c| c != planned.target.cpus)
+        {
+            crate::arbiter::note_applied(tid, std::time::Instant::now());
+        }
+        if planned.keep.is_none() {
+            self.sched.remove(&tid);
+        }
+        self.commit(tid, pid, pkg, comm, cfg, &result, planned, apply_fn)
+    }
 
+    /// 规则匹配之前必须发生的事：线程标签与 Auto Assign 样本。
+    ///
+    /// 顺序不能挪：Auto Assign 要看到「当前没命中任何线程规则」的线程，
+    /// 否则只能建议已配过的线程，等于没有建议。
+    fn observe_thread(tid: i32, pid: i32, pkg: &str, thread_name: &str, cfg: &AppConfig) {
+        // 只登记已经通过 pkg_owned 校验、且确实命中规则的包：日志里的每条
+        // 样例都要能回答「这是谁的线程」，否则 `HWC release` 这种名字
+        // 说它是游戏进程还是 surfaceflinger 的，全凭读者猜
+        crate::diag::bind_pkg(tid, pkg, tid == pid);
+        if cfg.auto_assign {
+            // 后台样本不进建议：线程在后台挂满五分钟同样「活得久」，按总存活
+            // 时长判定会把「一直没在跑」算成「高置信度」，采纳后连后台都绑
+            // 大核，与前后台降档正好对打。判不出前后台时按前台算，宁可多建议
+            let fg = !crate::background::app_background(pid).unwrap_or(false);
+            crate::auto_assign::note(pkg, thread_name, tid, fg);
+        }
+    }
+
+    /// 决策阶段：组上下文 → pin/follow → 降档 → λmod/RT 输入 → 裁决目标。
+    ///
+    /// 只读缓存与配置，不写内核、不记账；`result.cpus` 会被 pin/follow 就地
+    /// 收窄（与拆分前一致：`want` 存的就是收窄后的规则值）。
+    fn plan_for_thread(
+        &mut self,
+        tid: i32,
+        pid: i32,
+        pkg: &str,
+        comm: &str,
+        thread_name: &str,
+        cfg: &AppConfig,
+        result: &mut crate::rule_match::AffinityResult<'_>,
+    ) -> Planned {
         // 组归属：系统随时可能把线程在 top-app / background 之间挪，沿用上
         // 一轮的缓存在「刚挪组」的那一轮会算出错误的有效集合。但线程已经在
         // 自己的 AppOpt 组里、规则也没变时，系统不会去动它（这正是接管组的
@@ -624,15 +683,56 @@ impl ProcCache {
             current: prev.map(|p| p.cpus),
             owned_lambda: prev.is_some_and(|p| matches!(p.source, PolicySource::Lambda)),
         });
-        // 目标变了才重新计时：稳态复核不算一次迁移
-        if matches!(target.source, PolicySource::Lambda)
-            && prev.is_none_or(|p| p.cpus != target.cpus)
-        {
-            crate::arbiter::note_applied(tid, std::time::Instant::now());
+        Planned {
+            target,
+            keep,
+            take_group,
+            floor,
+            group,
+            group_eff,
+            pinned,
+            exempt,
+            reuse,
+            path,
+            eff,
+            prev_applied: prev.is_some_and(|old| old.applied),
+            prev_cpus: prev.map(|p| p.cpus),
+            follow: follow_next,
         }
-        if keep.is_none() {
-            self.sched.remove(&tid);
-        }
+    }
+
+    /// 写入阶段：目录、限流、落库、账本、回读。策略在上一阶段已经算完，
+    /// 这里不再判断「该不该迁」以外的任何决定
+    fn commit<F>(
+        &mut self,
+        tid: i32,
+        pid: i32,
+        pkg: &str,
+        comm: &str,
+        cfg: &AppConfig,
+        result: &crate::rule_match::AffinityResult<'_>,
+        p: Planned,
+        apply_fn: F,
+    ) -> bool
+    where
+        F: FnOnce(i32, &CpuSet, Option<&str>, bool, bool) -> AffinityOutcome,
+    {
+        let Planned {
+            target,
+            keep: _,
+            take_group,
+            floor,
+            group,
+            group_eff,
+            pinned,
+            exempt,
+            reuse,
+            path,
+            eff,
+            prev_applied,
+            prev_cpus,
+            follow: follow_next,
+        } = p;
         // 目录跟最终目标走（plan 之后）：这是 F1 的核心
         let (dir, expanded) = dir_for_group(
             take_group,
@@ -662,12 +762,11 @@ impl ProcCache {
         }
         // 规则没变、且确实写过：这次不是「首次绑定」而是「复核」。
         // 复核必须走校验语义，才能把「被外部改写」记成漂移而不是正常写入
-        let recheck = prev.is_some_and(|old| old.applied && old.cpus == target.cpus);
+        let recheck = prev_applied && prev_cpus.is_some_and(|c| c == target.cpus);
         // 组归属校验只在「首次绑定 / 目标变更」做：稳态每轮校验等于把
         // C08 省下的 open 又还回去。掩码对但组不对时，写一次组才不会
         // 在系统下一次状态变化时被收敛掉
-        let changed =
-            !prev.is_some_and(|old| old.applied) || prev.is_some_and(|old| old.cpus != target.cpus);
+        let changed = !prev_applied || prev_cpus.is_some_and(|c| c != target.cpus);
         let verify_group = need_verify_group(
             migrates(cfg.group_own, exempt, take_group),
             &dir,
@@ -675,7 +774,6 @@ impl ProcCache {
             reuse,
             path.as_deref(),
         );
-        let prev_applied = prev.is_some_and(|old| old.applied);
         // 首次接管前先记住「原来在哪一组、什么亲和性」——写完就再也读不回来了。
         // 只在首次绑定读一次，稳态复核不付这个开销
         let original = if prev_applied {
@@ -684,6 +782,9 @@ impl ProcCache {
             (path.clone(), CpuSet::get_affinity(tid).unwrap_or_default())
         };
         if target.blocked && !pinned {
+            // 被组拦住时也要落一条缓存：`blocked` 让下一轮直接跳过重写，
+            // 线程换组后再由 `resolve_group` 发现并重试。不落库等于每轮都重新
+            // 读 /proc 找出同一个结论
             crate::diag::note_sysgroup_skip(tid, comm, group, &result.cpus, eff.as_deref());
             self.tasks.insert(
                 tid,
@@ -732,17 +833,9 @@ impl ProcCache {
             if prev_applied {
                 crate::lifecycle::note_applied(tid, &target.cpus, &dir);
             } else {
-                crate::lifecycle::note_managed(
-                    tid,
-                    pkg,
-                    comm,
-                    original,
-                    &target.cpus,
-                    &dir,
-                );
+                crate::lifecycle::note_managed(tid, pkg, comm, original, &target.cpus, &dir);
             }
         }
-
         self.tasks.insert(
             tid,
             TaskEntry {
