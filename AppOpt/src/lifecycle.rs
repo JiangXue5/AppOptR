@@ -277,67 +277,162 @@ fn parse_stat(tid: i32, raw: &str) -> Option<TaskIdentity> {
 ///
 /// 只在「真的写成功了」之后调用：匹配到规则但没写进去不算接管，把这种
 /// 情况记成已接管，规则一删就会去释放一个我们从没动过的线程
-pub fn note_managed(
+/// 一条待落账的写入。写侧收敛（B1b）：热路径只把事实排进队列，
+/// 每轮同步结束一次性拿账本锁，不在每条线程上各进两次全局互斥。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LedgerNote {
+    /// 已接管线程又写了一次：只更新「最后写入」两格
+    Applied {
+        tid: i32,
+        applied: CpuSet,
+        dir: String,
+    },
+    /// 首次登记：带上原始状态，释放时按它还回去
+    Managed {
+        tid: i32,
+        pkg: String,
+        comm: String,
+        original: (Option<String>, CpuSet),
+        applied: CpuSet,
+        dir: String,
+    },
+}
+
+/// 批量落账。身份读取（`/proc`）在锁外做完：一次批量几百条，
+/// 不能把这些系统调用全塞进全局锁里。
+///
+/// 只清空调用方给的队列，失败项（线程已退出、读不到身份）直接丢弃——
+/// 与逐条调用时 `identity_full` 返回 `None` 就 return 的行为一致。
+pub fn note_batch(notes: &mut Vec<LedgerNote>) {
+    if notes.is_empty() {
+        return;
+    }
+    let mut items: Vec<(LedgerNote, Option<TaskIdentity>)> = Vec::with_capacity(notes.len());
+    for n in notes.drain(..) {
+        let id = match &n {
+            LedgerNote::Managed { tid, .. } => identity_full(*tid),
+            LedgerNote::Applied { .. } => None,
+        };
+        items.push((n, id));
+    }
+    // 闭包会跑两遍（双写），这里只借用不 move
+    with_ledger(|l| {
+        for (n, id) in items.iter() {
+            apply_note(l, n, id.as_ref());
+        }
+    });
+}
+
+#[cfg(test)]
+mod ledger_batch_tests {
+    use super::*;
+
+    #[test]
+    fn empty_batch_does_not_touch_ledger() {
+        let mut q: Vec<LedgerNote> = Vec::new();
+        note_batch(&mut q);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn managed_note_for_dead_tid_is_dropped_without_panic() {
+        // 线程已退出：身份读不到，整条笔记丢弃（与逐条调用时 return 一致）
+        let mut q = vec![LedgerNote::Managed {
+            tid: 2_100_000_777,
+            pkg: "gone".into(),
+            comm: "gone".into(),
+            original: (None, CpuSet::default()),
+            applied: CpuSet::default(),
+            dir: String::new(),
+        }];
+        note_batch(&mut q);
+        assert!(q.is_empty());
+        assert!(!read_ledger(|l| l.contains_key(&2_100_000_777)));
+    }
+}
+
+fn apply_note(l: &mut Ledger, n: &LedgerNote, id: Option<&TaskIdentity>) {
+    match n {
+        LedgerNote::Applied { tid, applied, dir } => apply_applied(l, *tid, applied, dir),
+        LedgerNote::Managed {
+            tid,
+            pkg,
+            comm,
+            original,
+            applied,
+            dir,
+        } => {
+            let Some(identity) = id else {
+                return;
+            };
+            apply_managed(l, identity, *tid, pkg, comm, original, applied, dir);
+        }
+    }
+}
+
+fn apply_managed(
+    l: &mut Ledger,
+    identity: &TaskIdentity,
     tid: i32,
     pkg: &str,
     comm: &str,
-    original: (Option<String>, CpuSet),
+    original: &(Option<String>, CpuSet),
     applied: &CpuSet,
     cpuset_dir: &str,
 ) {
-    let Some(identity) = identity_full(tid) else {
+    if let Some(old) = l.get(&tid)
+        && old.identity.start_time == identity.start_time
+    {
+        // 已登记过：只更新「最后写入」的那两格，原始状态不能覆盖
+        let m = l.get_mut(&tid).expect("刚刚确认存在");
+        m.state = ManagedState::Managed;
+        m.last_applied_affinity = *applied;
+        m.last_applied_cpuset = cpuset_dir.to_string();
         return;
-    };
-    with_ledger(|l| {
-        if let Some(old) = l.get(&tid)
-            && old.identity.start_time == identity.start_time
-        {
-            // 已登记过：只更新「最后写入」的那两格，原始状态不能覆盖
-            let m = l.get_mut(&tid).expect("刚刚确认存在");
-            m.state = ManagedState::Managed;
-            m.last_applied_affinity = *applied;
-            m.last_applied_cpuset = cpuset_dir.to_string();
-            return;
-        }
-        // 没登记过，或 tid 被复用：旧账作废，按新线程重新记。
-        // RT 提升可能先于亲和性接管发生（RT-only 记录），同一条线程的
-        // 记录必须把 rt 带过来——覆盖成 None 等于账本忘了它还停在 RR
-        let kept_rt = l
-            .get(&tid)
-            .filter(|old| old.identity.same_thread(&identity))
-            .and_then(|old| old.rt);
-        l.insert(
-            tid,
-            ManagedTask {
-                identity,
-                comm: comm.to_string(),
-                // 闭包会跑两遍（双写），这里不能 move：第二遍要拿到同一个值
-                original_cpuset: original.0.clone(),
-                original_affinity: original.1,
-                last_applied_cpuset: cpuset_dir.to_string(),
-                last_applied_affinity: *applied,
-                owner_pkg: pkg.to_string(),
-                rt: kept_rt,
-                // 登记与接管是同一件事，这里让状态机从「发现」推进到「已接管」
-                state: ManagedState::Discovered,
-            },
-        );
-        if let Some(m) = l.get_mut(&tid) {
-            m.state = ManagedState::Managed;
-        }
-    });
+    }
+    // 没登记过，或 tid 被复用：旧账作废，按新线程重新记。
+    // RT 提升可能先于亲和性接管发生（RT-only 记录），同一条线程的
+    // 记录必须把 rt 带过来——覆盖成 None 等于账本忘了它还停在 RR
+    let kept_rt = l
+        .get(&tid)
+        .filter(|old| old.identity.same_thread(identity))
+        .and_then(|old| old.rt);
+    l.insert(
+        tid,
+        ManagedTask {
+            identity: *identity,
+            comm: comm.to_string(),
+            original_cpuset: original.0.clone(),
+            original_affinity: original.1,
+            last_applied_cpuset: cpuset_dir.to_string(),
+            last_applied_affinity: *applied,
+            owner_pkg: pkg.to_string(),
+            rt: kept_rt,
+            // 登记与接管是同一件事，这里让状态机从「发现」推进到「已接管」
+            state: ManagedState::Discovered,
+        },
+    );
+    if let Some(m) = l.get_mut(&tid) {
+        m.state = ManagedState::Managed;
+    }
+}
+
+fn apply_applied(l: &mut Ledger, tid: i32, applied: &CpuSet, cpuset_dir: &str) {
+    if let Some(m) = l.get_mut(&tid) {
+        m.last_applied_affinity = *applied;
+        m.last_applied_cpuset = cpuset_dir.to_string();
+        m.state = ManagedState::Managed;
+    }
 }
 
 /// 已接管线程又写了一次（S7 迁移、规则变更后的重绑）。
 /// 原始状态不动，只把「最后写入」更新到当前值——释放前的比对靠它
 pub fn note_applied(tid: i32, applied: &CpuSet, cpuset_dir: &str) {
-    with_ledger(|l| {
-        if let Some(m) = l.get_mut(&tid) {
-            m.last_applied_affinity = *applied;
-            m.last_applied_cpuset = cpuset_dir.to_string();
-            m.state = ManagedState::Managed;
-        }
-    });
+    note_batch(&mut vec![LedgerNote::Applied {
+        tid,
+        applied: *applied,
+        dir: cpuset_dir.to_string(),
+    }]);
 }
 
 /// RT 提升成功。线程可能还没有亲和性接管记录（规则只写了 RT、或亲和性

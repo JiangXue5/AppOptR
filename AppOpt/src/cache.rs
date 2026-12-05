@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use crate::apply_affinity::{AffinityOutcome, ApplyReason, affinity_apply};
 use crate::config::AppConfig;
 use crate::cpuset::{CpuSet, SysGroup};
-use crate::lifecycle::TaskIdentity;
+use crate::lifecycle::{LedgerNote, TaskIdentity};
 use crate::rule_match::{comm_to_pkg, thread_affinity};
 
 pub struct TaskEntry {
@@ -284,6 +284,12 @@ pub struct ProcCache {
     /// 周期同步轮次，只用于 Own 组短路的定期复核。由 `affinity_sync` 推进：
     /// 事件驱动路径不推进它，否则事件密集时复核周期会被压到几秒
     round: u64,
+    /// 待落账的写入（B1b 写侧收敛）。热路径只入队，每轮结束时
+    /// `flush_ledger` 一次性拿账本锁，不在每条线程上各进两次全局互斥。
+    ///
+    /// 不能在 `clear()` 里丢：清缓存是为了重建，账本记的是「我们动过谁」，
+    /// 丢了就等于放弃释放那些线程
+    pending: Vec<LedgerNote>,
 }
 
 /// 同一线程两次迁组的最小间隔。远小于「前后台翻转」的间隔，
@@ -351,13 +357,21 @@ impl ProcCache {
             tasks: HashMap::new(),
             sched: HashMap::new(),
             round: 0,
+            pending: Vec::new(),
         }
     }
 
     /// 只清线程条目，保留 S7 落点：全量重建后定期校验仍要按落点维持，
     /// 否则每 60 秒就会把动态迁移拉回规则值一次
     pub fn clear(&mut self) {
+        // 重建之前先把排队的事实落下去：条目没了，账本仍要能释放
+        self.flush_ledger();
         self.tasks.clear();
+    }
+
+    /// 把排队的账本写入一次落盘（B1b）。由每轮同步结束与事件路径提交后调用。
+    pub fn flush_ledger(&mut self) {
+        crate::lifecycle::note_batch(&mut self.pending);
     }
 
     pub fn task_del(&mut self, tid: i32) {
@@ -494,7 +508,11 @@ impl ProcCache {
         if planned.keep.is_none() {
             self.sched.remove(&tid);
         }
-        self.commit(tid, pid, pkg, comm, cfg, &result, planned, apply_fn)
+        let applied = self.commit(tid, pid, pkg, comm, cfg, &result, planned, apply_fn);
+        // 事件路径不等下一轮同步：线程可能在两次同步之间退出，
+        // 账本还没落就等于放弃释放它
+        self.flush_ledger();
+        applied
     }
 
     /// 规则匹配之前必须发生的事：线程标签与 Auto Assign 样本。
@@ -831,9 +849,20 @@ impl ProcCache {
         // 就会去释放一个我们从没动过的线程
         if outcome == AffinityOutcome::Set {
             if prev_applied {
-                crate::lifecycle::note_applied(tid, &target.cpus, &dir);
+                self.pending.push(LedgerNote::Applied {
+                    tid,
+                    applied: target.cpus,
+                    dir: dir.clone(),
+                });
             } else {
-                crate::lifecycle::note_managed(tid, pkg, comm, original, &target.cpus, &dir);
+                self.pending.push(LedgerNote::Managed {
+                    tid,
+                    pkg: pkg.to_string(),
+                    comm: comm.to_string(),
+                    original,
+                    applied: target.cpus,
+                    dir: dir.clone(),
+                });
             }
         }
         self.tasks.insert(
@@ -1146,16 +1175,20 @@ impl ProcCache {
             // 只有写成功（或首次登记）才动账本：稳态每轮都加锁是白费
             if outcome == AffinityOutcome::Set && (wrote || !was_applied) {
                 if was_applied {
-                    crate::lifecycle::note_applied(*tid, &e.cpus, &e.cpuset_dir);
+                    self.pending.push(LedgerNote::Applied {
+                        tid: *tid,
+                        applied: e.cpus,
+                        dir: e.cpuset_dir.clone(),
+                    });
                 } else {
-                    crate::lifecycle::note_managed(
-                        *tid,
-                        &e.pkg,
-                        &e.comm,
+                    self.pending.push(LedgerNote::Managed {
+                        tid: *tid,
+                        pkg: e.pkg.clone(),
+                        comm: e.comm.clone(),
                         original,
-                        &e.cpus,
-                        &e.cpuset_dir,
-                    );
+                        applied: e.cpus,
+                        dir: e.cpuset_dir.clone(),
+                    });
                 }
             }
             match outcome {
@@ -1176,6 +1209,8 @@ impl ProcCache {
                 dead_tids.push(*tid);
             }
         }
+        // 先落账再清死号：反过来会把已回收线程的笔记重新插回去
+        self.flush_ledger();
         for tid in &dead_tids {
             self.task_gone(*tid);
         }
@@ -1590,5 +1625,17 @@ mod tests {
         // 缓存里没有的 tid 不建条目
         c.refresh_comm(9999, 100, "Ghost", &cfg);
         assert!(!c.tasks.contains_key(&9999));
+    }
+
+    #[test]
+    fn flush_ledger_drains_queue() {
+        let mut c = ProcCache::new();
+        c.pending.push(LedgerNote::Applied {
+            tid: 2_100_000_778,
+            applied: CpuSet::default(),
+            dir: "/AppOpt".into(),
+        });
+        c.flush_ledger();
+        assert!(c.pending.is_empty());
     }
 }
