@@ -1084,7 +1084,14 @@ fn main() {
             // 「无交集 / 组上限」的文案要跟当前模式走：respect 与 takeover
             // 下同一串计数该有不同的解释。传显式入参而不是函数内取全局配置，
             // 那样会形成 SINK → CONFIG 的锁序
-            diag::periodic_summary(&sched_state.snapshot(), cfg.sysgroup_respect);
+            // 轮次跟着缓存走：组归属回读 vs 轮次的比值才说明问题出在
+            // 「桶事件把轮次拉高」还是「同一轮里重复读」
+            let round = match (&ebpf_state, &proc_state) {
+                (Some(es), _) => es.cache.round(),
+                (None, Some(ps)) => ps.cache.round(),
+                _ => 0,
+            };
+            diag::periodic_summary(&sched_state.snapshot(), cfg.sysgroup_respect, round);
         }
 
         // web 状态统计，低频更新避免高频事件循环下的额外开销

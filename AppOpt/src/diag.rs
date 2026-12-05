@@ -316,8 +316,8 @@ struct Samples {
     reset_hits: HashMap<i32, RewriteHit>,
     /// 被系统改动最多的线程名，只给前三个，不带 tid
     cap_top: HashMap<String, u32>,
-    /// 组上限来自哪个组：path → 次数
-    cap_groups: HashMap<String, u32>,
+    /// 组上限来自哪个组：path → (次数, 计数那一刻的生效集合)
+    cap_groups: HashMap<String, (u32, Option<String>)>,
     /// 目标与所在组无交集的次数与首个样例
     unreachable: Option<(String, i32, String, String)>,
     /// 写后回读仍不一致的样本
@@ -882,8 +882,13 @@ fn unreachable_group(tid: i32, want: &CpuSet) -> bool {
 /// 变成了两个相反的结论，线程白背一次 30 秒退避
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CapVerdict {
-    /// 读回正好是「期望 ∩ 组上限」，组路径随附
-    Cap(String),
+    /// 读回正好是「期望 ∩ 组上限」。随附组路径与**计数那一刻**的生效
+    /// 集合：打印时组可能已经被系统改宽/改窄，两个时刻的读数并排放
+    /// 才能读（N12：曾经打印时重读，印出「342 次（该组可用 0-7）」）
+    Cap {
+        path: String,
+        eff: Option<String>,
+    },
     /// 组读到了，但读回不是组上限能解释的（离线核、外部写入）
     NotCap,
     /// 组归属或生效集合读不到：线程刚退出、/proc 竞态、组正在改写
@@ -903,7 +908,10 @@ pub enum CapVerdict {
 fn classify_cap(snap: &crate::snap::GroupSnap, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
     use crate::snap::SnapVerdict as V;
     match snap.verdict(expect, actual) {
-        V::Cap => CapVerdict::Cap(String::new()),
+        V::Cap => CapVerdict::Cap {
+            path: String::new(),
+            eff: snap.eff.clone(),
+        },
         V::NotCap | V::Empty => CapVerdict::NotCap,
         V::Unknown => CapVerdict::Unknown,
     }
@@ -920,17 +928,38 @@ fn cap_verdict(tid: i32, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
     };
     let snap = crate::snap::of(&path);
     match classify_cap(&snap, expect, actual) {
-        CapVerdict::Cap(_) => CapVerdict::Cap(path),
+        CapVerdict::Cap { eff, .. } => CapVerdict::Cap { path, eff },
         other => other,
+    }
+}
+
+/// 一行的排版：次数配「计数那一刻」的组集合，只有现值不同时才并列。
+/// 分开成纯函数是为了能单测——这里过去是打印时现读，印出过「342 次
+/// （该组可用 0-7）」，而计数时组其实是 0-5（N12）
+fn cap_group_line(path: &str, n: u32, eff_at: Option<&str>, now: &str) -> String {
+    match eff_at {
+        Some(e) if e != now => format!("{} {} 次（计数时 {}，现在 {}）", path, n, e, now),
+        Some(e) => format!("{} {} 次（该组可用 {}）", path, n, e),
+        None => format!("{} {} 次（计数时读不到，现在 {}）", path, n, now),
     }
 }
 
 /// 「组上限」的统一记账：写入前校验（`note_drift`）与写后回读（`note_group_cap`）
 /// 是同一件事的两端，必须进同一本账，否则周期行里的次数会随走到哪条路径而变
-fn count_cap(s: &mut Sink, comm: &str, path: &str) {
+fn count_cap(s: &mut Sink, comm: &str, path: &str, eff: Option<String>) {
     s.counters.cap += 1;
     *s.samples.cap_top.entry(comm.to_string()).or_insert(0) += 1;
-    *s.samples.cap_groups.entry(path.to_string()).or_insert(0) += 1;
+    // 次数与「那一刻该组可用什么」一起存：打印时再读一次，就是 N12 那种
+    // 把两个时刻拼成一句话的错
+    let slot = s
+        .samples
+        .cap_groups
+        .entry(path.to_string())
+        .or_insert((0, None));
+    slot.0 += 1;
+    if slot.1.is_none() {
+        slot.1 = eff;
+    }
 }
 
 /// 写入成功、回读却是「目标 ∩ 所在组上限」。这不是「写了也白写」：
@@ -942,12 +971,12 @@ fn count_cap(s: &mut Sink, comm: &str, path: &str) {
 /// 退避，但也不能记成「裁剪」——把它记进组未知，下一轮照常校验。
 pub fn note_group_cap(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> CapVerdict {
     match cap_verdict(tid, expect, actual) {
-        CapVerdict::Cap(path) => {
+        CapVerdict::Cap { path, eff } => {
             let mut guard = sink();
             if let Some(s) = guard.as_mut() {
-                count_cap(s, comm, &path);
+                count_cap(s, comm, &path, eff.clone());
             }
-            CapVerdict::Cap(path)
+            CapVerdict::Cap { path, eff }
         }
         CapVerdict::Unknown => {
             let mut guard = sink();
@@ -1091,8 +1120,8 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         return false;
     }
     match capped {
-        CapVerdict::Cap(path) => {
-            count_cap(s, comm, &path);
+        CapVerdict::Cap { path, eff } => {
+            count_cap(s, comm, &path, eff);
             return false;
         }
         CapVerdict::Unknown => {
@@ -1204,6 +1233,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
         cpuset,
         cpus: snap.cpus.clone(),
         eff: snap.eff.clone(),
+        exported: snap.exported,
         tick: snap.tick,
     };
     let key = format!("{}→{}", sample.expect, sample.actual);
@@ -1221,7 +1251,7 @@ pub fn note_drift(tid: i32, comm: &str, expect: &CpuSet, actual: &CpuSet) -> boo
     match kind {
         DriftKind::Clip => {
             if s.seen.clip_why.insert(why_key) {
-                let line = clip_reason(&sample.expect, &sample.actual, &sample.cpuset);
+                let line = clip_reason(&sample);
                                 emit_line(s, "裁剪", line);
             }
         }
@@ -1299,13 +1329,16 @@ enum DriftKind {
 /// 「期望比实际多几个核」的解释。差集能完全由离线解释时明确说是热插拔
 /// （这是真机上最常见的一类，且会自动恢复）；解释不了才指向组配置，
 /// 并给出可核对的落点。两种情况都必须在第一现场说清，否则读者只能
-/// 把裁剪当成规则写错了核
-fn clip_reason(expect: &str, actual: &str, group: &str) -> String {
-    let want = crate::cpuset::parse_cpu_ranges(expect, None);
+/// 把裁剪当成规则写错了核。
+///
+/// 入参是判定那一刻的现场：组 cpus/eff 也用 `d.cpus`/`d.eff`，不在打印时
+/// 重读。重读会把「采样时 0-3、打印时 0-7」拼成一句自相矛盾的话（N11）
+fn clip_reason(d: &Drift) -> String {
+    let want = crate::cpuset::parse_cpu_ranges(&d.expect, None);
     let Some(online) = crate::cpuset::online_cpus() else {
         return format!(
             "期望 {} 实际 {}；读不到 /sys/devices/system/cpu/online，无法区分热插拔与组限制",
-            expect, actual
+            d.expect, d.actual
         );
     };
     match classify_clip(&want, &online, crate::cpuset::cpu_is_online) {
@@ -1319,8 +1352,8 @@ fn clip_reason(expect: &str, actual: &str, group: &str) -> String {
             format!(
                 "期望 {} 实际 {}，在线 [{}]，CPU {} 不在线；内核会把 sched_setaffinity 与在线掩码求交，\
                  核上线后下一轮自动恢复（不是规则写错）{}",
-                expect,
-                actual,
+                d.expect,
+                d.actual,
                 online.to_range_string(),
                 lost.to_range_string(),
                 if dead.is_empty() {
@@ -1330,7 +1363,7 @@ fn clip_reason(expect: &str, actual: &str, group: &str) -> String {
                 }
             )
         }
-        crate::diag_fmt::ClipWhy::GroupLimited => group_clip_reason(expect, actual, &want, group),
+        crate::diag_fmt::ClipWhy::GroupLimited => group_clip_reason(d, &want),
     }
 }
 
@@ -1340,46 +1373,65 @@ fn clip_reason(expect: &str, actual: &str, group: &str) -> String {
 ///
 /// 曾经的版本一律判成前者，于是真机上打出「差集来自组集合」，用户对着
 /// `cpus=0-7` 的组目录反复核对，什么也查不出来——结论本身是错的
-fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> String {
-    let (gcpus, geff, exported) = crate::cpuset::group_evidence(group);
-    let gpath = if group.trim().is_empty() || group.trim() == "-" {
+fn group_clip_reason(d: &Drift, want: &CpuSet) -> String {
+    let expect = &d.expect;
+    let actual = &d.actual;
+    let gpath = if d.cpuset.trim().is_empty() || d.cpuset.trim() == "-" {
         "未知组（/proc/<tid>/cpuset 读不到）".to_string()
     } else {
-        group.trim().to_string()
+        d.cpuset.trim().to_string()
     };
-    let eff_note = match (&geff, exported) {
+    let eff_note = match (&d.eff, d.exported) {
         (Some(v), true) => format!("cpuset.effective_cpus={}", v),
         (Some(v), false) => format!("effective={}（未导出，按父链交集推算）", v),
         (None, _) => "effective 读不到".to_string(),
     };
-    let cpus_note = gcpus
+    let cpus_note = d
+        .cpus
         .as_deref()
         .map(|v| format!("cpus={}", if v.is_empty() { "空" } else { v }))
         .unwrap_or_else(|| "cpus 读不到".to_string());
 
-    // 差集里有哪些核其实不在组集合内
-    let mut gone = *want;
     // 两个文件都读不到时不要下结论：这正是上一版「照着日志查不出问题」的根源
-    if gcpus.is_none() && geff.is_none() {
+    if d.cpus.is_none() && d.eff.is_none() {
         return format!(
             "期望 {} 实际 {}，{}（{}，{}）读不到任何集合，无法判断是组限制还是核下电；\
              内核会把写入的掩码与可用集合求交，下一轮会自动重试，届时若仍裁剪请对照组目录",
             expect, actual, gpath, cpus_note, eff_note
         );
     }
-    if let Some(g) = gcpus.as_deref() {
-        let gset = crate::cpuset::parse_cpu_ranges(g, None);
-        gone.and_not(&gset);
-    } else {
-        // 组 cpus 读不到就按生效集合算，至少不会把「组确实没有」说反
-        if let Some(e) = geff.as_deref() {
-            let eset = crate::cpuset::parse_cpu_ranges(e, None);
-            gone.and_not(&eset);
-        }
+    // 采样那一刻的组集合：cpus 在就用 cpus（内核求交用的就是它），
+    // 读不到才退回 effective。这里绝不重读，否则就是 N11 那种跨时刻拼接
+    let gset = d
+        .cpus
+        .as_deref()
+        .map(|v| crate::cpuset::parse_cpu_ranges(v, None))
+        .or_else(|| {
+            d.eff
+                .as_deref()
+                .map(|v| crate::cpuset::parse_cpu_ranges(v, None))
+        });
+    let mut inter = *want;
+    let mut gone = *want;
+    if let Some(g) = gset.as_ref() {
+        inter.and(g);
+        gone.and_not(g);
     }
+    let inter_s = inter.to_range_string();
+    // 交集与回读不一致，说明组在采样之后被改过。只有这种时候才多印一句：
+    // 同源时多印反而让人以为哪里出了问题
+    let stale = if inter_s == *actual {
+        String::new()
+    } else {
+        format!(
+            "；回读 {} 与采样时的组集合 {} 不一致：组在采样之后被改过（见「组上限」「事件 系统桶 cpus 被改」）",
+            actual, inter_s
+        )
+    };
+
     if gone.count() > 0 {
         format!(
-            "期望 {} 实际 {}，{}({})，该组不含 CPU {}，取交只能是 {}；\
+            "期望 {} 实际 {}，{}({})，该组不含 CPU {}，取交只能是 {}{}；\
              要拿到完整集合需把线程迁进 AppOpt 组（切「强制绑核」或写 @sysgroup=takeover），\
              否则把规则改成组内集合",
             expect,
@@ -1387,9 +1439,11 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
             gpath,
             cpus_note,
             gone.to_range_string(),
-            actual
+            inter_s,
+            stale
         )
-    } else if geff
+    } else if d
+        .eff
         .as_deref()
         .is_some_and(|e| crate::cpuset::parse_cpu_ranges(e, None).count() == 0)
     {
@@ -1420,7 +1474,7 @@ fn group_clip_reason(expect: &str, actual: &str, want: &CpuSet, group: &str) -> 
             None => format!(
                 "期望 {} 实际 {}（校验时读回）；{} 里的核都在线，{}({}，{}) 也包含它们，\
                  所以不是组裁的。最常见的是上一轮在更窄的组里写过、掩码留成了子集\
-                 （残留窄掩码）——本进程会按目标写宽；若同一线程反复出现，再按「改写」\
+                 （残留窄掩码）——本进程会按目标写宽（自动，不用改规则）；若同一线程反复出现，再按「改写」\
                  查外部写入方（厂商 boost/HAL）",
                 expect, actual, expect, gpath, cpus_note, eff_note
             ),
@@ -1558,6 +1612,7 @@ pub fn note_ineffective(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet) {
             cpuset,
             cpus: snap.cpus.clone(),
             eff: snap.eff.clone(),
+            exported: snap.exported,
             tick: snap.tick,
         });
     }
@@ -2097,7 +2152,7 @@ fn cap_mode_tail(respect: bool) -> &'static str {
 /// 总账第一项永远是「此刻受管多少、一致多少」，明细跟在后面。上一版把
 /// 「近 60 秒被改了 N 次」放在最前，被真机读成「一直没绑上」，这一条
 /// 在 2.5.4~2.5.7 反复出现过三次，不能再靠措辞补救，只能靠布局
-pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
+pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool, round: u64) {
     crate::log::rotate();
     let now = Instant::now();
     let mut guard = sink();
@@ -2116,9 +2171,10 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
     let reset_hits = std::mem::take(&mut s.samples.reset_hits);
     let caps = std::mem::take(&mut s.counters.cap);
     let cap_top = std::mem::take(&mut s.samples.cap_top);
-    let mut cap_groups: Vec<(String, u32)> = std::mem::take(&mut s.samples.cap_groups)
-        .into_iter()
-        .collect();
+    let mut cap_groups: Vec<(String, (u32, Option<String>))> =
+        std::mem::take(&mut s.samples.cap_groups)
+            .into_iter()
+            .collect();
     let race_n = std::mem::take(&mut s.counters.race);
     let boost_n = std::mem::take(&mut s.counters.boost);
     let suspect_n = std::mem::take(&mut s.counters.boost_suspect);
@@ -2301,6 +2357,11 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
             if group_read > 0 {
                 line.push_str(&format!(" ｜ 组归属回读 {}", group_read));
             }
+            // 轮次与回读并排：回读 147 万的那份日志里看不出是 101 轮里
+            // 每轮读了一万多遍，还是轮次被桶事件拉高了几倍（N13 前哨）
+            if round > 0 {
+                line.push_str(&format!(" ｜ 轮次 {}", round));
+            }
             s.empty_repeat = 0;
             s.last_empty = None;
             tag("周期", &line);
@@ -2391,7 +2452,7 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
         // 组上限是系统组的稳态，不是失败：给组名、次数、天花板，一句结论。
         // 结论必须跟着组名走——`/foreground` 的 0-5 里还有中核，「系统有意
         // 压在小核」在那句话上就是错的，读数的人会去查省电策略而查不到东西
-        cap_groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        cap_groups.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(&b.0)));
         cap_groups.truncate(2);
         let all_bg = cap_groups
             .iter()
@@ -2402,10 +2463,12 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
         let all_own = cap_groups.iter().all(|(path, _)| path.starts_with(&base));
         let segs: Vec<String> = cap_groups
             .iter()
-            .map(|(path, n)| {
-                let eff = crate::cpuset::group_effective(path)
+            .map(|(path, (n, eff_at))| {
+                // 只在「计数时」与「现在」不同才并列：一样时多印一句反而
+                // 让人以为哪里出过问题
+                let now = crate::cpuset::group_effective(path)
                     .unwrap_or_else(|| "读不到".to_string());
-                format!("{} {} 次（该组可用 {}）", path, n, eff)
+                cap_group_line(path, *n, eff_at.as_deref(), &now)
             })
             .collect();
         tag(
@@ -3233,7 +3296,10 @@ mod tests {
         // 规则 4-6，线程在 /foreground（0-5），读回 4-5：正是交集，也是该组能给的全部
         assert_eq!(
             classify_cap(&snap(Some("0-5")), &set_of(&[4, 5, 6]), &set_of(&[4, 5])),
-            Cap(String::new())
+            Cap {
+                path: String::new(),
+                eff: Some("0-5".to_string())
+            }
         );
         // 同组但读回只剩 4，还少一个，属于真裁剪
         assert_eq!(
@@ -3449,7 +3515,20 @@ mod tests {
     fn clip_reason_states_group_values_or_says_unknown() {
         // 0-1 / 0-0 在 4 核的 CI 机器上也都在线，才能走到「组限制」分支。
         // 原先写 4-6 / 4-5，4 核上会被判成「核不在线」，测的是另一条分支
-        let line = clip_reason("0-1", "0-0", "-");
+        let d = Drift {
+            tid: 2_000_000_002,
+            comm: "T".to_string(),
+            pkg: String::new(),
+            expect: "0-1".to_string(),
+            actual: "0-0".to_string(),
+            cpuset: "-".to_string(),
+            cpus: Some("0-7".to_string()),
+            eff: Some("0-7".to_string()),
+            exported: true,
+            tick: 1,
+            is_main: false,
+        };
+        let line = clip_reason(&d);
         assert!(line.contains("期望"), "{}", line);
         assert!(line.contains("0-0"), "{}", line);
         assert!(
@@ -3457,6 +3536,49 @@ mod tests {
             "读不到 cpuset 时必须直说，不能指向不存在的组：{}",
             line
         );
+    }
+
+    /// 取样时的组集合与回读是两个时刻的读数：交集要按取样的组算，
+    /// 回读对不上就明说「组被改过」，不能把回读当交集印出去（N11）
+    #[test]
+    fn clip_reason_prints_intersection_not_readback() {
+        let d = Drift {
+            tid: 2_000_000_004,
+            comm: "tia".to_string(),
+            pkg: "com.tencent.tmgp.sgame".to_string(),
+            expect: "0-6".to_string(),
+            actual: "0-5".to_string(),
+            cpuset: "/background".to_string(),
+            cpus: Some("0-3".to_string()),
+            eff: Some("0-3".to_string()),
+            exported: true,
+            tick: 1,
+            is_main: false,
+        };
+        let line = clip_reason(&d);
+        assert!(line.contains("取交只能是 0-3"), "{}", line);
+        assert!(!line.contains("取交只能是 0-5"), "{}", line);
+        assert!(line.contains("组在采样之后被改过"), "{}", line);
+        // 采样与回读一致时不多印那一句
+        let clean = Drift {
+            actual: "0-3".to_string(),
+            ..d
+        };
+        let line2 = clip_reason(&clean);
+        assert!(!line2.contains("组在采样之后被改过"), "{}", line2);
+    }
+
+    /// 组上限的「次数」必须配计数那一刻的组集合；现值不同才并列（N12）
+    #[test]
+    fn cap_line_pairs_count_with_count_time_value() {
+        assert_eq!(
+            cap_group_line("/foreground", 342, Some("0-7"), "0-7"),
+            "/foreground 342 次（该组可用 0-7）"
+        );
+        let moved = cap_group_line("/foreground", 342, Some("0-5"), "0-7");
+        assert_eq!(moved, "/foreground 342 次（计数时 0-5，现在 0-7）");
+        let unknown = cap_group_line("/x", 3, None, "读不到");
+        assert_eq!(unknown, "/x 3 次（计数时读不到，现在 读不到）");
     }
 
     /// 组目录存在但判成「组不含目标」还是「核不可调度」，两句话指向的处理
@@ -3470,7 +3592,20 @@ mod tests {
             "/background",
             "/nonexistent-group",
         ] {
-            let line = clip_reason("4-6", "4-5", path);
+            let d = Drift {
+                tid: 2_000_000_003,
+                comm: "T".to_string(),
+                pkg: String::new(),
+                expect: "4-6".to_string(),
+                actual: "4-5".to_string(),
+                cpuset: path.to_string(),
+                cpus: Some("0-7".to_string()),
+                eff: Some("0-7".to_string()),
+                exported: true,
+                tick: 1,
+                is_main: false,
+            };
+            let line = clip_reason(&d);
             assert!(
                 line.contains("规则") || line.contains("自动"),
                 "{} 的解释没有给出处理方式：{}",

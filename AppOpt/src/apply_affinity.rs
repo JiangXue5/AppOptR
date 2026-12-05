@@ -781,7 +781,7 @@ pub fn apply_and_verify(
 fn handle_trimmed(tid: i32, comm: &str, want: &CpuSet, after: &CpuSet, may_backoff: bool) {
     match diag::note_group_cap(tid, comm, want, after) {
         // 组上限：内核按组求交，再写也不会变，不记故障
-        diag::CapVerdict::Cap(_) => {}
+        diag::CapVerdict::Cap { .. } => {}
         diag::CapVerdict::Unknown => {}
         diag::CapVerdict::NotCap => {
             // 组允许完整目标 → 不是组裁的，重写一次就能恢复

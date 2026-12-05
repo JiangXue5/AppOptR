@@ -653,19 +653,35 @@ impl Lambda {
         let t_safe = TEMP.max(1e-6);
         let mut probs = Vec::with_capacity(k);
         let mut exp_sum = 0.0;
+        // 可达层的权重和单独算：不可达层（rho=0）概率直接置 0，再按可达层
+        // 归一回。只按总权重归一的话，hp 一层拿到的 28% 会被摊进执行——
+        // 那一层没有规则可达，线程一到就绑不上（N14）
+        let mut reach_sum = 0.0;
         let mut best_k = 0usize;
         let mut best_p = -1.0f64;
         for (kk, &p) in pi.iter().enumerate() {
             let e = (-(p - min_pi) / t_safe).exp();
-            probs.push(e);
             exp_sum += e;
-            if e > best_p {
+            let reachable = self.tiers[kk].rho > 0.0;
+            let ew = if reachable { e } else { 0.0 };
+            reach_sum += ew;
+            probs.push(ew);
+            if reachable && e > best_p {
                 best_p = e;
                 best_k = kk;
             }
         }
-        for p in probs.iter_mut() {
-            *p /= exp_sum;
+        if reach_sum > 0.0 {
+            for p in probs.iter_mut() {
+                *p /= reach_sum;
+            }
+        } else {
+            // 全部层都不可达（拓扑刚变、rho 还没算）：退回均匀，至少不会
+            // 把某个线程塞进概率 0 的层里
+            let share = 1.0 / k.max(1) as f64;
+            for p in probs.iter_mut() {
+                *p = share;
+            }
         }
         // free energy：LSE 形式为 -T·ln(Σexp(-π/T))，其负值即 log-sum-exp 下界。
         // 权重取 w = exp(-pi_lse) —— 负号不可省：漏掉会写成 exp(+pi_lse)，
@@ -1872,6 +1888,36 @@ mod tests {
             p.lambda
         );
         clear();
+    }
+
+    /// 容量为 0 的层不能分到概率：分到了就会被 pick_tier 选中，
+    /// 而那一层没有规则可达，线程一到就绑不上（N14）
+    #[test]
+    fn unreachable_tier_gets_no_probability() {
+        let lm = solver(vec![
+            tier(&[0, 1], 256.0, 0.57),
+            tier(&[2, 3], 256.0, 0.43),
+            tier(&[7], 256.0, 0.0),
+        ]);
+        let (_w, probs, best) = lm.thread_w(&[1.0, 1.0, 1.0], 1.0, 1.0, 1.0);
+        assert_eq!(probs[2], 0.0, "rho=0 的层概率必须为 0：{probs:?}");
+        assert!(
+            (probs.iter().sum::<f64>() - 1.0).abs() < 1e-9,
+            "可达层要重新归一：{probs:?}"
+        );
+        assert!(best < 2, "最优层不能落在不可达层：{best}");
+    }
+
+    /// 全不可达时退回均匀，不能把概率全清零后除以 0
+    #[test]
+    fn all_unreachable_falls_back_to_uniform() {
+        let lm = solver(vec![
+            tier(&[0, 1], 256.0, 0.0),
+            tier(&[2, 3], 256.0, 0.0),
+        ]);
+        let (_w, probs, _best) = lm.thread_w(&[1.0, 1.0], 1.0, 1.0, 1.0);
+        assert!((probs[0] - 0.5).abs() < 1e-9, "{probs:?}");
+        assert!((probs[1] - 0.5).abs() < 1e-9, "{probs:?}");
     }
 
     fn tier_set(cpus: &[usize]) -> CpuSet {

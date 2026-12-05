@@ -50,6 +50,9 @@ pub(crate) struct Drift {
     /// 另一个时刻的 0-7，读者看到的就是一行自相矛盾的话
     pub cpus: Option<String>,
     pub eff: Option<String>,
+    /// 组 `cpus`/`effective_cpus` 是否由内核导出。没导出时打印必须写
+    /// 「按父链交集推算」——那是弱证据，不能读成内核真值
+    pub exported: bool,
     /// 取样时的轮次。打印时与当前轮次比，就能看出「这是几轮前的现场」
     pub tick: u64,
     /// 该 tid 就是进程主线程。主线程的 comm 被内核截到 15 字节，
@@ -424,6 +427,7 @@ mod tests {
             cpuset: "/top-app".to_string(),
             cpus: Some("0-7".to_string()),
             eff: Some("0-7".to_string()),
+            exported: true,
             tick: 7,
             is_main: true,
         };
@@ -447,6 +451,7 @@ mod tests {
             cpuset: "/background".to_string(),
             cpus: Some("0-3".to_string()),
             eff: Some("0-3".to_string()),
+            exported: true,
             tick: 12,
             is_main: false,
         };
