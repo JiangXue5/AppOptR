@@ -247,7 +247,19 @@ def write_update_json(version: str, files: list[str], dry: bool) -> None:
         print("没有 arm64 包，跳过 update.json")
         return
     name = os.path.basename(arm[0])
-    url = f"https://gitee.com/{GITEE_REPO}/releases/download/v{version}/{name}"
+    # 更新源指向仓库里的**通用包**（arm64 + x86_64 同一个 zip），这是
+    # beta1 起 modules_update/ 的约定：Release 附件给人手动下载，管理器更新
+    # 只认 raw 地址。通用包还没入库时才退回 arm64 附件，免得写出死链
+    uni = os.path.join(ROOT, "modules_update", f"线程优化v{version}.zip")
+    if os.path.exists(uni):
+        url = (
+            "https://gitee.com/"
+            + GITEE_REPO
+            + "/raw/master/modules_update/"
+            + urllib.parse.quote(os.path.basename(uni))
+        )
+    else:
+        url = f"https://gitee.com/{GITEE_REPO}/releases/download/v{version}/{name}"
     prop_ver, code = module_meta()
     if prop_ver != version:
         print(f"! module.prop 里是 {prop_ver}，命令行是 {version}，更新检查会按 {prop_ver} 比较")
@@ -264,8 +276,11 @@ def write_update_json(version: str, files: list[str], dry: bool) -> None:
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "AppOpt.json"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    # 设备端文件要带 `### v<版本>更新日志` 小标题：管理器按它分段展示，
+    # preflight 也按这一行查「有没有本版」——只写正文会让自检红
+    body = changelog_section(prop_ver).rstrip()
     with open(os.path.join(out, "changelog.md"), "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(changelog_section(prop_ver).rstrip() + "\n")
+        fh.write(f"### v{prop_ver}更新日志\n{body}\n")
     print(f"  已写 modules_update/AppOpt.json（{prop_ver} / {code}）")
     print("  记得把 modules_update/ 提交到 master，否则设备看到的最新版还是旧的")
 
