@@ -1,5 +1,17 @@
 # AppOptR 变更记录
 
+## 3.4.0-beta4（2026-12-05）
+
+**批 4 上半：拆 `task_apply`（A5），纯重构**
+
+- `AppOpt/src/cache.rs` 的 `pub fn task_apply` 原来一函数约 300 行，串了十件事。现在拆成三段，边界按「读 / 算 / 写」划：
+  - `fn observe_thread(tid, pid, pkg, thread_name, cfg)`：匹配前观测。顺序不能挪——Auto Assign 必须看到「还没命中任何线程规则」的线程
+  - `fn plan_for_thread(&mut self, tid, pid, pkg, comm, thread_name, cfg, result) -> Planned`：只读缓存与配置，算出 `Planned`（目标、S7 落点是否保留、组上下文、降档 floor、账本所需的前一轮状态）。`result.cpus` 会被 pin/follow 就地收窄，与拆分前一致——`want` 存的就是收窄后的规则值
+  - `fn commit(...)`：只做目录、5 秒迁组限流、写入、账本、回读，不再判断策略。B1b 把账本写入挪到主循环时只需要动这里
+- **行为不变的证据**：把改造前后 `task_apply` 的语句按行归一化后逐条比对，只剩 6 处差异，全是 `prev.is_some_and(...)` 改成经 `Planned.prev_cpus / prev_applied` 的等价写法（`recheck`、`changed`、λmod 重新计时、`keep.is_none()` 删落点）；其余语句一字未动。真机侧重点核对「本周期改写 / 写宽 / 后台帧率」三项与 beta3 一致
+- 拆分过程中发现并修回一处会改变行为的疏漏：`target.blocked` 分支原本要把 `blocked: true` 的条目写进缓存（下一轮直接跳过重写），初版拆漏了 `tasks.insert`，会让被组拦住的线程每轮重读 `/proc` 得出同一结论。已补回，字段与拆分前逐一对应
+- `cargo test --release` = 502 passed / 2 failed / 2 ignored，失败仍是两条已知 proot 环境用例（`load::tests::util_tracks_real_activity`、`pmu_allocator::tests::self_measured_reads_proc_stat`）
+
 ## 3.4.0-beta3（2026-12-05）
 
 **批 3.5：口径跟随模式、失败明细 10 分钟有效期、账本↔缓存对账、9 视图渲染冒烟**
