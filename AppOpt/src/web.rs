@@ -1353,7 +1353,9 @@ fn diag_affinity(d: &diag::Snapshot) -> Value {
             "line": diag::affinity_line(&d.aff),
             "errno_line": d.aff.errno_line(),
             // 最近失败明细：面板上点开「无效参数 2」要能直接看到是哪条线程、
-            // 目标掩码和原因，而不是让人去翻日志
+            // 目标掩码和原因，而不是让人去翻日志。`Snapshot.fails` 已在生成时
+            // 按 FAIL_TTL 过滤，这里不再重复判断
+            "failed_fresh": d.failed_fresh,
             "fails": d.fails.iter().map(|f| json!({
                 "tid": f.tid,
                 "comm": f.comm,

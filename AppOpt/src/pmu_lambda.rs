@@ -259,7 +259,9 @@ impl LambdaPlan {
             // 同一行的受管线程数对不上时，得知道对不上是设计如此
             format!("分配 {sh}%（平滑） → 容量 {rho}%{unreach_note}")
         };
-        let err_text = if frozen {
+        // 空窗口同样没有误差：`share` 为空表示这一窗没有任何样本，留着上一窗
+        // 的数字会和「无活跃线程」并排出现，读者只能理解成模型崩了
+        let err_text = if frozen || self.share.is_empty() {
             "—".to_string()
         } else {
             format!("{:.1}%", self.err * 100.0)
@@ -336,6 +338,9 @@ pub fn pause_window() {
         p.picks.clear();
         p.threads = 0;
         p.fixed = 0;
+        // 误差描述的是「这一窗的观测份额 vs 容量」，样本清空了它也必须清：
+        // 只清份额不清误差，面板就会显示「0 线程 ｜ 误差 10.1%」
+        p.err = 0.0;
     }
 }
 
@@ -1794,6 +1799,12 @@ mod tests {
         assert_eq!(p.state, "无活跃线程");
         assert!(p.share.is_empty(), "不展示上一窗口的份额");
         assert_eq!(p.threads, 0);
+        assert_eq!(p.err, 0.0, "空窗口不能留着上一窗的误差");
+        let line = p.log_text();
+        assert!(
+            line.contains("误差 —"),
+            "0 线程时误差必须显示 —，实际：{line}"
+        );
         clear();
     }
 

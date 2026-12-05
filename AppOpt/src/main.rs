@@ -439,6 +439,8 @@ fn main() {
     // 只在「出现」或「条数变化」时报，正常恒为 0，报成周期行会把日志淹掉
     let mut ledger_deadline = Instant::now();
     let mut last_drift = 0usize;
+    // 缓存↔账本对账（3.4.0 批 3.5，N4）：与双写对账同周期，只报不修
+    let mut last_cache_audit = (0usize, 0usize);
     // 上一版的黑名单/豁免。这两个名单一改，判断依据就整体变了：账本里没有
     // 记录的线程（上次运行遗留、被外部塞进组）此刻才算「已经不受管」，
     // 必须无条件扫一遍组目录。其余配置改动仍按释放结果决定要不要扫
@@ -943,6 +945,27 @@ fn main() {
                 }
                 last_drift = drift.total();
             }
+            // 缓存与账本的键集对账：`受管 825（账本 828）` 这类差异以前没人比。
+            // 只报不修，且在条数变化时才打，避免每 60 秒重复同一行
+            let audit = match (&ebpf_state, &proc_state) {
+                (Some(es), _) => crate::lifecycle::audit_against(&es.cache.tasks),
+                (None, Some(ps)) => crate::lifecycle::audit_against(&ps.cache.tasks),
+                _ => (0, 0),
+            };
+            if audit != last_cache_audit {
+                if audit == (0, 0) {
+                    crate::diag::tag("账本", "缓存对账恢复一致");
+                } else {
+                    crate::diag::tag(
+                        "账本",
+                        &format!(
+                            "缓存对账 账本多 {} / 缓存多 {}（只报不修：账本多=缓存已丢但账本没清）",
+                            audit.0, audit.1
+                        ),
+                    );
+                }
+                last_cache_audit = audit;
+            }
         }
 
         // Auto Assign：只写候选文件，不碰主配置。关掉开关时清空内存观察，
@@ -1058,7 +1081,10 @@ fn main() {
         }
         if summary_deadline.elapsed() >= diag::SUMMARY_GAP {
             summary_deadline = Instant::now();
-            diag::periodic_summary(&sched_state.snapshot());
+            // 「无交集 / 组上限」的文案要跟当前模式走：respect 与 takeover
+            // 下同一串计数该有不同的解释。传显式入参而不是函数内取全局配置，
+            // 那样会形成 SINK → CONFIG 的锁序
+            diag::periodic_summary(&sched_state.snapshot(), cfg.sysgroup_respect);
         }
 
         // web 状态统计，低频更新避免高频事件循环下的额外开销

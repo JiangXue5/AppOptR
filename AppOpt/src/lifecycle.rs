@@ -578,6 +578,26 @@ impl LedgerDrift {
     }
 }
 
+/// 缓存与账本的键集对账：返回（账本多, 缓存多）。
+///
+/// - 账本多：缓存里已经没有这条线程，账本却还留着。退出清理漏了才会这样，
+///   属于要查的漂移（真机见过 3–11 个）；
+/// - 缓存多：缓存里有、账本没有。可能只是本轮刚接管、还没来得及落账，
+///   也可能是写入路径漏了 `note_*`，同样值得知道。
+///
+/// 只报不修：拿一条可能有 bug 的路径去覆盖另一条，两边都不再可信。
+/// 只读 `TAKEOVERS`，不碰 `LEDGER`，与 `reconcile_ledgers` 不共享锁序。
+pub fn audit_against(tasks: &HashMap<i32, crate::cache::TaskEntry>) -> (usize, usize) {
+    let g = lock_ignore_poison(&TAKEOVERS);
+    let Some(led) = g.as_ref() else {
+        // 账本还没建：缓存里有多少条都算「缓存多」没有意义，交给首轮之后
+        return (0, 0);
+    };
+    let extra = led.keys().filter(|t| !tasks.contains_key(t)).count();
+    let missing = tasks.keys().filter(|t| !led.contains_key(t)).count();
+    (extra, missing)
+}
+
 /// 双写对账：比较 `TAKEOVERS` 与 `LEDGER` 的键集与内容。
 ///
 /// **只报不一致，不自动修。** 修了就等于拿一条可能有 bug 的路径去覆盖
@@ -1263,6 +1283,27 @@ mod tests {
         }
     }
 
+    /// 缓存里的一条线程，只给对账用：字段值与 `rec` 对齐即可，不参与真实写入
+    fn task_entry(tid: i32) -> crate::cache::TaskEntry {
+        crate::cache::TaskEntry {
+            pid: tid,
+            pkg: "com.test.game".to_string(),
+            want: set("4-6"),
+            cpus: set("4-6"),
+            cpuset_dir: "AppOpt".to_string(),
+            is_thread_rule: false,
+            unmatched: false,
+            comm: "UnityMain".to_string(),
+            applied: true,
+            group: crate::cpuset::SysGroup::Own,
+            group_eff: None,
+            blocked: false,
+            source: crate::policy::PolicySource::UserRule,
+            cap_hint: None,
+            follow: None,
+        }
+    }
+
     /// comm 允许含空格和括号，从最后一个 `)` 之后切字段才不会错位
     #[test]
     fn stat_parses_comm_with_spaces_and_parens() {
@@ -1655,6 +1696,56 @@ mod tests {
         };
         assert_eq!(mirrored, 1, "镜像也要有这条");
         assert_eq!(reconcile_ledgers().total(), 0, "双写后不该有漂移");
+        with_ledger(|l| l.clear());
+    }
+
+    /// 缓存↔账本对账：两个方向都要报。只比一侧就会把「账本多了个已退出
+    /// 线程」当成正常，而真机日志里正是「受管 825（账本 828）」没人发现
+    #[test]
+    fn audit_reports_both_directions() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+        m.identity = TaskIdentity {
+            tid: 800_201,
+            tgid: 800_200,
+            start_time: 7,
+        };
+        // 闭包会跑两遍（双写），不能 move：这是 with_ledger 的隐式契约
+        with_ledger(|l| {
+            l.insert(800_201, m.clone());
+        });
+        let mut tasks = HashMap::new();
+        tasks.insert(800_202, task_entry(800_202));
+        assert_eq!(
+            audit_against(&tasks),
+            (1, 1),
+            "账本多 1（缓存没有这条）、缓存多 1（账本没有这条）"
+        );
+        tasks.remove(&800_202);
+        tasks.insert(800_201, task_entry(800_201));
+        assert_eq!(audit_against(&tasks), (0, 0), "两侧齐了就该归零");
+        with_ledger(|l| l.clear());
+    }
+
+    /// 只读不写：对账不能顺手把账本条目删掉——那等于拿一条可能有 bug 的
+    /// 路径去覆盖事实源，B1b 之前两边都不再可信
+    #[test]
+    fn audit_does_not_mutate_ledger() {
+        let _guard = LEDGER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        with_ledger(|l| l.clear());
+        let mut m = rec(Some("/top-app"), "4-6", &set("4-6"));
+        m.identity = TaskIdentity {
+            tid: 800_301,
+            tgid: 800_300,
+            start_time: 7,
+        };
+        with_ledger(|l| {
+            l.insert(800_301, m.clone());
+        });
+        let tasks: HashMap<i32, crate::cache::TaskEntry> = HashMap::new();
+        assert_eq!(audit_against(&tasks), (1, 0));
+        assert_eq!(read_ledger(|l| l.len()), 1, "对账不得删账本条目");
         with_ledger(|l| l.clear());
     }
 

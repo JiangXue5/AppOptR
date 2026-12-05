@@ -58,8 +58,14 @@ for p in "${PKGS[@]}"; do
 done
 
 note "用户态二进制带 eBPF 加载器"
-unzip -p "dist/AppOpt-$V-arm64-v8a.zip" bin/arm64-v8a/AppOpt >/tmp/.pf_bin
-python3 - <<'PY'
+# 干净 checkout 上 dist/ 未入库：直接 unzip 会得到一个空文件，下一步就会
+# 报「缺符号」，把人引去做符号排查。缺包就说缺包
+ARM="dist/AppOpt-$V-arm64-v8a.zip"
+if [ ! -f "$ARM" ]; then
+	bad "缺包 $ARM：先跑 ./build.sh -a all（--skip-ebpf 会复用 prebuilt）再自检"
+else
+	unzip -p "$ARM" bin/arm64-v8a/AppOpt >/tmp/.pf_bin
+	python3 - <<'PY'
 d=open('/tmp/.pf_bin','rb').read()
 need=["TARGET_COMM_MAP","APPLIED_MAP","eBPF 从"]
 missing=[k for k in need if d.count(k.encode())==0]
@@ -67,9 +73,11 @@ print(("  ✓ 含 %s" % " / ".join(need)) if not missing else ("  ✗ 缺符号 
 raise SystemExit(1 if missing else 0)
 PY
 [ $? -ne 0 ] && fail=$((fail+1))
+fi
 
 note "前端测试与内联脚本语法"
 node tools/test_web.mjs >/tmp/.pf_web 2>&1 && ok "$(tail -1 /tmp/.pf_web)" || bad "前端测试失败: $(tail -2 /tmp/.pf_web | tr '\n' ' ')"
+node tools/test_views.mjs >/tmp/.pf_views 2>&1 && ok "$(tail -1 /tmp/.pf_views)" || bad "视图渲染冒烟失败: $(tail -2 /tmp/.pf_views | tr '\n' ' ')"
 python3 - <<'PY'
 import re
 s=open('web/index.html').read()

@@ -139,6 +139,8 @@ if command -v node >/dev/null 2>&1; then
 	node "$ROOT/tools/check_web.mjs" || die "web 分层/白名单/像素棘轮检查失败"
 	node "$ROOT/tools/test_web.mjs" || die "web 纯函数测试失败"
 	node "$ROOT/tools/test_model.mjs" || die "web model 层性质与快照测试失败"
+	# 懒路径只有真渲染才走到：check_web 的冒烟抓不住 renderDiag 里漏搬的函数（3.3.13 就是）
+	node "$ROOT/tools/test_views.mjs" || die "视图渲染冒烟失败"
 fi
 
 # ---------- 2. Rust 工具链 ----------

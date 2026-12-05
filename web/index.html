@@ -3184,12 +3184,14 @@
           });
         const cut = num(af.ineffective),
           unreach = num(af.unreachable),
-          fail = num(af.failed),
+          /* 累计失败只增不减，用它会让首页永远挂一条警告；近 10 分钟的
+             新鲜样本才有意义。旧服务端没有这个字段时退回累计值 */
+          fail = num(af.failed_fresh ?? af.failed),
           stuck = num(af.stuck);
         const bad = fail + cut + unreach + num(af.cpuset_fail) + stuck;
         if (bad > 0) {
           const why = [];
-          if (fail) why.push("写入失败 " + fail + "（内核拒绝，errno 见诊断页）");
+          if (fail) why.push("写入失败 " + fail + "（近 10 分钟，errno 见诊断页）");
           if (cut + stuck) why.push("被内核裁小 " + (cut + stuck) + "（目标核不在该组可用范围）");
           if (unreach) why.push("无交集 " + unreach + "（规则目标与该组完全不重叠）");
           if (num(af.cpuset_fail)) why.push("cpuset 目录写入失败 " + num(af.cpuset_fail));

@@ -31,6 +31,10 @@ const EVENT_CAP: usize = 12;
 /// 失败样本上限。事件环只有 12 条，几轮周期摘要就能把失败明细挤掉；
 /// 面板要能回答「哪条线程、想绑哪、为什么被拒」，必须单独留一份
 const FAIL_CAP: usize = 12;
+/// 失败明细的保鲜期。面板要回答「现在有没有问题」：两小时前的一次
+/// EINVAL、线程早退了，还挂在首页「需注意」里只会让人以为一直在坏。
+/// 日志里仍保留全量，这里只管输出前过滤
+pub const FAIL_TTL: Duration = Duration::from_secs(600);
 /// 失败日志最小间隔，避免一个必然失败的线程每秒刷屏
 const FAIL_LOG_GAP: Duration = Duration::from_secs(5);
 /// 同一线程的同一 errno 单独节流。「线程在后台组、目标在大核」是持续状态，
@@ -610,6 +614,15 @@ pub fn note_failure(tid: i32, comm: &str, want: &CpuSet, errno: i32) {
 }
 
 impl Sink {
+    /// 保鲜期内的失败样本数。按线程+errno 去重（与 `note_fail` 同口径），
+    /// 因此它回答的是「现在有几条线程还在报错」，不是历史失败总量
+    fn fail_fresh(&self, now: Instant) -> usize {
+        self.fails
+            .iter()
+            .filter(|f| now.duration_since(f.at) < FAIL_TTL)
+            .count()
+    }
+
     /// 更新失败明细，返回该线程现存的组限制说明（仅 EINVAL 且能读到 cgroup 时非空）。
     ///
     /// 同一 (tid, errno) 只留一条并刷新时间：线程被系统组困住时每一轮都会失败，
@@ -2032,11 +2045,36 @@ fn push_event(s: &mut Sink, line: String) {
 /// `note_group_retarget` 还曾在同一作用域里二次 `sink()`，3.3.8 真卡过一次自锁。
 /// 收成一个调用后，「先写文件、后进环」这种写反的顺序也不可能再出现。
 ///
-/// 顺序固定「事件环 → stderr」：两者是不同的读者（面板 / 日志文件），
-/// 同一行内部先后不影响任何一方的可读性。
+/// 先写 stderr 再进事件环：`push_event` 吃 `String`，先 tag 能省掉一次
+/// clone。两者是不同的读者（日志文件 / 面板），同一行内部先后不影响
+/// 任何一方的可读性。
 fn emit_line(s: &mut Sink, tag_name: &str, line: String) {
-    push_event(s, line.clone());
     tag(tag_name, &line);
+    push_event(s, line);
+}
+
+/// 「无交集」该怪谁：只有自家组这一种情况是模块缺陷。
+///
+/// takeover 下把线程迁进自有组是常规动作，同一线程偶发一次无交集不代表
+/// 规则写错；此时再劝用户「切强制绑核」就是在指向一个已经开着的开关。
+fn unreachable_hint(own: bool, respect: bool) -> &'static str {
+    if own {
+        "属本模块自建组与目标不一致，改规则或切接管都无效——请附日志"
+    } else if respect {
+        "改规则为组内集合，或切「强制绑核」把线程搬进 AppOpt 组"
+    } else {
+        "接管已开启，本轮按目标迁组；同一线程连续 3 分钟出现才需排查规则或 @exempt"
+    }
+}
+
+/// 「组上限」这句解释属于哪种模式：respect 下按交集就地绑定，takeover 下
+/// 本轮已经按目标迁组，剩下的高频出现只说明系统在持续搬它。
+fn cap_mode_tail(respect: bool) -> &'static str {
+    if respect {
+        "respect 下按交集就地绑定、不再往自有组搬"
+    } else {
+        "takeover 下本轮已按目标迁组；同线程每分钟都出现，说明系统在持续搬它（配合「桶重设」看）"
+    }
 }
 
 /// 主循环低频调用：每 60 秒给一条「总账」，有异常才追加明细行。
@@ -2059,7 +2097,7 @@ fn emit_line(s: &mut Sink, tag_name: &str, line: String) {
 /// 总账第一项永远是「此刻受管多少、一致多少」，明细跟在后面。上一版把
 /// 「近 60 秒被改了 N 次」放在最前，被真机读成「一直没绑上」，这一条
 /// 在 2.5.4~2.5.7 反复出现过三次，不能再靠措辞补救，只能靠布局
-pub fn periodic_summary(current: &SchedSnapshot) {
+pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool) {
     crate::log::rotate();
     let now = Instant::now();
     let mut guard = sink();
@@ -2218,11 +2256,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 // 自家组无交集改规则/切接管都无效：说清是谁的问题，
                 // 否则用户会去开一个已经开着的开关（3.3.6 真机 204 条都这么写）
                 let own = cpuset.starts_with(&crate::cpuset::base_cpuset());
-                let how = if own {
-                    "属本模块自建组与目标不一致，改规则或切接管都无效——请附日志"
-                } else {
-                    "改规则为组内集合，或切「强制绑核」把线程搬进 AppOpt 组"
-                };
+                let how = unreachable_hint(own, sysgroup_respect);
                 format!(
                     "{} 个线程的目标集合与所在组无交集（累计 {}），如 {}({}) 期望 {} 位置 {}；{}",
                     unreach, s.stats.unreachable, comm, tid, expect, cpuset, how
@@ -2378,7 +2412,7 @@ pub fn periodic_summary(current: &SchedSnapshot) {
             "周期",
             &format!(
                 "组上限 {caps} 次（同一线程每轮各计一次）：{list}；规则集合超出该组\
-                 可用集合，respect 下按交集就地绑定、不再往自有组搬——{}，不是绑定失败",
+                 可用集合，{mode_tail}——{}，不是绑定失败",
                 if all_own {
                     "组是本模块自建的，上限来自模块自己而不是系统——这是缺陷，请附日志"
                 } else if all_bg {
@@ -2386,7 +2420,8 @@ pub fn periodic_summary(current: &SchedSnapshot) {
                 } else {
                     "系统把该组收窄了（省电/热管理），线程下一轮按新集合规划"
                 },
-                list = segs.join("、")
+                list = segs.join("、"),
+                mode_tail = cap_mode_tail(sysgroup_respect)
             ),
         );
         // 谁被搬得最勤，直接给名字：用户看到「被改 167 次」时想知道的正是这个
@@ -2839,37 +2874,47 @@ pub struct Snapshot {
     /// 这里读的是另存的一份，Web 随时能回答「缓存里到底有多少受管线程」
     pub(crate) tally: Option<SyncTally>,
     /// 最近的绑核失败明细，最新的在前。计数只说明「错了几次」，
-    /// 判断「为什么错」要靠它
+    /// 判断「为什么错」要靠它。只含 `FAIL_TTL` 以内的样本
     pub fails: Vec<FailView>,
+    /// 保鲜期内的失败样本数（按线程+errno 去重）。累计值只增不减，
+    /// 首页的「需注意」要用这个才会在问题消失后自己退场
+    pub failed_fresh: usize,
 }
 
 pub fn snapshot() -> Snapshot {
     let mut guard = sink();
     let now = Instant::now();
-    let (aff, events, fails) = match guard.as_mut() {
-        Some(s) => (
-            s.stats.clone(),
-            s.events.iter().cloned().collect(),
-            s.fails
-                .iter()
-                .rev()
-                .map(|f| FailView {
-                    tid: f.tid,
-                    comm: f.comm.clone(),
-                    want: f.want.clone(),
-                    errno: f.errno,
-                    note: f.note.clone(),
-                    age: now.duration_since(f.at).as_secs(),
-                })
-                .collect(),
-        ),
-        None => (AffinityStats::default(), Vec::new(), Vec::new()),
+    let (aff, events, fails, failed_fresh) = match guard.as_mut() {
+        Some(s) => {
+            let fresh = s.fail_fresh(now);
+            (
+                s.stats.clone(),
+                s.events.iter().cloned().collect(),
+                s.fails
+                    .iter()
+                    .rev()
+                    // 保鲜期外的样本不再进面板；唯一清退点就是这里
+                    .filter(|f| now.duration_since(f.at) < FAIL_TTL)
+                    .map(|f| FailView {
+                        tid: f.tid,
+                        comm: f.comm.clone(),
+                        want: f.want.clone(),
+                        errno: f.errno,
+                        note: f.note.clone(),
+                        age: now.duration_since(f.at).as_secs(),
+                    })
+                    .collect(),
+                fresh,
+            )
+        }
+        None => (AffinityStats::default(), Vec::new(), Vec::new(), 0),
     };
     Snapshot {
         aff,
         tally: managed_now(),
         events,
         fails,
+        failed_fresh,
         threads: lock_ignore_poison(&THREADS).clone(),
         jank: lock_ignore_poison(&JANK).clone(),
         pressure: cpu_pressure(),
@@ -3021,6 +3066,63 @@ mod tests {
         assert_eq!(after.failed - before.failed, 2);
         assert_eq!(after.einval - before.einval, 1);
         assert_eq!(after.eperm - before.eperm, 1);
+    }
+
+    /// 「无交集」的归因必须跟当前模式走：takeover 下劝用户「切强制绑核」
+    /// 等于让他去开一个已经开着的开关（3.3.6 真机日志里两句自相矛盾）
+    #[test]
+    fn skip_hint_follows_respect() {
+        assert!(unreachable_hint(true, true).contains("属本模块自建组"));
+        assert!(unreachable_hint(true, false).contains("属本模块自建组"));
+        assert!(unreachable_hint(false, true).contains("切「强制绑核」"));
+        assert!(unreachable_hint(false, false).contains("接管已开启"));
+        assert!(unreachable_hint(false, false).contains("迁组"));
+    }
+
+    /// 「组上限」的后缀同理：respect 与 takeover 是两套事实，不能写死一套
+    #[test]
+    fn cap_mode_tail_follows_respect() {
+        assert!(cap_mode_tail(true).contains("respect"));
+        assert!(cap_mode_tail(false).contains("takeover"));
+        assert!(cap_mode_tail(false).contains("迁组"));
+    }
+
+    /// 面板只该显示近 10 分钟内的失败：旧明细会让首页永远挂一条「绑核异常」。
+    /// 清退点必须在输出前（`snapshot()`），否则没有新失败时旧明细永远不走
+    #[test]
+    fn stale_fail_samples_are_hidden_but_counted() {
+        let _g = FAIL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut guard = sink();
+            let s = guard.as_mut().expect("sink 已初始化");
+            s.fails.retain(|f| f.tid != 999_997);
+            s.fails.push_back(FailSample {
+                tid: 999_997,
+                comm: "OldThread".to_string(),
+                want: "4-6".to_string(),
+                errno: libc::EINVAL,
+                note: String::new(),
+                at: Instant::now() - Duration::from_secs(1200),
+            });
+        }
+        let before = snapshot();
+        assert!(
+            before.fails.iter().all(|f| f.tid != 999_997),
+            "过期明细不能出现在面板快照里"
+        );
+        // 别的用例也会留下新鲜样本：只断言口径一致（展示数 = 新鲜数）
+        assert_eq!(
+            before.failed_fresh,
+            before.fails.len(),
+            "failed_fresh 必须等于面板展示的条数"
+        );
+        // 累计计数不受影响：日志里仍有它，面板只回答「现在有没有问题」
+        note_failure(999_997, "OldThread", &set_of(&[4, 5, 6]), libc::ENOSYS);
+        {
+            let mut guard = sink();
+            let s = guard.as_mut().expect("sink 已初始化");
+            assert!(s.fail_fresh(Instant::now()) >= 1, "刚发生的失败必须算新鲜的");
+        }
     }
 
     #[test]

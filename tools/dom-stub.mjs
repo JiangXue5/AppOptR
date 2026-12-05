@@ -51,6 +51,16 @@ function el() {
     closest() {
       return null;
     },
+    /* 视图里会用 `parentNode.title` / `parentNode.removeAttribute` 这类写法
+       （概览的落位率给数字挂 title）。浏览器里一定有，替身里给个够用的 */
+    parentNode: {
+      title: "",
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      setAttribute() {},
+      getAttribute() { return null; },
+      removeAttribute() {},
+      appendChild() {},
+    },
     contains() {
       return false;
     },
@@ -89,6 +99,13 @@ export function loadBundle(js, title) {
     documentElement: el(),
   };
   const store = new Map();
+  /* 同一个 id 必须拿到同一个节点：mount() 靠元素上的 __sig 判断「内容没变
+     就不碰 DOM」，每次返回新替身会让这层缓存失效，也让测试无法读回渲染结果 */
+  const byId = new Map();
+  doc.getElementById = (id) => {
+    if (!byId.has(id)) byId.set(id, el());
+    return byId.get(id);
+  };
   const ctx = {
     document: doc,
     location: { port: "8889", href: "http://127.0.0.1:8889/", origin: "http://127.0.0.1:8889" },
