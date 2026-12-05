@@ -1,5 +1,13 @@
 # AppOptR 变更记录
 
+## 3.4.0-beta2（2026-12-05）
+
+**修复诊断页白屏（3.3.13 拆分漏搬 `agoTxt` / `fmtAgo`）；加顶层声明基线**
+
+- **修复诊断页白屏**：3.3.13 把 `web/index.html` 拆成 `web/src` 五层时，按注释块整块搬运，`agoTxt` / `fmtAgo` 这两个函数从包里整个消失——文件里 293 个声明只少了这 2 个，构建、`node --check`、DOM 替身冒烟都不报错（它们不执行诊断页）。现象是诊断页只要有失败明细就抛 `ReferenceError: agoTxt is not defined`，`renderDiag()` 中途退出，整页白屏；`fmtAgo` 还是离线概览「数据 N 秒前」的每秒 tick（`ui/controls.js`），该文案也不再更新。两函数已按拆分前的 `9ea830c` 原样恢复，位置是 `web/src/model/text.js` 的 util 块
+- **加顶层声明基线**：`tools/check_web.mjs` 新增第七节，按每文件顶层缩进抽出声明的名字集合，与 `tools/web-decls.txt`（138 个唯一名）比对：基线里有、源码里没有 → 构建失败；源码里有、基线没有 → 提示补基线。这类整块漏搬用一条差集命令本来就能发现，现在把它固化成构建期检查
+- **证据**：同一份 `affinity.fails` 非空的 fixture，旧包 `renderDiag()` 抛 `agoTxt is not defined`，新包正常渲染；`test_web` 141 项、`test_model` 20 项、`check_web` 22 片段全过
+
 ## 3.4.0-beta1（2026-12-04）
 
 **Web 后端与诊断 JSON 变薄；接管账本开始双写对账**
