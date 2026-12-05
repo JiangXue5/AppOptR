@@ -215,6 +215,15 @@ pub(crate) fn tally_line(
     // 账本条数紧跟在受管数后面：两个数应当接近，差出来的部分就是
     // 「绑上了但没记账」——退出时不会还原的正是这些线程
     let head = match ledger {
+        // 差出来的部分不是「丢了」：多半是本轮刚登记、账还没落，或被组限制
+        // 拦下没记账。不标出来，读者会以为两套账开始漂移
+        Some(n) if n != t.total => {
+            let diff = (n as i64) - (t.total as i64);
+            format!(
+                "受管 {}（账本 {}，差 {:+} = 待落账/被拦）",
+                t.total, n, diff
+            )
+        }
         Some(n) => format!("受管 {}（账本 {}）", t.total, n),
         None => format!("受管 {}", t.total),
     };
@@ -473,6 +482,22 @@ mod tests {
         assert_eq!(delta_desc("4-6", "4-7"), "（多 7）");
         assert_eq!(delta_desc("4-7", "4-7"), "");
         assert_eq!(delta_desc("7", "4-7"), "（多 4-6）");
+    }
+
+    /// 受管与账本不一致时必须标出差额与原因，否则读者会当成账目漂移
+    #[test]
+    fn tally_line_flags_ledger_difference() {
+        let t = SyncTally {
+            total: 12,
+            ..Default::default()
+        };
+        let line = tally_line(t, Some(11), 0, None, 0);
+        assert!(
+            line.contains("受管 12（账本 11，差 -1 = 待落账/被拦）"),
+            "差额没标出来：{line}"
+        );
+        let same = tally_line(t, Some(12), 0, None, 0);
+        assert!(!same.contains("差"), "相等时不该有差额说明：{same}");
     }
 
     #[test]

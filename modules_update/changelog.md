@@ -1,9 +1,11 @@
-### v3.4.0-beta5更新日志
-**日志复核后的四项修正：三处「跨时刻拼句子」，一处概率落到不可达层**
+### v3.4.0-beta6更新日志
 
-- **N11 裁剪解释用采样时的组集合求交**（`AppOpt/src/diag.rs`）：`clip_reason` 改吃整个 `Drift`，`group_clip_reason(d, want)` 不再打印时重读 `group_evidence()`，而是用 `d.cpus`/`d.eff` 求 `want ∩ gset`；回读与交集不一致时补「回读 X 与采样时的组集合 Y 不一致：组在采样之后被改过」。`Drift` 新增 `exported: bool`，保留「effective 未导出，按父链推算」这层弱证据标注。真机原文（`+3042.4s`）：「期望 0-6 实际 0-5，/background(cpus=0-3)，取交只能是 0-5」——`0-6 ∩ 0-3 = 0-3`，且 0-5 不在组集合里，句子自相矛盾
-- **N12 组上限的次数配「计数时」的可用集合**：`CapVerdict::Cap` 改为携带 `{ path, eff }`，`classify_cap` 从同一份 `GroupSnap` 填 eff，`count_cap` 把 `(次数, Option<eff>)` 一起存进 `cap_groups`；打印用存下的值，仅在与现值不同时并列。真机原文（`+6070.9s`）「/foreground 342 次（该组可用 0-7）」与更早窗口的「可用 0-5」矛盾，根因是打印时现读
-- **N13 前哨：周期行加「轮次 N」**：`ProcCache::round()` 暴露周期同步轮次，`main.rs` 周期摘要处传入，`periodic_summary` 在「组归属回读」后追加。回读 1,473,960 次 / 101 个窗口的日志看不出是「桶事件把轮次从 30/分拉到 90/分」还是「同一轮重复读」，下一份真机日志据此定性，再决定 memo 还是分桶
-- **N14 λmod 不给 `rho=0` 的层分配概率**：`thread_w` 现在只让可达层进入 softmax 归一分母，不可达层概率置 0（最优层也只在可达层里选）；全不可达时退回均匀，避免除零。真机 `+2013.3s`「分配 16/56/28% → 容量 57/43/0% ｜ 误差 71.7%」：hp 层不可达却拿到 28%，`rel_err` 又按 `rho>0` 过滤，误差被结构性地钉在 ~72%
-- **测试**：新增 4 条用例（`clip_reason_prints_intersection_not_readback`、`cap_line_pairs_count_with_count_time_value`、`unreachable_tier_gets_no_probability`、`all_unreachable_falls_back_to_uniform`），`cargo test --release` = 506 passed / 2 failed / 2 ignored（失败仍是 `load::tests::util_tracks_real_activity`、`pmu_allocator::tests::self_measured_reads_proc_stat` 两条 proot 限制）
-- **未做**：N15 事件队列调大（可选，Q_CAP 2048→8192）、N5/N7 两条 P3 展示细节、整仓 fmt 与 clippy（§7「不做」）
+**批 3.6 归因：把「谁改的、多久之前」写进日志，先取证再改行为**
+
+- **桶事件带旧值→新值**：`事件 系统桶 cpus 被改` 现在写「foreground 0-5→0-7」而不只是桶名；旧值取自去抖 memo，事件到达时文件已被改写，重读只会把新值当旧值
+- **桶事件带「距我方上次写线程掩码 Nms」**：桶在 200ms 内跟着我们变，才像是我方的写把它顶回去；隔了几十秒就是厂商性能档在抖。这个数决定下一步是改写入策略还是只跟随
+- **残留窄掩码归因**：`裁剪` 走「不是组裁的」分支时补一句「我方上次写它 0-3（42 秒前）」，或「我方 10 分钟内没写过它，更像外部组件写的」，不再让用户去猜子集是谁写的
+- **周期总账带「回读/轮」与「写后回读 %」**：回读 147 万的那份日志分不清「每轮多读」还是「写后重复读」，两个数一减就看出来；写后回读占比就是下一版能省掉的那部分
+- **受管与账本差额标出来**：`受管 1108（账本 1109，差 +1 = 待落账/被拦）`，省得把口径差当成账目漂移
+
+测试 510 passed / 2 failed / 2 ignored（新增 4 条用例；失败仍是 `load::tests::util_tracks_real_activity` 与 `pmu_allocator::tests::self_measured_reads_proc_stat` 两条 proot 环境限制）。

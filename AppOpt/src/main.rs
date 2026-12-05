@@ -767,9 +767,20 @@ fn main() {
         if dirty != 0 {
             let names = cgwatch::names(dirty);
             let mut area = crate::cpuset::CpuSet::new();
+            let mut detail: Vec<String> = Vec::new();
             for b in &names {
-                area.or(&crate::cpuset::note_bucket_cpus_changed(&format!("/{b}")));
+                let ch = crate::cpuset::note_bucket_cpus_changed(&format!("/{b}"));
+                if let Some(d) = ch.describe() {
+                    detail.push(d);
+                }
+                area.or(&ch.area);
             }
+            // 「距我方上次写线程掩码」是归因的核心：桶在 200ms 内跟着我们变，
+            // 才像是我们的写把它顶回去；隔了几十秒就是厂商性能档在抖
+            let since = match crate::cpuset::since_last_mask_write_ms() {
+                Some(ms) => format!("距我方上次写线程掩码 {}ms", ms),
+                None => "本次启动还没写过线程掩码".to_string(),
+            };
             let span = area.to_range_string();
             // 只有真变了才叫醒：原值重写不该让 1490 条线程白跑一遍
             if !span.is_empty() {
@@ -782,16 +793,18 @@ fn main() {
                 crate::diag::tag(
                     "事件",
                     &format!(
-                        "系统桶 cpus 被写入但值未变：{}；未作废生效集合与退避（避免把 30 秒阶梯清成 0）",
-                        names.join(" ")
+                        "系统桶 cpus 被写入但值未变：{}；{}；未作废生效集合与退避（避免把 30 秒阶梯清成 0）",
+                        names.join(" "),
+                        since
                     ),
                 );
             } else {
                 crate::diag::tag(
                     "事件",
                     &format!(
-                        "系统桶 cpus 被改：{}；已按桶作废生效集合与退避（涉及 {}）",
-                        names.join(" "),
+                        "系统桶 cpus 被改：{}；{}；已按桶作废生效集合与退避（涉及 {}）",
+                        if detail.is_empty() { names.join(" ") } else { detail.join("，") },
+                        since,
                         span
                     ),
                 );

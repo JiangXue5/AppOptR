@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::io::Write as _;
 
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -612,24 +612,104 @@ fn key_under(k: &str, r: &str, pre: &str) -> bool {
     kk == r || kk.contains(pre)
 }
 
+/// 最近一次**我方**写线程掩码的时刻与值，按 tid 留最近 512 条。
+///
+/// 两个用途都在归因：系统桶 `cpus` 被改时「距我方上次写多少毫秒」，能区分
+/// 「我们的写把桶顶回去」与「厂商性能档在抖」；日志里「期望 0-6 实际 0-3」
+/// 这类残留窄掩码，要能回答「0-3 是不是我方上一轮自己写的」。
+/// 不放进 Sink：写路径可能持着日志锁，这里用独立互斥量，避免锁序问题。
+/// 最近一次写的时刻（`START` 起算的毫秒 +1；0 表示还没写过）。用原子量
+/// 而不是加锁：回读热路径每轮都要问一次，147 万次里再抢一次锁不值得
+static LAST_WRITE_MS: AtomicU64 = AtomicU64::new(0);
+static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static MASK_WRITES: Mutex<VecDeque<(i32, String, Instant)>> = Mutex::new(VecDeque::new());
+const MASK_WRITE_MEMO: usize = 512;
+
+/// 记一次成功的掩码写入。`set_affinity` 成功即调，覆盖快路径、重绑、
+/// EINVAL 后改窄重写三条路径
+fn remember_mask_write(tid: i32, cpus: &CpuSet) {
+    let now = Instant::now();
+    let ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    LAST_WRITE_MS.store(ms + 1, Ordering::Relaxed);
+    let mut g = MASK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = g.iter().position(|(t, _, _)| *t == tid) {
+        g.remove(pos);
+    }
+    g.push_back((tid, cpus.to_range_string(), now));
+    while g.len() > MASK_WRITE_MEMO {
+        g.pop_front();
+    }
+}
+
+/// 距我方最近一次写线程掩码多少毫秒；`None` = 本次启动还没写过
+pub fn since_last_mask_write_ms() -> Option<u64> {
+    let v = LAST_WRITE_MS.load(Ordering::Relaxed);
+    if v == 0 {
+        return None;
+    }
+    let now = START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1;
+    Some(now.saturating_sub(v))
+}
+
+/// 我方最近一次给这个线程写了什么、多少秒前。找不到就是没写过
+pub fn last_mask_write_of(tid: i32) -> Option<(String, u64)> {
+    let g = MASK_WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter()
+        .rev()
+        .find(|(t, _, _)| *t == tid)
+        .map(|(_, c, at)| (c.clone(), at.elapsed().as_secs()))
+}
+
+/// 一个桶 `cpus` 变更的完整现场。旧值取自去抖 memo（上一次见到的值），
+/// 不重读 cgroupfs：事件到达时文件早已被改写，重读只会把新值当旧值
+pub struct BucketChange {
+    pub name: String,
+    pub changed: bool,
+    pub old: Option<String>,
+    pub new: String,
+    pub area: CpuSet,
+}
+
+impl BucketChange {
+    /// 给日志用的一行「foreground 0-5→0-7」。原值重写返回 `None`：
+    /// 调用方另有「被写入但值未变」的文案，不该混在一起
+    pub fn describe(&self) -> Option<String> {
+        if !self.changed {
+            return None;
+        }
+        let old = self.old.as_deref().filter(|s| !s.is_empty()).unwrap_or("-");
+        let new = if self.new.is_empty() { "-" } else { self.new.as_str() };
+        Some(format!("{} {}→{}", self.name, old, new))
+    }
+}
+
 /// 系统桶的 `cpus` 被外部改过：作废该桶子树的缓存、让受影响的退避失效，
-/// 返回受影响的核集合（新旧并集）。
+/// 带回旧值/新值与受影响的核集合（新旧并集）。
 ///
 /// 把三步收在一处，是因为漏掉任何一步都会回到旧行为：只作废不作废退避，
 /// 线程仍要在 30 秒后才重试；只作废退避不重读，这一轮又按旧集合判成裁剪。
-pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
+pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
     // 先比值再动作：厂商/性能模式切换经常把同一组 `cpus` 原值重写一遍，
     // inotify 照样报 IN_MODIFY。真机 11 分钟里 19 次「桶 cpus 被改」全是
     // 0-7 → 0-7，每次都在清退避，30 秒阶梯从来没跑完过
     static MEMO: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> =
         std::sync::Mutex::new(None);
     let cur = group_cpus(bucket).unwrap_or_default();
-    let changed = {
+    let (changed, old) = {
         let mut g = MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        cpus_memo_changed(g.get_or_insert_with(HashMap::new), bucket, &cur)
+        let m = g.get_or_insert_with(HashMap::new);
+        let prev = m.get(bucket).cloned();
+        (cpus_memo_changed(m, bucket, &cur), prev)
     };
+    let name = bucket.trim_matches('/').to_string();
     if !changed {
-        return CpuSet::new();
+        return BucketChange {
+            name,
+            changed: false,
+            old,
+            new: cur,
+            area: CpuSet::new(),
+        };
     }
     // 组的 cpus 真的变了：这一轮已冻结的组现场立刻不成立。不清快照，
     // 桶改后的 5 秒（MAX_AGE）内判定/规划/重绑都会按旧值说话
@@ -644,7 +724,13 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> CpuSet {
     // 只清「当前就在这个桶里」的退避：19 次事件涉及 4 个桶，按并集全清
     // 等于每次把 30/120/300 的阶梯抹平
     crate::apply_affinity::reset_stuck_in(bucket, &area);
-    area
+    BucketChange {
+        name,
+        changed: true,
+        old,
+        new: cur,
+        area,
+    }
 }
 
 /// `cpus` 事件去抖的纯计算部分：值没变（且读到了）就算没变。
@@ -842,6 +928,7 @@ impl CpuSet {
         if ret == -1 {
             Err(io::Error::last_os_error())
         } else {
+            remember_mask_write(tid, self);
             Ok(())
         }
     }
@@ -2403,6 +2490,44 @@ mod tests {
         assert!(request_base_cpuset("AppOpt-Next").is_ok());
         assert_eq!(take_pending_base().as_deref(), Some("AppOpt-Next"));
         assert!(take_pending_base().is_none(), "取走后清空");
+    }
+
+    /// 我方写过的掩码要能按 tid 查回来：残留窄掩码的归因全靠这条
+    #[test]
+    fn mask_write_memo_remembers_last_value() {
+        let a = parse_cpu_ranges("0-3", None);
+        remember_mask_write(910_001, &a);
+        let (got, _) = last_mask_write_of(910_001).expect("刚写过就该查得到");
+        assert_eq!(got, "0-3");
+        // 同一个 tid 再写一次：只留最新值，不重复占位
+        let b = parse_cpu_ranges("4-6", None);
+        remember_mask_write(910_001, &b);
+        assert_eq!(last_mask_write_of(910_001).unwrap().0, "4-6");
+        assert!(since_last_mask_write_ms().is_some(), "写过之后必须有时间戳");
+    }
+
+    /// 没写过的线程不能凭空给出「我方写过」
+    #[test]
+    fn mask_write_memo_absent_for_unknown_tid() {
+        assert!(last_mask_write_of(910_777).is_none());
+    }
+
+    /// 桶变更行必须带旧值→新值；原值重写不给这一行
+    #[test]
+    fn bucket_change_describe_names_old_and_new() {
+        let ch = BucketChange {
+            name: "foreground".into(),
+            changed: true,
+            old: Some("0-5".into()),
+            new: "0-7".into(),
+            area: parse_cpu_ranges("0-7", None),
+        };
+        assert_eq!(ch.describe().as_deref(), Some("foreground 0-5→0-7"));
+        let same = BucketChange {
+            changed: false,
+            ..ch
+        };
+        assert!(same.describe().is_none());
     }
 
     /// 桶 `cpus` 被原值重写：inotify 报事件但值没变，不能清退避。

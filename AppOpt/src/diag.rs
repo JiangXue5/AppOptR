@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1471,13 +1471,22 @@ fn group_clip_reason(d: &Drift, want: &CpuSet) -> String {
                 actual,
                 hit.to_range_string()
             ),
-            None => format!(
-                "期望 {} 实际 {}（校验时读回）；{} 里的核都在线，{}({}，{}) 也包含它们，\
-                 所以不是组裁的。最常见的是上一轮在更窄的组里写过、掩码留成了子集\
-                 （残留窄掩码）——本进程会按目标写宽（自动，不用改规则）；若同一线程反复出现，再按「改写」\
-                 查外部写入方（厂商 boost/HAL）",
-                expect, actual, expect, gpath, cpus_note, eff_note
-            ),
+            None => {
+                // 归因：这个子集是我方上一轮写的，还是外部组件写的
+                let mine = match crate::cpuset::last_mask_write_of(d.tid) {
+                    Some((cpus, sec)) if sec <= 600 => {
+                        format!("；我方上次写它 {}（{} 秒前）", cpus, sec)
+                    }
+                    _ => "；我方 10 分钟内没写过它，更像外部组件写的".to_string(),
+                };
+                format!(
+                    "期望 {} 实际 {}（校验时读回）；{} 里的核都在线，{}({}，{}) 也包含它们，\
+                     所以不是组裁的。最常见的是上一轮在更窄的组里写过、掩码留成了子集\
+                     （残留窄掩码）——本进程会按目标写宽（自动，不用改规则）{}{}",
+                    expect, actual, expect, gpath, cpus_note, eff_note, mine,
+                    "；若同一线程反复出现，再按「改写」查外部写入方（厂商 boost/HAL）"
+                )
+            }
         }
     }
 }
@@ -1788,10 +1797,29 @@ pub fn note_group_clip(group: SysGroup, want: &CpuSet, got: &CpuSet, eff: &str) 
 
 /// 绑核主路径读了一次 `/proc/<tid>/cgroup`。只累加，不打印：
 /// 这个数字唯一的用途是周期总账里的「组归属回读」
+/// 本窗口的组归属回读次数，以及其中「距我方上次写掩码 500ms 内」的次数。
+///
+/// 分子分母都按窗口清零：147 万次回读的那份日志分不清「每轮多读」与
+/// 「写后回读浪费」，这两个数一减就看出来了（N13 前哨）
+static READS_WINDOW: AtomicU64 = AtomicU64::new(0);
+static READS_AFTER_WRITE: AtomicU64 = AtomicU64::new(0);
+
 pub fn note_group_read() {
+    READS_WINDOW.fetch_add(1, Ordering::Relaxed);
+    if crate::cpuset::since_last_mask_write_ms().is_some_and(|ms| ms < 500) {
+        READS_AFTER_WRITE.fetch_add(1, Ordering::Relaxed);
+    }
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     s.counters.group_read += 1;
+}
+
+/// 取走本窗口的回读计数与「写后回读」计数
+pub fn take_read_window() -> (u64, u64) {
+    (
+        READS_WINDOW.swap(0, Ordering::Relaxed),
+        READS_AFTER_WRITE.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// 一条线程按哪条规则绑上的：档位、命中的原 pattern、是否发生同档并集、最终集合。
@@ -2158,6 +2186,7 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool, round: 
     let mut guard = sink();
     let Some(s) = guard.as_mut() else { return };
     trim_seen(s, now);
+    let (reads_window, reads_after_write) = take_read_window();
     let fails = std::mem::take(&mut s.counters.fail);
     let rewrites = std::mem::take(&mut s.counters.rewrite);
     let cpuset = std::mem::take(&mut s.counters.cpuset);
@@ -2361,6 +2390,21 @@ pub fn periodic_summary(current: &SchedSnapshot, sysgroup_respect: bool, round: 
             // 每轮读了一万多遍，还是轮次被桶事件拉高了几倍（N13 前哨）
             if round > 0 {
                 line.push_str(&format!(" ｜ 轮次 {}", round));
+                if group_read > 0 {
+                    // 每轮回读多少：20–90 是稳态，上百说明桶事件把轮次拉高，
+                    // 或同一轮里同一条线程被读了很多遍
+                    line.push_str(&format!(
+                        " ｜ 回读/轮 {:.1}",
+                        group_read as f64 / round as f64
+                    ));
+                }
+            }
+            if reads_window >= 20 {
+                // 写后回读占比：这些读几乎必然与刚写的那次重复，是能省的部分
+                line.push_str(&format!(
+                    " ｜ 写后回读 {:.0}%",
+                    reads_after_write as f64 * 100.0 / reads_window as f64
+                ));
             }
             s.empty_repeat = 0;
             s.last_empty = None;
