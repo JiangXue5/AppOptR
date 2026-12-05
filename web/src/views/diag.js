@@ -71,17 +71,30 @@
         );
         g += grp(
           "校验与重绑",
-          "写前不一致=写入之前读到的掩码是目标的子集（多数随后就写宽了，不等于没绑上）；已写宽=其中已按目标补回的次数（不会超过写前不一致）；重置=被整体写回更宽的集合；桶重设=系统改桶后把组内线程设成新集合（下一轮写回即恢复）；改簇=被挪到另一簇；被裁剪=写入后回读仍不一致、而且不是所在组的上限；按组重绑=按线程当前所在组重算并写成功（目标在规划后过期）。",
+          "写前不一致=写入之前读到的掩码是目标的子集（多数随后就写宽了，不等于没绑上）；已写宽=其中已按目标补回的次数（不会超过写前不一致）；重置=被整体写回更宽的集合；桶重设=系统改桶后把组内线程设成新集合（下一轮写回即恢复）；改簇=被挪到另一簇；被裁剪=写入后回读仍窄，分三态：组上限裁窄（读回正好是组能给的全部）、其它写入方裁窄、组集合读不到；按组重绑=按线程当前所在组重算并写成功（目标在规划后过期）。",
           statHTML("写前不一致", a.clip) +
             statHTML("已写宽", a.widen_heal) + statHTML("改写宽", a.widen_residual) +
             statHTML("重置", a.reset) +
             statHTML("桶重设", a.bucket_reset) +
             statHTML("改簇", a.shifted) +
             statHTML("被裁剪", a.ineffective, "w") +
+            statHTML("组上限裁窄", a.clip_group) +
+            statHTML("其它写入方", a.clip_other) +
+            statHTML("组未知", a.clip_unknown, "w") +
             statHTML("暂停重绑", a.stuck, "w") +
             statHTML("跳过重绑", a.stuck_skip) +
             statHTML("按组重绑", a.retarget),
         ) +
+          (a.clip_view
+            ? '<div class="fitem"><div class="fmain">最近被裁剪：期望 ' +
+              esc(a.clip_view.expect) + " 实际 " + esc(a.clip_view.actual) +
+              " cpuset=" + esc(a.clip_view.cpuset) + "</div><div class=\"fnote\">判定时组 cpus=" +
+              esc(a.clip_view.cpus || "读不到") + " effective=" + esc(a.clip_view.eff || "读不到") +
+              (a.clip_view.changed
+                ? "；现在 cpus=" + esc(a.clip_view.now_cpus || "读不到") + " effective=" + esc(a.clip_view.now_eff || "读不到") + "（组在判定后变过）"
+                : "；现在与判定时一致") +
+              "。日志里只印判定时读数，跨时刻对比看这里。</div></div>"
+            : "") +
           grp(
             "外部写入",
             "boost=先加核、1.5 秒内又复位成组 cpus（SchedBoost 指纹）；外部加核=组不限制却被加了核；挪核=回读与目标互不包含。它们只做归因，不改变绑定行为。",

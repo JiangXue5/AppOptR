@@ -1339,6 +1339,25 @@ fn diag_affinity(d: &diag::Snapshot) -> Value {
             "clip_other": d.aff.clip_other,
             "clip_unknown": d.aff.clip_unknown,
             "ineffective_race": d.aff.ineffective_race,
+            // 判定时 vs 现在：日志只回放判定时（零采样），跨时刻对比放这里，
+            // 由面板请求时读一次组
+            "clip_view": match &d.clip_view {
+                Some(c) => {
+                    let (now_cpus, now_eff, _) = crate::cpuset::group_evidence(&c.cpuset);
+                    json!({
+                        "expect": c.expect,
+                        "actual": c.actual,
+                        "cpuset": c.cpuset,
+                        "cpus": c.cpus,
+                        "eff": c.eff,
+                        "tick": c.tick,
+                        "now_cpus": now_cpus,
+                        "now_eff": now_eff,
+                        "changed": now_cpus != c.cpus || now_eff != c.eff,
+                    })
+                }
+                None => json!(null),
+            },
             "boost": d.aff.boost,
             "boost_suspect": d.aff.boost_suspect,
             "external_widen": d.aff.external_widen,

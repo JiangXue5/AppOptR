@@ -2645,6 +2645,20 @@ pub fn periodic_summary(
             ),
         );
     }
+    // 三态必须覆盖全部「被裁剪」：和不等就是记账漏了一条，宁可自己喊出来
+    if ineff_n > 0 && clip_group + clip_other + clip_unknown != ineff_n {
+        tag(
+            "裁剪",
+            &format!(
+                "内部计数不一致：三态和 {} ≠ 总数 {}（组上限 {} / 其它 {} / 读不到 {}）",
+                clip_group + clip_other + clip_unknown,
+                ineff_n,
+                clip_group,
+                clip_other,
+                clip_unknown
+            ),
+        );
+    }
     if ineff_n > 0 {
         // 退避只在真的落了 STUCK 时才有：`stuck` 为 0 却写「按 30/120/300 秒
         // 退避」，读者会以为线程被搁置半分钟，实际下一轮就重算
@@ -2668,15 +2682,7 @@ pub fn periodic_summary(
             //
             // 读数回放判定那一刻存下的值，不二次读组；只有「现在」与「当时」
             // 不同才追加一句，把两次观测分开写
-            let (now_cpus, now_eff, _) = crate::cpuset::group_evidence(&d.cpuset);
-            tag(
-                "裁剪",
-                &crate::diag_fmt::drift_line(
-                    &d,
-                    now_cpus.as_deref(),
-                    now_eff.as_deref(),
-                ),
-            );
+            tag("裁剪", &crate::diag_fmt::drift_line(&d));
         }
     }
     if unknown_n > 0 {
@@ -3076,7 +3082,18 @@ pub fn cpu_pressure() -> Option<f64> {
     avg.parse().ok()
 }
 
-#[derive(Clone, Default)]
+/// 面板用的「被裁剪」样本：只装判定那一刻的值。「现在是多少」由
+/// `/api/diag` 在请求时读一次——日志渲染不读组，面板按需读（N18/3.7c）
+#[derive(Clone)]
+pub struct ClipView {
+    pub expect: String,
+    pub actual: String,
+    pub cpuset: String,
+    pub cpus: Option<String>,
+    pub eff: Option<String>,
+    pub tick: u64,
+}
+
 pub struct Snapshot {
     pub aff: AffinityStats,
     pub events: Vec<String>,
@@ -3092,12 +3109,14 @@ pub struct Snapshot {
     /// 保鲜期内的失败样本数（按线程+errno 去重）。累计值只增不减，
     /// 首页的「需注意」要用这个才会在问题消失后自己退场
     pub failed_fresh: usize,
+    /// 最近一条「被裁剪」样本（判定时读数），面板据此并列「判定时 / 现在」
+    pub clip_view: Option<ClipView>,
 }
 
 pub fn snapshot() -> Snapshot {
     let mut guard = sink();
     let now = Instant::now();
-    let (aff, events, fails, failed_fresh) = match guard.as_mut() {
+    let (aff, events, fails, failed_fresh, clip_view) = match guard.as_mut() {
         Some(s) => {
             let fresh = s.fail_fresh(now);
             (
@@ -3118,9 +3137,17 @@ pub fn snapshot() -> Snapshot {
                     })
                     .collect(),
                 fresh,
+                s.samples.ineffective.first().map(|d| ClipView {
+                    expect: d.expect.clone(),
+                    actual: d.actual.clone(),
+                    cpuset: d.cpuset.clone(),
+                    cpus: d.cpus.clone(),
+                    eff: d.eff.clone(),
+                    tick: d.tick,
+                }),
             )
         }
-        None => (AffinityStats::default(), Vec::new(), Vec::new(), 0),
+        None => (AffinityStats::default(), Vec::new(), Vec::new(), 0, None),
     };
     Snapshot {
         aff,
@@ -3128,6 +3155,7 @@ pub fn snapshot() -> Snapshot {
         events,
         fails,
         failed_fresh,
+        clip_view,
         threads: lock_ignore_poison(&THREADS).clone(),
         jank: lock_ignore_poison(&JANK).clone(),
         pressure: cpu_pressure(),

@@ -135,7 +135,7 @@ pub(crate) fn sample_tag(d: &Drift) -> String {
 /// 一条裁剪样本的现场行：**只用判定时存下的读数**，`now_*` 只用来提示
 /// 「判定之后组又变了」。判定与打印相隔最多 60 秒，中间一次 cgroup 迁移
 /// 就能让括号里的数字与结论打架，所以展示必须锁定在判定那一刻
-pub(crate) fn drift_line(d: &Drift, now_cpus: Option<&str>, now_eff: Option<&str>) -> String {
+pub(crate) fn drift_line(d: &Drift) -> String {
     let mut line = format!(
         "{} 期望 {} 实际 {} cpuset={}（组 cpus={} effective={}）",
         sample_tag(d),
@@ -146,13 +146,9 @@ pub(crate) fn drift_line(d: &Drift, now_cpus: Option<&str>, now_eff: Option<&str
         d.eff.clone().unwrap_or_else(|| "读不到".to_string())
     );
     line.push_str(&format!(" 本轮 #{}", d.tick));
-    if now_cpus != d.cpus.as_deref() || now_eff != d.eff.as_deref() {
-        line.push_str(&format!(
-            "（判定后组又变了：cpus={} effective={}）",
-            now_cpus.unwrap_or("读不到"),
-            now_eff.unwrap_or("读不到")
-        ));
-    }
+    // 这里只回放判定那一刻的证据。**打印阶段不读组**：读一次就多一个时刻，
+    // 两个时刻的读数拼在一行里必然出现「组 cpus=0-3，却说不是它裁的」这种
+    // 自证矛盾（N18）。「现在是多少」放到面板，由读者按需请求
     line
 }
 
@@ -464,17 +460,11 @@ mod tests {
             tick: 12,
             is_main: false,
         };
-        let same = drift_line(&d, Some("0-3"), Some("0-3"));
-        assert!(same.contains("组 cpus=0-3 effective=0-3"), "{}", same);
-        assert!(!same.contains("判定后组又变了"), "{}", same);
-        // 打印时组已变宽：先回放判定时的 0-3，再单独说明现在是多少
-        let changed = drift_line(&d, Some("0-7"), Some("0-7"));
-        assert!(changed.contains("组 cpus=0-3 effective=0-3"), "{}", changed);
-        assert!(
-            changed.contains("判定后组又变了：cpus=0-7 effective=0-7"),
-            "{}",
-            changed
-        );
+        let line = drift_line(&d);
+        assert!(line.contains("组 cpus=0-3 effective=0-3"), "{}", line);
+        // 渲染零采样：不管此刻组是什么，日志都只有判定时那一份
+        assert!(!line.contains("判定后组"), "{}", line);
+        assert!(!line.contains("effective=0-7"), "{}", line);
     }
 
     #[test]

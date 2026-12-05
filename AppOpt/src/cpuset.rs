@@ -715,7 +715,7 @@ pub fn note_bucket_cpus_changed(bucket: &str) -> BucketChange {
     let since_ms = since_bucket_write(&format!("/{}", name.trim_matches('/')));
     if changed {
         // 归因计数：1 秒内算「紧随我方写」（H1），否则更可能是系统侧（H2）
-        crate::diag::note_bucket_change(since_ms.is_some_and(|ms| ms < 1_000));
+        crate::diag::note_bucket_change(near_write(since_ms));
     }
     if !changed {
         return BucketChange {
@@ -1225,6 +1225,12 @@ fn bucket_of(path: &str) -> Option<String> {
     let mut it = rest.trim_start_matches('/').split('/');
     let head = it.next().filter(|s| !s.is_empty())?;
     Some(format!("/{head}"))
+}
+
+/// 「这次桶变更是不是紧随我方写」：1 秒内算。抽成函数是为了让 999/1000
+/// 这条边界可测——判据写错一位，k/N 的分母分子就全错
+fn near_write(ms: Option<u64>) -> bool {
+    ms.is_some_and(|ms| ms < 1_000)
 }
 
 /// 距我方上次往该桶写线程多少毫秒；`None` = 本次启动没写过
@@ -2553,6 +2559,17 @@ mod tests {
     #[test]
     fn mask_write_memo_absent_for_unknown_tid() {
         assert!(last_mask_write_of(910_777).is_none());
+    }
+
+    /// 1 秒是「谁先动手」的分界：999ms 算紧随，1000ms 已经算系统侧；
+    /// 没写过则不能算
+    #[test]
+    fn near_write_boundary_is_one_second() {
+        assert!(near_write(Some(0)));
+        assert!(near_write(Some(999)));
+        assert!(!near_write(Some(1_000)));
+        assert!(!near_write(Some(5_000)));
+        assert!(!near_write(None));
     }
 
     /// 桶归属只取第一段：系统桶名就是第一段，自建组归到 base 名下
