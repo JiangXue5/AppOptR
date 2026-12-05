@@ -3428,6 +3428,35 @@ mod tests {
         assert!(after.shifted > before.shifted, "互不包含应计为挪簇");
     }
 
+    /// 三态归因必须与 classify 同源：同一次「写成功但回读仍窄」，
+    /// 组上限裁窄计 clip_group、别的写入方计 clip_other、组读不到计 clip_unknown。
+    /// 这三格是首页只在第三格报警的依据，算错一格就会误报或漏报
+    #[test]
+    fn ineffective_states_are_counted_separately() {
+        let want = set_of(&[0, 1, 2, 3, 4, 5, 6]);
+        let after = set_of(&[0, 1, 2, 3]);
+        let ctx = |exported: bool, cpus: Option<&str>| VerdictCtx {
+            tid: 2_000_000_009,
+            start_time: None,
+            path: "/foreground".to_string(),
+            cpus: cpus.map(|s| s.to_string()),
+            eff: cpus.map(|s| s.to_string()),
+            exported,
+            tick: 1,
+        };
+        let before = crate::diag::snapshot().aff;
+        // 组允许就是 0-3：读回等于交集，属组上限
+        note_ineffective(2_000_000_009, "T", &want, &after, Some(&ctx(true, Some("0-3"))));
+        // 组允许 0-6、读回 0-3：别人写窄的
+        note_ineffective(2_000_000_009, "T", &want, &after, Some(&ctx(true, Some("0-6"))));
+        // eff 只是父链推算（不是内核导出）：读不到就是读不到
+        note_ineffective(2_000_000_009, "T", &want, &after, Some(&ctx(false, Some("0-3"))));
+        let mid = crate::diag::snapshot().aff;
+        assert!(mid.clip_group > before.clip_group, "组上限应计 clip_group");
+        assert!(mid.clip_other > before.clip_other, "窄于组允许应计 clip_other");
+        assert!(mid.clip_unknown > before.clip_unknown, "组读不到应计 clip_unknown");
+    }
+
     /// 读回正好等于「期望在所在组里能拿到的最大值」时，不是「被裁」而是
     /// 「这组只能给这么多」。判定错一次，日志每分钟就会多出上百条「裁剪」，
     /// 把真正被改写的线程埋掉。第一版用「读回==组上限」比，永远不成立

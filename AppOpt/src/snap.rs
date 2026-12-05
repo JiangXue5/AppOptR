@@ -105,19 +105,14 @@ impl GroupSnap {
 
     /// 回读归类。判定只看这一份快照，写前写后同源
     pub fn verdict(&self, want: &CpuSet, actual: &CpuSet) -> SnapVerdict {
-        // `narrow()` 返回 None 有两种含义：组不限制，或者组根本读不到。
-        // 判定必须区分——前者是「自己写窄了」，后者是「不知道」
-        let Some(allowed) = self.allowed() else {
-            return SnapVerdict::Unknown;
-        };
-        let mut inter = *want;
-        inter.and(&allowed);
-        if inter.count() == 0 {
-            SnapVerdict::Empty
-        } else if inter == *actual {
-            SnapVerdict::Cap
-        } else {
-            SnapVerdict::NotCap
+        // 判据只有 `verdict::classify` 一处；这里只是把它映射成沿用多年的
+        // 三态枚举，别在这里另写一遍交集逻辑（N19：同一谓词三处实现，
+        // 修一处另两处仍是旧口径）
+        match crate::verdict::classify(want, actual, self.allowed().as_ref()).0 {
+            crate::verdict::Kind::Unknown => SnapVerdict::Unknown,
+            crate::verdict::Kind::Empty => SnapVerdict::Empty,
+            crate::verdict::Kind::Cap => SnapVerdict::Cap,
+            _ => SnapVerdict::NotCap,
         }
     }
 
