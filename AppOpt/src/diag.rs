@@ -1912,6 +1912,10 @@ pub fn note_group_clip(group: SysGroup, want: &CpuSet, got: &CpuSet, eff: &str) 
 /// 分子分母都按窗口清零：147 万次回读的那份日志分不清「每轮多读」与
 /// 「写后回读浪费」，这两个数一减就看出来了（N13 前哨）
 static READS_WINDOW: AtomicU64 = AtomicU64::new(0);
+/// 复用计数（M2）：命中 = 没读 /proc 就沿用了上一轮的组归属，未命中 = 读了。
+/// 两者之和应≈受管线程数；差值就是本轮新接管/刚退出的
+static REUSE_HIT: AtomicU64 = AtomicU64::new(0);
+static REUSE_MISS: AtomicU64 = AtomicU64::new(0);
 static READS_AFTER_WRITE: AtomicU64 = AtomicU64::new(0);
 
 /// 一次「系统桶 cpus 真变更」：`near` = 发生在我方写该桶后 1 秒内。
@@ -1925,6 +1929,13 @@ pub fn note_bucket_change(near: bool) {
     }
 }
 
+/// 复用判定结果。走原子自增而不是 `sink()`：这条在每轮每线程的路径上，
+/// 抢全局锁会把 M2 省下的争用又加回去
+pub fn note_reuse(hit: bool) {
+    let c = if hit { &REUSE_HIT } else { &REUSE_MISS };
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
 pub fn note_group_read() {
     READS_WINDOW.fetch_add(1, Ordering::Relaxed);
     if crate::cpuset::since_last_mask_write_ms().is_some_and(|ms| ms < 500) {
@@ -1936,6 +1947,13 @@ pub fn note_group_read() {
 }
 
 /// 取走本窗口的回读计数与「写后回读」计数
+pub fn take_reuse_window() -> (u64, u64) {
+    (
+        REUSE_HIT.swap(0, Ordering::Relaxed),
+        REUSE_MISS.swap(0, Ordering::Relaxed),
+    )
+}
+
 pub fn take_read_window() -> (u64, u64) {
     (
         READS_WINDOW.swap(0, Ordering::Relaxed),
@@ -2313,6 +2331,7 @@ pub fn periodic_summary(
     let Some(s) = guard.as_mut() else { return };
     trim_seen(s, now);
     let (reads_window, reads_after_write) = take_read_window();
+    let (reuse_hit, reuse_miss) = take_reuse_window();
     let fails = std::mem::take(&mut s.counters.fail);
     let rewrites = std::mem::take(&mut s.counters.rewrite);
     let cpuset = std::mem::take(&mut s.counters.cpuset);
@@ -2530,6 +2549,11 @@ pub fn periodic_summary(
                         group_read as f64 / d_round.max(1) as f64
                     ));
                 }
+            }
+            // 复用命中/未命中：比「回读/轮」更硬——它直接说明 M2 生效没生效，
+            // 两者之和与受管的差就是「没参与判定」的线程
+            if reuse_hit + reuse_miss > 0 {
+                line.push_str(&format!(" ｜ 复用命中 {} / 未命中 {}", reuse_hit, reuse_miss));
             }
             if reads_window >= 20 {
                 // 写后回读占比：这些读几乎必然与刚写的那次重复，是能省的部分

@@ -1,40 +1,30 @@
-### v3.4.0-beta12更新日志
-### T1 抽屉关闭按钮 + 动作名闭环
+### v3.4.0-beta13更新日志
+### M2：系统组的线程也能复用组归属
 
-`#sh-x` 在 `web/src/shell/20-mid.html` 里是静态壳的一部分，不经过 `mount` 重绘。
-`dom.js` 注册了 `onAct("sheet-close")`，但模板里没有任何元素带 `data-act`，
-于是这个按钮一直是死的（mask 点击与 Esc 仍可关）。
+`cache.rs` 的复用判据原来要求 `e.group == SysGroup::Own`，于是**仍在系统桶里的线程每轮都要读一次 `/proc/<tid>/cgroup`**，每次还要抢一次全局日志锁。beta12 日志里 `回读/轮` 均值 566、峰 1029，末窗 45 轮读 477 次——约 358 次/秒的锁争用都花在这条路上。
 
-- 模板补 `data-act="sheet-close"`；
-- `tools/check_web.mjs` 新增第八段：扫 `onAct("x")` 与 `data-act="x"` / `setAttribute("data-act","x")`，
-  注册了却没有元素引用即失败。已用「删掉 data-act 再跑」的方式验证它会报错（exit 1）。
+现在系统组同样复用，前提是「自上次以来系统没有写过任何桶」：
 
-### T2 身份读取移出 MIG 锁
+- 亲和性哨兵：线程被搬进别的桶时内核会按新桶重设掩码，同一轮就能发现；
+- 桶写序号：`cgwatch` 新增 `MOVES_SEQ`，`take()` 会清位图，序号不会——用来兜住「搬到 `cpus` 完全相同的另一个桶」这种哨兵看不见的情况；
+- 32 轮强制复核：兜住事件漏报（既有机制）；
+- 复用时保留原 `group`（含 `Unknown`），不再写死 `Own`——写死会让「组读不到」的线程被当成自建组，`blocked`/`exempt` 判定失效。
 
-`mig_recent` 原来在持 `MIG` 锁时调 `lifecycle::identity_of(tid)`（一次 `/proc/<tid>/stat` 解析）。
-周期同步里这条路径逐条线程走，持锁做 IO 会把所有线程排在锁上。
-现在身份在锁外读一次，锁内只做比较；`MIG` 里存的仍是「当时读到的身份」语义不变。
+### 计数器：复用命中 / 未命中
 
-### 构建脚本的随机失败
+周期行新增「复用命中 N / 未命中 M」。两者之和应≈本轮受管线程数；差值是本轮新接管/刚退出的。这个数比 `回读/轮` 更硬：命中没涨说明 M2 没生效，当场就能判定，不必等两小时日志。
 
-`build.sh` 打完包后会 `unzip -l "$zipname" | grep -q "bin/$abi/AppOpt-ebpf"` 验包。
-脚本开了 `set -o pipefail`，grep 命中后立刻退出，unzip 继续写管道会吃 SIGPIPE（141），
-整条管道被判失败——表现为「包里明明有对象却报缺对象」，且时好时坏。
-现在先把清单存进变量，再对变量 grep。
+### T1b：静态壳动作名反向检查
 
-### 未做，以及为什么
-
-v20 波一的 T3、T4 本版没有做：
-
-- **T3（轮首 `tid→(path,group)` memo）**：`thread_cgroup_counted` 全仓只有 `cache.rs:571`、`:988` 两处，
-  且各自在一个循环里对每个 tid 只读一次；`reuse` 快路径已挡掉稳态线程。
-  同一轮里两条路径处理同一个 tid 的情况很少，memo 兑现不了 v20 写的 30–40% 降幅。
-  要降回读，得先弄清 `回读/轮 273.6` 里事件路径与周期路径各占多少（下版加计数器再定）。
-- **T4（`Cmd` 命令通道）**：要改 5 个 web handler 的同步语义与主循环接线，且必须真机逐项点按验证
-  （保存规则、刷新、改基线、日志级别），放到下一版单独做。
+`check_web.mjs` 第八段补反向：`shell/*.html` 里的每个 `data-act` 都必须有 `onAct` 注册，动作名打错一个字母也会被拦下（动态模板里的 `add`/`more` 由各自的委派监听器处理，不参与反查）。
 
 ### 验证
 
-- `cargo test --release`：532 passed / 2 failed / 2 ignored（失败仍只有 `load.rs:204`、`pmu_allocator.rs:841`）。
-- `build.mjs` 231146 字节、`check_web` 22 片段、`test_web` 141、`test_model` 20、`test_views` 9 视图。
-- `tools/preflight.sh` 0 失败。
+- `cargo test --release`：533 passed / 2 failed / 2 ignored（仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）；
+- 新增单测 `reuse_extends_to_system_groups_only_without_bucket_writes`（系统组被桶写拦住、自建组不受影响、复核轮不复用）；
+- `check_web` 改错一个字母验证过会失败（exit 1）；
+- web：22 片段、141 / 20 / 9 视图；preflight 0 失败。
+
+### 回退
+
+出问题时删 `can_reuse` 里的 `(group == SysGroup::Own || !bucket_wrote)` 一段即可恢复旧行为（`cargo test` 回到 532/2/2）。

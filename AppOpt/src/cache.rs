@@ -290,6 +290,29 @@ pub struct ProcCache {
     /// 不能在 `clear()` 里丢：清缓存是为了重建，账本记的是「我们动过谁」，
     /// 丢了就等于放弃释放那些线程
     pending: Vec<LedgerNote>,
+    /// 上一轮看到的系统桶写入序号（`cgwatch::seq`）。
+    ///
+    /// 系统组线程的复用要跨轮判断「这期间桶有没有被写过」：序号变了说明
+    /// 线程可能被搬进 cpus 完全相同的另一个桶，亲和性哨兵看不见这种搬家
+    last_bucket_seq: u32,
+}
+
+/// 复用判据：不读 `/proc/<tid>/cgroup` 就沿用上一轮的组归属。
+///
+/// 系统组的线程也可以复用，前提是「自上次以来系统没写过任何桶」——
+/// 被搬进 cpus 完全相同的另一个桶时亲和性哨兵看不见，只能靠桶写序号兜住。
+/// 自建组不需要这个条件：系统不会把我们组里的线程搬走
+fn can_reuse(
+    applied: bool,
+    group: SysGroup,
+    round: u64,
+    aff_same: bool,
+    bucket_wrote: bool,
+) -> bool {
+    applied
+        && !round.is_multiple_of(GROUP_RECHECK_ROUNDS)
+        && aff_same
+        && (group == SysGroup::Own || !bucket_wrote)
 }
 
 /// 同一线程两次迁组的最小间隔。远小于「前后台翻转」的间隔，
@@ -359,6 +382,7 @@ impl ProcCache {
             sched: HashMap::new(),
             round: 0,
             pending: Vec::new(),
+            last_bucket_seq: 0,
         }
     }
 
@@ -931,6 +955,9 @@ impl ProcCache {
     pub fn affinity_sync(&mut self, cfg: &AppConfig) -> Vec<i32> {
         // 一轮校验的唯一入口：组快照在这里换代，本轮所有判定共用同一瞬间
         crate::snap::begin_round();
+        // 这一轮开始前到上一轮结束后，系统有没有写过桶。写过就不能对系统组
+        // 线程走「按缓存复用组」的捷径：位图 `take()` 已清空，只有序号知道
+        let bucket_wrote = crate::cgwatch::wrote_since(self.last_bucket_seq);
         let topo = &cfg.topo;
         let respect = cfg.sysgroup_respect;
         let mut dead_tids: Vec<i32> = Vec::new();
@@ -979,24 +1006,36 @@ impl ProcCache {
             // 与 task_apply 同一条判据：亲和性读回仍是上一轮的落点，才认为
             // 线程还在自己的组里。系统把它挪去别的组时一定会重置亲和性，
             // 这个哨兵能在同一轮发现，不必等 32 轮复核
-            let reuse = e.applied
-                && e.group == SysGroup::Own
-                && !round.is_multiple_of(GROUP_RECHECK_ROUNDS)
-                && CpuSet::get_affinity(*tid).is_some_and(|cur| cur == e.cpus);
+            // 系统组的线程也能复用：组归属只在两种情况下会变——线程被系统
+            // 搬桶（亲和性哨兵必败）或桶被写（序号变化）。前者同一轮可见，
+            // 后者由 `bucket_wrote` 兜住；32 轮复核再兜一次事件漏报。
+            // 不再为「还在系统桶里」每轮付一次 /proc/<tid>/cgroup + 全局锁
+            let reuse = can_reuse(
+                e.applied,
+                e.group,
+                round,
+                CpuSet::get_affinity(*tid).is_some_and(|cur| cur == e.cpus),
+                bucket_wrote,
+            );
+            crate::diag::note_reuse(reuse);
             let path = if reuse {
                 None
             } else {
                 crate::cpuset::thread_cgroup_counted(*tid)
             };
+            // 复用时保留原组（含 `Unknown`）。写死 `Own` 会让「组读不到」的
+            // 线程被当成自建组，`blocked`/`exempt` 判定直接失效
             let group = if reuse {
-                SysGroup::Own
+                e.group
             } else {
                 path.as_deref()
                     .map(crate::cpuset::classify_group)
                     .unwrap_or(SysGroup::Unknown)
             };
             let eff = if reuse {
-                crate::snap::of(&own_dir_path(&e.cpuset_dir)).eff_str()
+                // 用上一轮记下的生效集合：桶刚改 `cpus` 时 `bucket_wrote`
+                // 已经让本轮不复用，能走到这里的都是桶没动过的稳态
+                e.group_eff.as_ref().map(|c| c.to_range_string())
             } else {
                 // 同组线程共用本轮快照：桶刚改 `cpus` 的那几秒，缓存旧值会让
                 // 这一批线程一起写 0-6、一起被裁成 0-3
@@ -1210,6 +1249,9 @@ impl ProcCache {
                 dead_tids.push(*tid);
             }
         }
+        // 记下这一轮结束时的序号：本轮期间到达的桶写入算下一轮的「写过」，
+        // 那一轮本来也会因为事件被提前叫醒而重跑
+        self.last_bucket_seq = crate::cgwatch::seq();
         // 先落账再清死号：反过来会把已回收线程的笔记重新插回去
         self.flush_ledger();
         for tid in &dead_tids {
@@ -1234,6 +1276,22 @@ mod tests {
 
     fn set_of(spec: &str) -> CpuSet {
         crate::cpuset::parse_cpu_ranges(spec, None)
+    }
+
+    /// 系统组复用必须被桶写拦住；自建组不受影响；复核轮一律不复用
+    #[test]
+    fn reuse_extends_to_system_groups_only_without_bucket_writes() {
+        let r = 1u64;
+        assert!(can_reuse(true, SysGroup::Foreground, r, true, false));
+        assert!(!can_reuse(true, SysGroup::Foreground, r, true, true));
+        // 自建组不受桶写影响
+        assert!(can_reuse(true, SysGroup::Own, r, true, true));
+        // 亲和性变了就不能复用
+        assert!(!can_reuse(true, SysGroup::Own, r, false, false));
+        // 没应用过、复核轮都不能复用
+        assert!(!can_reuse(false, SysGroup::Own, r, true, false));
+        let recheck = GROUP_RECHECK_ROUNDS * 3;
+        assert!(!can_reuse(true, SysGroup::Own, recheck, true, false));
     }
 
     /// 回读上界必须参与规划：写 0-6 被裁成 0-3 后，下一轮不能还按 0-6 规划。

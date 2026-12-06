@@ -59,6 +59,10 @@ const ALL_BUCKETS: u32 = (1u32 << BUCKETS.len()) - 1;
 static MOVED: AtomicU32 = AtomicU32::new(0);
 /// 桶的 `cpus` 被改过。位图，调用方据此只作废受影响的桶
 static CPUS_DIRTY: AtomicU32 = AtomicU32::new(0);
+/// 桶写入的单调序号。位图会被 `take()` 清空，而「这一轮之后桶有没有再被写」
+/// 需要跨轮比较——用序号而不是再借一个位图，是因为调用方只要回答
+/// 「我上次看到的序号和现在一样吗」，不需要知道是哪个桶
+static MOVES_SEQ: AtomicU32 = AtomicU32::new(0);
 static STARTED: Once = Once::new();
 /// 日志节流：桶写入可能成批出现，每条都打会刷屏
 static LAST_LOG: AtomicU64 = AtomicU64::new(0);
@@ -87,6 +91,16 @@ pub fn take() -> bool {
 /// 取走「哪些桶的 cpus 被改了」。调用方应对每个置位的桶作废生效集合缓存
 /// 并让受影响的退避失效：缓存里的旧生效集合（`EFF_TTL` 5 秒）会把写进去的
 /// 合法集合判成 `Trimmed`，白白停 30 秒
+/// 当前桶写入序号。一轮开始时取一次，结束时再取一次比对
+pub fn seq() -> u32 {
+    MOVES_SEQ.load(Ordering::Relaxed)
+}
+
+/// 自 `seq` 之后是否有过任何桶写入（线程迁移或桶核集合变更）
+pub fn wrote_since(seq: u32) -> bool {
+    MOVES_SEQ.load(Ordering::Relaxed) != seq
+}
+
 pub fn take_cpus_dirty() -> u32 {
     CPUS_DIRTY.swap(0, Ordering::Relaxed)
 }
@@ -224,6 +238,9 @@ fn run(root: &str) {
         }
         if moved != 0 {
             MOVED.fetch_or(moved, Ordering::Relaxed);
+        }
+        if moved != 0 || dirty != 0 {
+            MOVES_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         // 核集合变更不在这里打：主循环拿到位图后会打一行带桶名与核范围的
         // 日志，两处都打就变成紧挨着的两条同义句

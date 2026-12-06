@@ -126,10 +126,20 @@ for (const f of files) {
   for (const m of f.text.matchAll(/data-act="([^"]+)"/g)) used.add(m[1]);
   for (const m of f.text.matchAll(/setAttribute\(\s*"data-act"\s*,\s*"([^"]+)"/g)) used.add(m[1]);
 }
+/* 静态壳只做反查：壳里的每个 data-act 都必须有 onAct 注册。
+   动态模板不同——`data-act="add"` 这类由各自的委派监听器处理，
+   按名字注册表反查会误报，所以只对 shell/*.html 生效 */
+const shellUsed = new Set();
 for (const f of readdirSync(join(SRC, "shell")).filter((f) => f.endsWith(".html"))) {
   const html = readFileSync(join(SRC, "shell", f), "utf8");
-  for (const m of html.matchAll(/data-act="([^"]+)"/g)) used.add(m[1]);
+  for (const m of html.matchAll(/data-act="([^"]+)"/g)) {
+    used.add(m[1]);
+    shellUsed.add(m[1]);
+  }
 }
+for (const name of shellUsed)
+  if (!registered.has(name))
+    fails.push(`静态壳里的 data-act="${name}" 没有对应的 onAct 注册（点了不会有反应，动作名打错也是这个症状）`);
 for (const name of registered)
   if (!used.has(name))
     fails.push(`动作 ${name} 注册了 onAct，但没有任何模板元素带 data-act="${name}"（点了不会有反应）`);
