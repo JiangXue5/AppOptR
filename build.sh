@@ -254,9 +254,12 @@ package() {
 		zip -qr "$zipname" .
 	)
 	say "==> 模块包: $zipname"
-	unzip -l "$zipname" | sed 's/^/    /'
-	# 包必须带 eBPF 对象：少了它程序只能回退 /proc 轮询，而且面板上看不出原因
-	unzip -l "$zipname" | grep -q "bin/$abi/AppOpt-ebpf" ||
+	listing=$(unzip -l "$zipname")
+	printf '%s\n' "$listing" | sed 's/^/    /'
+	# 包必须带 eBPF 对象：少了它程序只能回退 /proc 轮询，而且面板上看不出原因。
+	# 先把清单存成变量再 grep：`set -o pipefail` 下 `unzip | grep -q` 会因为
+	# grep 提前退出、unzip 吃 SIGPIPE 而整条管道失败（构建随机失败，已踩过）
+	printf '%s\n' "$listing" | grep -q "bin/$abi/AppOpt-ebpf" ||
 		die "模块包缺少 bin/$abi/AppOpt-ebpf（跳过编译时也要复用已编好的对象）"
 }
 

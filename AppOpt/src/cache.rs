@@ -307,14 +307,15 @@ static MIG: std::sync::Mutex<Option<HashMap<i32, (std::time::Instant, Option<Tas
 /// 号复用后新线程不该继承这条限流：命中时验一次身份，不一致就作废。
 /// 命中率极低，`/proc` 读取的代价只落在这条路径上
 fn mig_recent(tid: i32) -> bool {
+    // 身份读取（/proc/<tid>/stat）放在锁外：这条路径在周期同步里被逐条线程
+    // 调用，读一次 /proc 十几微秒，持着 `MIG` 做等于让所有线程排队等 IO
+    let now_id = crate::lifecycle::identity_of(tid);
     let now = std::time::Instant::now();
     let mut g = crate::lock_ignore_poison(&MIG);
     let map = g.get_or_insert_with(HashMap::new);
     if let Some(&(at, id)) = map.get(&tid) {
         // 身份当时读不到（None）就只剩时间判据
-        let same = id.is_none_or(|id| {
-            crate::lifecycle::identity_of(tid).is_some_and(|n| n.same_thread(&id))
-        });
+        let same = id.is_none_or(|id| now_id.is_some_and(|n| n.same_thread(&id)));
         if !same {
             map.remove(&tid);
         } else if now.duration_since(at) < MIG_GAP {
@@ -323,7 +324,7 @@ fn mig_recent(tid: i32) -> bool {
     }
     // 满表丢最旧的 1/4，不清空：清空等于把所有线程的限流同时解除
     crate::evict::make_room(map, 4096, |(at, _)| now.duration_since(*at) < MIG_GAP, |(at, _)| *at);
-    map.insert(tid, (now, crate::lifecycle::identity_of(tid)));
+    map.insert(tid, (now, now_id));
     false
 }
 
