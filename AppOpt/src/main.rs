@@ -9,6 +9,7 @@ mod auto_assign;
 mod background;
 mod cache;
 mod cgwatch;
+mod cmd;
 mod config;
 mod cpuset;
 mod diag;
@@ -388,6 +389,11 @@ fn main() {
 
     init_inotify(&config_file);
 
+    // Web → 主循环的命令通道（T4）。必须早于 web_start：handler 启动后
+    // 任意时刻都可能保存规则，通道没装就只能退回同步重载
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    crate::cmd::install(cmd_tx);
+
     if web_enable {
         // 绑定失败时不落盘，否则会把 web_enable 写成 false，一次端口冲突永久关闭 Web
         if web_start() {
@@ -507,6 +513,9 @@ fn main() {
             rt::shutdown();
             break;
         }
+        // Web 投递的命令先处理：Reload 会在返回前发布新快照并回执，
+        // handler 拿到确认后再读 `current_cfg()` 才不会读到上一份
+        crate::cmd::drain(&cmd_rx);
         // 先 swap CONFIG_UPDATED 再获取 cfg 防止漏更新
         let config_changed = CONFIG_UPDATED.swap(false, Ordering::AcqRel);
         let Some(cfg) = lock_ignore_poison(&CURRENT_CONFIG).clone() else {

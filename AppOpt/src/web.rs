@@ -648,13 +648,21 @@ fn rule_err(e: RuleEdit) -> (u16, String) {
     }
 }
 
+/// 配置重载统一入口（T4）：请主循环重载并等它发布新快照；
+/// 主循环没起来/超时退回同步重载，保存语义不变。
+fn reload_sync() {
+    if !crate::cmd::reload() {
+        config_reload_now();
+    }
+}
+
 /// 写规则的统一收尾：`Ok` 先重载再回执，其余按 `rule_err` 映射。
 ///
 /// 调用方若在 `Ok` 时还有额外动作（例如撤销 auto_assign 候选），**必须自己先做**，
 /// 不要塞进这里——`config_reload_now()` 与那些动作的先后被 v4 点名过，顺序会乱。
 fn rule_apply(r: RuleEdit) -> (u16, String) {
     if matches!(r, RuleEdit::Ok) {
-        config_reload_now();
+        reload_sync();
     }
     rule_err(r)
 }
@@ -901,7 +909,7 @@ fn candidate_accept_api(req: &Request) -> (u16, String) {
         // Ok 时的额外动作必须先于 reload：撤销候选要在配置落地之前算完
         RuleEdit::Ok => {
             crate::auto_assign::remove(&cand.pkg, &cand.thread);
-            config_reload_now();
+            reload_sync();
             ok_json()
         }
         other => rule_err(other),
@@ -1002,7 +1010,7 @@ fn rule_rename_api(req: &Request) -> (u16, String) {
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
     match rule_rename(&file, old, new) {
         RuleEdit::Ok => {
-            config_reload_now();
+            reload_sync();
             ok_json()
         }
         // 这两条文案与 rule_err 不同：改名失败要区分「旧的没了」和「新的重名」
@@ -1791,7 +1799,7 @@ fn sched_api(req: &Request) -> (u16, String) {
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
     match sched_set(&file, mode) {
         RuleEdit::Ok => {
-            config_reload_now();
+            reload_sync();
             // 单核心层机型开 on 不会生效。写盘照做，但把结论回传，
             // 免得用户以为已经在优化，实际一直在走「不适用」分支
             let levels = current_cfg().map(|c| c.sched_scope.levels).unwrap_or(0);

@@ -1,30 +1,20 @@
-### v3.4.0-beta13更新日志
-### M2：系统组的线程也能复用组归属
+### v3.4.0-beta14更新日志
+### T4：配置重载交给主循环
 
-`cache.rs` 的复用判据原来要求 `e.group == SysGroup::Own`，于是**仍在系统桶里的线程每轮都要读一次 `/proc/<tid>/cgroup`**，每次还要抢一次全局日志锁。beta12 日志里 `回读/轮` 均值 566、峰 1029，末窗 45 轮读 477 次——约 358 次/秒的锁争用都花在这条路上。
+改配置的 HTTP handler 过去直接调 `config::config_reload_now()`：解析在 Web 线程里跑，与主循环对 `CURRENT_CONFIG` 的「取快照 → 跑一轮」交错。单次重载有 `RELOAD_LOCK` 串行化，不会内存错乱；问题在语义——handler 重载完立刻回执，主循环可能还在用上一份 `cfg` 跑完这一轮，用户看到「已保存」而这一轮仍按旧规则绑核。
 
-现在系统组同样复用，前提是「自上次以来系统没有写过任何桶」：
+新增 `src/cmd.rs`：Web 线程投递 `Cmd::Reload`，主循环每轮开头 drain，**在发布新快照之后**才回执；handler 等到确认再读 `current_cfg()`。覆盖四处：写规则（`rule_apply`）、候选采纳、规则改名、S7 模式。
 
-- 亲和性哨兵：线程被搬进别的桶时内核会按新桶重设掩码，同一轮就能发现；
-- 桶写序号：`cgwatch` 新增 `MOVES_SEQ`，`take()` 会清位图，序号不会——用来兜住「搬到 `cpus` 完全相同的另一个桶」这种哨兵看不见的情况；
-- 32 轮强制复核：兜住事件漏报（既有机制）；
-- 复用时保留原 `group`（含 `Unknown`），不再写死 `Own`——写死会让「组读不到」的线程被当成自建组，`blocked`/`exempt` 判定失效。
-
-### 计数器：复用命中 / 未命中
-
-周期行新增「复用命中 N / 未命中 M」。两者之和应≈本轮受管线程数；差值是本轮新接管/刚退出的。这个数比 `回读/轮` 更硬：命中没涨说明 M2 没生效，当场就能判定，不必等两小时日志。
-
-### T1b：静态壳动作名反向检查
-
-`check_web.mjs` 第八段补反向：`shell/*.html` 里的每个 `data-act` 都必须有 `onAct` 注册，动作名打错一个字母也会被拦下（动态模板里的 `add`/`more` 由各自的委派监听器处理，不参与反查）。
+- 回执延迟有上界：eBPF 模式主循环最多等 200 ms、proc 模式 100 ms 一轮。
+- 主循环没起来、退出中或卡住时按 2 秒超时**退回同步重载**，保存语义不变。
+- `log_set` 保持同步：它保存后立刻回读 `source_label()`，走通道只会多一层等待。
+- 新增 4 条单测：确认到达、超时、通道关闭、drain 先回执后返回。
 
 ### 验证
 
-- `cargo test --release`：533 passed / 2 failed / 2 ignored（仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）；
-- 新增单测 `reuse_extends_to_system_groups_only_without_bucket_writes`（系统组被桶写拦住、自建组不受影响、复核轮不复用）；
-- `check_web` 改错一个字母验证过会失败（exit 1）；
-- web：22 片段、141 / 20 / 9 视图；preflight 0 失败。
+- `cargo test --release`：537 passed / 2 failed / 2 ignored（新增 4 条，仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）；
+- `build.mjs` 231146 字节、22 片段、141 / 20 / 9 视图；preflight 0 失败。
 
-### 回退
+### 真机验收（需要点按）
 
-出问题时删 `can_reuse` 里的 `(group == SysGroup::Own || !bucket_wrote)` 一段即可恢复旧行为（`cargo test` 回到 532/2/2）。
+保存规则、采纳候选、改 S7 模式各一次：响应不应超过 2 秒，保存后立即刷新看到新值；若响应明显变慢（接近 2 秒），说明主循环没在 drain，日志里会看到重载仍由 Web 线程完成（`config_reload` 的耗时口径不变，但可观察「保存后一轮内生效」）。
