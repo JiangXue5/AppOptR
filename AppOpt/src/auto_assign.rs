@@ -385,6 +385,50 @@ fn merge_into(
     (list, added, dropped)
 }
 
+/// 前台 cpuset 的线程表。真机上 `/top-app` 与 `/foreground` 至少有一个存在：
+/// 前者是正在交互的进程，后者包含前一个还在前台组里的进程（切换动画期间），
+/// 两个都看才不至于漏掉刚被切到后台、但仍是用户刚用过的那个 App
+const FG_TASKS: [&str; 2] = ["/dev/cpuset/top-app/tasks", "/dev/cpuset/foreground/tasks"];
+
+/// 解析 cpuset `tasks` 文件：一行一个 tid，文件损坏时跳过非数字行
+fn parse_tids(text: &str) -> Vec<i32> {
+    text.split_whitespace()
+        .filter_map(|t| t.parse::<i32>().ok())
+        .filter(|t| *t > 0)
+        .collect()
+}
+
+/// 周期扫一次前台线程，把「还活着、还没规则」的线程按前台样本喂给 `note`。
+///
+/// eBPF 模式下 `task_apply` 只在新线程、改名、被外部改写时运行，启动全扫
+/// 之后未命中规则的线程再也不会被观察：`fg_secs` 停在 0，60 秒门永远到
+/// 不了，候选列表恒空——开关打开了却从来没有任何建议。周期同步只遍历
+/// 「已经命中规则」的 tasks，同样看不到这些线程（而且它们已被规则覆盖，
+/// 本来就不该建议）。所以只能由这里主动扫前台 cpuset。
+///
+/// 成本：前台线程通常几十到几百个，每 60 秒一次、每个两次小文件读；
+/// 与已有的全量 /proc 扫描（每个线程若干次读）相比可以忽略
+fn observe_foreground(cfg: &AppConfig) {
+    let mut seen_tids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    for path in FG_TASKS {
+        let Ok(text) = fs::read_to_string(path) else { continue };
+        for tid in parse_tids(&text) {
+            if !seen_tids.insert(tid) {
+                continue;
+            }
+            let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", tid)) else { continue };
+            let comm = comm.trim();
+            if comm.is_empty() || comm.len() > 15 {
+                continue;
+            }
+            // 前台组里也可能混着系统线程（AMS 把 provider 进程放进来），
+            // 认不出包名的不进建议表，避免给 `HWC release` 这类名字乱配规则
+            let Some(pkg) = crate::rule_match::comm_to_pkg(tid, comm, cfg) else { continue };
+            note(&pkg, comm, tid, true);
+        }
+    }
+}
+
 /// 把内存候选合并进文件。
 ///
 /// 本函数同时负责**清理过期行**：`load_file` 已经把它们过滤掉了，若只按
@@ -394,6 +438,8 @@ pub fn flush(cfg: &AppConfig) -> usize {
     if !cfg.auto_assign {
         return 0;
     }
+    // 先补前台样本：eBPF 稳态下没有别的路径会重复观察未命中规则的线程
+    observe_foreground(cfg);
     let (list, added, dropped) = merge_into(read_all(), collect(cfg), now_secs());
     if added == 0 && dropped == 0 {
         return 0;
@@ -435,6 +481,12 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_table_parsing_skips_garbage() {
+        assert_eq!(parse_tids("123\n 456 789\n-7\nabc\n"), vec![123, 456, 789]);
+        assert!(parse_tids("").is_empty());
+    }
 
     #[test]
     fn unknown_and_empty_produce_no_candidate() {

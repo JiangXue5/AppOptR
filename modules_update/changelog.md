@@ -1,20 +1,19 @@
-### v3.4.0-beta14更新日志
-### T4：配置重载交给主循环
+### v3.4.0-beta15更新日志
+### Auto Assign 候选一直是空的（eBPF 模式）
 
-改配置的 HTTP handler 过去直接调 `config::config_reload_now()`：解析在 Web 线程里跑，与主循环对 `CURRENT_CONFIG` 的「取快照 → 跑一轮」交错。单次重载有 `RELOAD_LOCK` 串行化，不会内存错乱；问题在语义——handler 重载完立刻回执，主循环可能还在用上一份 `cfg` 跑完这一轮，用户看到「已保存」而这一轮仍按旧规则绑核。
+现象：`@auto_assign=on`，规则页始终没有「推荐规则」卡片，一条候选都没出现过。
 
-新增 `src/cmd.rs`：Web 线程投递 `Cmd::Reload`，主循环每轮开头 drain，**在发布新快照之后**才回执；handler 等到确认再读 `current_cfg()`。覆盖四处：写规则（`rule_apply`）、候选采纳、规则改名、S7 模式。
+根因：候选要求**前台累计观察 ≥60 秒**，而 eBPF 稳态下会调用 `auto_assign::note` 的只有三条路径——启动/配置变更的全量扫描（每个线程一次）、fork/改名/外部改写事件（再一两次）、周期同步（只遍历已经命中规则、进了 `tasks` 的线程，而这些线程已被 `covered()` 过滤，不可能成为候选）。未命中规则的前台线程只会被看到一次，`fg_secs` 停在 0，60 秒门永远到不了。
 
-- 回执延迟有上界：eBPF 模式主循环最多等 200 ms、proc 模式 100 ms 一轮。
-- 主循环没起来、退出中或卡住时按 2 秒超时**退回同步重载**，保存语义不变。
-- `log_set` 保持同步：它保存后立刻回读 `source_label()`，走通道只会多一层等待。
-- 新增 4 条单测：确认到达、超时、通道关闭、drain 先回执后返回。
+修复：`flush()`（60 秒一轮）之前先扫一次前台 cpuset 的线程表——`/dev/cpuset/top-app/tasks` 与 `/dev/cpuset/foreground/tasks`，按 `comm → 包名` 解析后以 `fg=true` 记一次样本。前台线程通常几十到几百个，每个两次小文件读，与已有的全量 /proc 扫描相比可忽略。
+
+- 认不出包名的线程（前台组里混着的系统线程）不进建议表，避免给 `HWC release` 这类名字乱配规则。
+- 新增 `parse_tids` 单测（脏行、负数、空文件）。
 
 ### 验证
 
-- `cargo test --release`：537 passed / 2 failed / 2 ignored（新增 4 条，仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）；
-- `build.mjs` 231146 字节、22 片段、141 / 20 / 9 视图；preflight 0 失败。
+`cargo test --release`：538 passed / 2 failed / 2 ignored（仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）。
 
-### 真机验收（需要点按）
+### 真机验收
 
-保存规则、采纳候选、改 S7 模式各一次：响应不应超过 2 秒，保存后立即刷新看到新值；若响应明显变慢（接近 2 秒），说明主循环没在 drain，日志里会看到重载仍由 Web 线程完成（`config_reload` 的耗时口径不变，但可观察「保存后一轮内生效」）。
+把某个**尚未配规则**的 App 放前台 >60 秒（刷一会儿再退回），进 WebUI →「规则」页顶部应出现「推荐规则 N 条」卡片，点「采纳」写规则、点垃圾桶忽略。若仍为空，日志里 `候选 新增 N 条` 会和 `grep 候选` 对上，可据此定位是扫不到前台线程还是 `comm_to_pkg` 认不出包名。
