@@ -34,6 +34,11 @@ static RELOAD_SIG_SET: AtomicBool = AtomicBool::new(false);
 /// 用版本号而不是 `AtomicBool` 是为了不丢事件：bool 版本要么清得太早
 /// （读到旧拓扑），要么得配一个重试循环；比大小天然幂等
 static TOPO_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// 配置发布代。每次成功发布 +1，发布用 CAS：从 `e0` 起跑的解析只有在
+/// 期间没有更新的发布落地时才能写回。`RELOAD_LOCK` 目前让并发解析串行，
+/// 这一层仍保留——锁一旦被拆（例如把解析挪出锁外），「后完成的旧解析覆盖
+/// 新配置」就是现成的回归
+static CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
 static TOPO_APPLIED: AtomicU64 = AtomicU64::new(0);
 
 /// 「读文件 → 解析 → 发布」是三步，配置线程与 Web 的 `config_reload_now()`
@@ -723,6 +728,19 @@ fn build_trunc_keys(pkgs: &HashSet<String>) -> HashSet<[u8; 15]> {
 }
 
 pub static CURRENT_CONFIG: Mutex<Option<Arc<AppConfig>>> = Mutex::new(None);
+
+/// 当前生效配置的代（每发布一次 +1）。日志与测试用它判断「这次读到的
+/// 配置是不是同一次发布」
+pub fn epoch() -> u64 {
+    CONFIG_EPOCH.load(Ordering::Acquire)
+}
+
+/// 从 `from` 起跑的那次发布抢代。抢到才允许写全局，抢不到说明期间
+/// 已有更新的配置落地，本次结果作废（否则旧配置会盖掉新配置）
+fn try_bump(cell: &AtomicU64, from: u64) -> bool {
+    cell.compare_exchange(from, from + 1, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
 
 pub static PARSE_FAILS: AtomicUsize = AtomicUsize::new(0);
 
@@ -2344,6 +2362,8 @@ fn config_reload(last_mtime: &mut i64) {
     let Some(cfg) = lock_ignore_poison(&CURRENT_CONFIG).clone() else {
         return;
     };
+    // 解析起点拿一次代：解析完成后必须还是这一代才允许发布
+    let epoch_before = CONFIG_EPOCH.load(Ordering::Acquire);
     let file = lock_ignore_poison(&CONFIG_FILE).clone();
     // 热插拔过：重新读在线核集合。`init_cpu_topo` 只用一次系统调用级别的
     // 代价，而热插拔本来就是低频事件；沿用旧拓扑会让「大簇上线」这件事
@@ -2387,6 +2407,12 @@ fn config_reload(last_mtime: &mut i64) {
     let Some(new_cfg) = reload_config(&file, &topo, last_mtime, cfg.as_ref()) else {
         return;
     };
+    if !try_bump(&CONFIG_EPOCH, epoch_before) {
+        // 解析期间已有更新的配置发布（例如 Web 保存与配置文件写入撞在一起）。
+        // 本次读到的内容更旧或相同，丢掉；新配置的发布者已经置了 CONFIG_UPDATED
+        crate::diag::tag("配置", "丢弃一份并发重载：解析期间已有更新的配置生效");
+        return;
+    }
     {
         // 日志门槛跟配置走：配置里写了就是权威，删掉该键回落到环境变量。
         // 放在发布点而不是解析点，避免「解析了但配置被判无效」时也改了全局状态
@@ -3311,4 +3337,13 @@ mod tests {
         let mixed = split_names(&format!("com.short,{pkg32}"), MAX_PKG_LEN).unwrap();
         assert_eq!(mixed.len(), 2, "混合名单必须两项都在：{:?}", mixed);
     }
+    #[test]
+    fn config_epoch_rejects_stale_publish() {
+        let cell = AtomicU64::new(7);
+        assert!(try_bump(&cell, 7), "同代第一次抢必须成功");
+        assert_eq!(cell.load(Ordering::Acquire), 8);
+        assert!(!try_bump(&cell, 7), "同一代第二次抢必须失败：旧解析不能盖新配置");
+        assert!(try_bump(&cell, 8), "新一代必须能发布");
+    }
+
 }

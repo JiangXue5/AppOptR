@@ -925,6 +925,37 @@ impl CpuSet {
     }
 
     pub fn get_affinity(tid: i32) -> Option<CpuSet> {
+        Real::get_affinity(tid)
+    }
+
+    pub fn set_affinity(&self, tid: i32) -> io::Result<()> {
+        Real::set_affinity(self, tid)
+    }
+}
+
+/// 线程亲和性：唯一需要内核的两种操作。真实实现是 `Real`，测试用自己
+/// 的类型实现它，就能在没有内核支持的机器上跑「失败分支」与「重试」逻辑
+pub trait ThreadOps {
+    fn get_affinity(tid: i32) -> Option<CpuSet>;
+    fn set_affinity(cpus: &CpuSet, tid: i32) -> io::Result<()>;
+}
+
+/// 建组与写组文件：mkdir/chmod/chown 三个系统调用加读写两个文件。
+/// 只在这五个动作上开洞，其余（`cpus`/`mems` 的内容解析、可用集合求交）
+/// 都是纯函数，本来就测得到
+pub trait GroupOps {
+    fn mkdir(&self, path: &std::path::Path) -> io::Result<()>;
+    fn chmod(&self, path: &std::path::Path, mode: u32) -> io::Result<()>;
+    fn chown(&self, path: &std::path::Path, uid: u32, gid: u32) -> io::Result<()>;
+    fn read(&self, path: &std::path::Path) -> io::Result<String>;
+    fn write(&self, path: &std::path::Path, data: &str) -> io::Result<()>;
+}
+
+/// 真实内核与文件系统
+pub(crate) struct Real;
+
+impl ThreadOps for Real {
+    fn get_affinity(tid: i32) -> Option<CpuSet> {
         let mut curr = CpuSet::new();
         let ret = unsafe {
             libc::sched_getaffinity(
@@ -936,20 +967,57 @@ impl CpuSet {
         if ret == -1 { None } else { Some(curr) }
     }
 
-    pub fn set_affinity(&self, tid: i32) -> io::Result<()> {
+    fn set_affinity(cpus: &CpuSet, tid: i32) -> io::Result<()> {
         let ret = unsafe {
             libc::sched_setaffinity(
                 tid,
                 std::mem::size_of::<CpuSet>(),
-                self as *const CpuSet as *const libc::cpu_set_t,
+                cpus as *const CpuSet as *const libc::cpu_set_t,
             )
         };
         if ret == -1 {
             Err(io::Error::last_os_error())
         } else {
-            remember_mask_write(tid, self);
+            remember_mask_write(tid, cpus);
             Ok(())
         }
+    }
+}
+
+impl GroupOps for Real {
+    fn mkdir(&self, path: &std::path::Path) -> io::Result<()> {
+        let c =
+            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if unsafe { libc::mkdir(c.as_ptr(), 0o755) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn chmod(&self, path: &std::path::Path, mode: u32) -> io::Result<()> {
+        let c =
+            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if unsafe { libc::chmod(c.as_ptr(), mode) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn chown(&self, path: &std::path::Path, uid: u32, gid: u32) -> io::Result<()> {
+        let c =
+            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if unsafe { libc::chown(c.as_ptr(), uid, gid) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn read(&self, path: &std::path::Path) -> io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    fn write(&self, path: &std::path::Path, data: &str) -> io::Result<()> {
+        fs::write(path, data)
     }
 }
 
@@ -1062,26 +1130,125 @@ pub fn parse_cpu_spec(spec: &str, topo: &CpuTopology) -> CpuSet {
 
 /// 创建 cpuset 子目录并写入 cpus 与 mems
 pub(crate) fn create_cpuset_dir(path: &str, cpus: &str, mems: &str) -> bool {
-    let c_path = CString::new(path).expect("cpuset path 受控输入，无 NUL");
-    let ret = unsafe { libc::mkdir(c_path.as_ptr(), 0o755) };
-    if ret != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EEXIST) {
-            return false;
+    ensure_group_dir(&Real, path, cpus, mems)
+}
+
+/// 建组 + 写 cpus/mems 的完整流程，系统调用全部经 `GroupOps`。
+/// 已存在（EEXIST）按「接管」处理：cpus/mems 照样覆盖成本轮的值，
+/// 这是 `create_cpuset_dir` 的既有语义，`create_base_dir` 另有归属判断
+fn ensure_group_dir<S: GroupOps>(sys: &S, path: &str, cpus: &str, mems: &str) -> bool {
+    let dir = std::path::Path::new(path);
+    if let Err(e) = sys.mkdir(dir)
+        && e.raw_os_error() != Some(libc::EEXIST)
+    {
+        return false;
+    }
+    if sys.chmod(dir, 0o755).is_err() {
+        return false;
+    }
+    if sys.chown(dir, 0, 0).is_err() {
+        return false;
+    }
+    if sys.write(&dir.join("cpus"), cpus).is_err() {
+        return false;
+    }
+    sys.write(&dir.join("mems"), mems).is_ok()
+}
+
+#[cfg(test)]
+mod t6_mock {
+    use super::*;
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    /// 记录调用顺序并注入失败：建组逻辑（含 EEXIST 容忍、失败短路）不需要
+    /// root、不需要真 cpuset 就能验证
+    struct Mock {
+        calls: RefCell<Vec<String>>,
+        mkdir_err: Option<i32>,
+        chmod_err: bool,
+        mems_err: bool,
+    }
+    impl Mock {
+        fn new() -> Mock {
+            Mock { calls: RefCell::new(Vec::new()), mkdir_err: None, chmod_err: false, mems_err: false }
+        }
+        fn log(&self, s: String) {
+            self.calls.borrow_mut().push(s);
         }
     }
-    if unsafe { libc::chmod(c_path.as_ptr(), 0o755) } != 0 {
-        return false;
+    impl GroupOps for Mock {
+        fn mkdir(&self, path: &Path) -> io::Result<()> {
+            self.log(format!("mkdir {}", path.display()));
+            match self.mkdir_err {
+                Some(code) => Err(io::Error::from_raw_os_error(code)),
+                None => Ok(()),
+            }
+        }
+        fn chmod(&self, path: &Path, mode: u32) -> io::Result<()> {
+            self.log(format!("chmod {:o} {}", mode, path.display()));
+            if self.chmod_err { Err(io::Error::from_raw_os_error(libc::EPERM)) } else { Ok(()) }
+        }
+        fn chown(&self, path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+            self.log(format!("chown {}:{} {}", uid, gid, path.display()));
+            Ok(())
+        }
+        fn read(&self, _path: &Path) -> io::Result<String> {
+            Ok(String::new())
+        }
+        fn write(&self, path: &Path, data: &str) -> io::Result<()> {
+            self.log(format!("write {} = {}", path.display(), data));
+            if self.mems_err && path.ends_with("mems") {
+                Err(io::Error::from_raw_os_error(libc::EACCES))
+            } else {
+                Ok(())
+            }
+        }
     }
-    if unsafe { libc::chown(c_path.as_ptr(), 0, 0) } != 0 {
-        return false;
+
+    #[test]
+    fn group_dir_creation_logs_five_syscalls_in_order() {
+        let m = Mock::new();
+        assert!(ensure_group_dir(&m, "/dev/cpuset/AppOpt/test", "0-7", "0"));
+        assert_eq!(
+            *m.calls.borrow(),
+            vec![
+                "mkdir /dev/cpuset/AppOpt/test".to_string(),
+                "chmod 755 /dev/cpuset/AppOpt/test".to_string(),
+                "chown 0:0 /dev/cpuset/AppOpt/test".to_string(),
+                "write /dev/cpuset/AppOpt/test/cpus = 0-7".to_string(),
+                "write /dev/cpuset/AppOpt/test/mems = 0".to_string(),
+            ]
+        );
     }
-    let cpus_path = format!("{}/cpus", path);
-    if fs::write(&cpus_path, cpus).is_err() {
-        return false;
+
+    #[test]
+    fn existing_group_dir_is_taken_over_not_aborted() {
+        let m = Mock { mkdir_err: Some(libc::EEXIST), ..Mock::new() };
+        assert!(ensure_group_dir(&m, "/dev/cpuset/AppOpt", "0-7", "0"));
+        assert!(m.calls.borrow().iter().any(|c| c.starts_with("chmod")));
     }
-    let mems_path = format!("{}/mems", path);
-    fs::write(&mems_path, mems).is_ok()
+
+    #[test]
+    fn mkdir_failure_other_than_eexist_short_circuits() {
+        let m = Mock { mkdir_err: Some(libc::EACCES), ..Mock::new() };
+        assert!(!ensure_group_dir(&m, "/dev/cpuset/AppOpt", "0-7", "0"));
+        assert_eq!(m.calls.borrow().len(), 1, "建目录失败后不该再碰别的节点");
+    }
+
+    #[test]
+    fn chmod_failure_stops_before_writing() {
+        let m = Mock { chmod_err: true, ..Mock::new() };
+        assert!(!ensure_group_dir(&m, "/dev/cpuset/AppOpt", "0-7", "0"));
+        assert!(!m.calls.borrow().iter().any(|c| c.starts_with("write")));
+    }
+
+    #[test]
+    fn mems_write_failure_is_reported() {
+        let m = Mock { mems_err: true, ..Mock::new() };
+        assert!(!ensure_group_dir(&m, "/dev/cpuset/AppOpt", "0-7", "0"));
+        assert!(m.calls.borrow().iter().any(|c| c.ends_with("mems = 0")));
+    }
 }
 
 /// 建 base 目录。与子目录不同，base 的名字来自用户配置，可能撞上已存在的
