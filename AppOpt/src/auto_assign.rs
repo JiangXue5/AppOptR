@@ -385,12 +385,13 @@ fn merge_into(
     (list, added, dropped)
 }
 
-/// 前台 cpuset 的线程表。真机上 `/top-app` 与 `/foreground` 至少有一个存在：
-/// 前者是正在交互的进程，后者包含前一个还在前台组里的进程（切换动画期间），
-/// 两个都看才不至于漏掉刚被切到后台、但仍是用户刚用过的那个 App
-const FG_TASKS: [&str; 2] = ["/dev/cpuset/top-app/tasks", "/dev/cpuset/foreground/tasks"];
+/// 前台进程所在的 cpuset。读的是 `cgroup.procs`（进程）而不是 `tasks`
+/// （线程）：候选要的是「这个 App 的线程」，而线程名与包名没有对应关系，
+/// 必须先由进程拿到包名，再顺着 `/proc/<pid>/task` 枚举线程
+const FG_PROCS: [&str; 2] = ["/dev/cpuset/top-app/cgroup.procs", "/dev/cpuset/foreground/cgroup.procs"];
 
-/// 解析 cpuset `tasks` 文件：一行一个 tid，文件损坏时跳过非数字行
+/// 解析 cpuset 的 `tasks` / `cgroup.procs` 文件：一行一个 tid/pid，
+/// 文件损坏时跳过非数字行
 fn parse_tids(text: &str) -> Vec<i32> {
     text.split_whitespace()
         .filter_map(|t| t.parse::<i32>().ok())
@@ -398,37 +399,68 @@ fn parse_tids(text: &str) -> Vec<i32> {
         .collect()
 }
 
-/// 周期扫一次前台线程，把「还活着、还没规则」的线程按前台样本喂给 `note`。
+/// `cmdline` 的第一段（argv[0]）。Android App 的 argv[0] 就是包名；
+/// 原生程序是路径，取 basename 后才能和配置里的包名比
+fn argv0_name(text: &str) -> Option<&str> {
+    let first = text.split('\0').next()?.trim();
+    if first.is_empty() {
+        return None;
+    }
+    Some(first.rsplit('/').next().unwrap_or(first).trim())
+}
+
+/// 前台 cpuset 里的进程号。`top-app` 为空（部分 ROM 只用 foreground 组，
+/// 或当前只有输入法在这两个组）时回退到 `foreground`
+fn foreground_pids() -> Vec<i32> {
+    for path in FG_PROCS {
+        if let Ok(text) = fs::read_to_string(path) {
+            let pids = parse_tids(&text);
+            if !pids.is_empty() {
+                return pids;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// 周期扫一次前台进程的线程，把「还活着、还没规则」的线程按前台样本喂给 `note`。
 ///
-/// eBPF 模式下 `task_apply` 只在新线程、改名、被外部改写时运行，启动全扫
-/// 之后未命中规则的线程再也不会被观察：`fg_secs` 停在 0，60 秒门永远到
-/// 不了，候选列表恒空——开关打开了却从来没有任何建议。周期同步只遍历
-/// 「已经命中规则」的 tasks，同样看不到这些线程（而且它们已被规则覆盖，
-/// 本来就不该建议）。所以只能由这里主动扫前台 cpuset。
+/// 为什么要自己扫：
+/// 1. eBPF 模式下 `task_apply` 只在新线程、改名、被外部改写时运行，启动全扫
+///    之后未命中规则的线程再也不会被观察，`fg_secs` 停在 0，60 秒门永远到不了；
+/// 2. 周期同步只遍历 `tasks` 里已命中规则的线程，而它们已被 `covered()` 过滤，
+///    本来就不该出现在候选里；
+/// 3. 线程名（`RenderThread`）与包名没有对应关系，`comm_to_pkg` 只能认出
+///    主线程，认不出普通工作线程——必须从**进程**拿包名，再枚举它的线程。
 ///
-/// 成本：前台线程通常几十到几百个，每 60 秒一次、每个两次小文件读；
-/// 与已有的全量 /proc 扫描（每个线程若干次读）相比可以忽略
+/// 成本：前台通常 1–3 个进程、几十到几百个线程，每 60 秒一轮，每线程一次
+/// 小文件读；比已有的全量 /proc 扫描便宜得多
 fn observe_foreground(cfg: &AppConfig) {
-    let mut seen_tids: std::collections::HashSet<i32> = std::collections::HashSet::new();
-    for path in FG_TASKS {
-        let Ok(text) = fs::read_to_string(path) else { continue };
-        for tid in parse_tids(&text) {
-            if !seen_tids.insert(tid) {
+    for pid in foreground_pids() {
+        let Ok(cmdline) = fs::read_to_string(format!("/proc/{}/cmdline", pid)) else { continue };
+        let Some(pkg) = argv0_name(&cmdline).and_then(|n| cfg.pkgs.contains(n).then(|| n.to_string())) else {
+            continue;
+        };
+        let Ok(rd) = fs::read_dir(format!("/proc/{}/task", pid)) else { continue };
+        for ent in rd.flatten() {
+            let Some(tid) = ent.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
                 continue;
-            }
-            let Ok(comm) = fs::read_to_string(format!("/proc/{}/comm", tid)) else { continue };
+            };
+            // 走 `/proc/<pid>/task/<tid>/comm`：tid 被复用或线程刚退出时这里
+            // 直接失败，比先读 `/proc/<tid>/comm` 再比对更省一次读
+            let Ok(comm) = fs::read_to_string(format!("/proc/{}/task/{}/comm", pid, tid)) else {
+                continue;
+            };
             let comm = comm.trim();
-            if comm.is_empty() || comm.len() > 15 {
+            if comm.is_empty() {
                 continue;
             }
-            // 前台组里也可能混着系统线程（AMS 把 provider 进程放进来），
-            // 认不出包名的不进建议表，避免给 `HWC release` 这类名字乱配规则
-            let Some(pkg) = crate::rule_match::comm_to_pkg(tid, comm, cfg) else { continue };
             note(&pkg, comm, tid, true);
         }
     }
 }
 
+/// 把内存候选合并进文件。
 /// 把内存候选合并进文件。
 ///
 /// 本函数同时负责**清理过期行**：`load_file` 已经把它们过滤掉了，若只按
@@ -481,6 +513,14 @@ pub fn reset() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argv0_names_package_or_basename() {
+        assert_eq!(argv0_name("com.example.app\0--flag\0"), Some("com.example.app"));
+        assert_eq!(argv0_name("/system/bin/app_process64\0"), Some("app_process64"));
+        assert_eq!(argv0_name("\0"), None);
+        assert_eq!(argv0_name(""), None);
+    }
 
     #[test]
     fn task_table_parsing_skips_garbage() {

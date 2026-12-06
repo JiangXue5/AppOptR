@@ -1,19 +1,23 @@
-### v3.4.0-beta15更新日志
-### Auto Assign 候选一直是空的（eBPF 模式）
+### v3.4.0-beta16更新日志
+### Auto Assign 候选：改成「进程 → 线程」
 
-现象：`@auto_assign=on`，规则页始终没有「推荐规则」卡片，一条候选都没出现过。
+beta15 的前台扫描取的是 cpuset 的 **线程表**，再用 `comm_to_pkg(线程名)` 反查包名——这条路径只对主线程成立（主线程的 comm 就是包名），`RenderThread`、`GPU completion` 这类真正的候选线程全部被当成「认不出包名」丢掉，所以装上也依然没有推荐。
 
-根因：候选要求**前台累计观察 ≥60 秒**，而 eBPF 稳态下会调用 `auto_assign::note` 的只有三条路径——启动/配置变更的全量扫描（每个线程一次）、fork/改名/外部改写事件（再一两次）、周期同步（只遍历已经命中规则、进了 `tasks` 的线程，而这些线程已被 `covered()` 过滤，不可能成为候选）。未命中规则的前台线程只会被看到一次，`fg_secs` 停在 0，60 秒门永远到不了。
+现在改成两步：
 
-修复：`flush()`（60 秒一轮）之前先扫一次前台 cpuset 的线程表——`/dev/cpuset/top-app/tasks` 与 `/dev/cpuset/foreground/tasks`，按 `comm → 包名` 解析后以 `fg=true` 记一次样本。前台线程通常几十到几百个，每个两次小文件读，与已有的全量 /proc 扫描相比可忽略。
+1. 读 `/dev/cpuset/top-app/cgroup.procs`（进程），为空时回退 `foreground`；
+2. 用 `/proc/<pid>/cmdline` 的 argv[0] 认出包名（必须是配置里出现过的包），再枚举 `/proc/<pid>/task` 下每个线程，取各自的 comm 记前台样本。
 
-- 认不出包名的线程（前台组里混着的系统线程）不进建议表，避免给 `HWC release` 这类名字乱配规则。
-- 新增 `parse_tids` 单测（脏行、负数、空文件）。
+这样线程名不用反查包名，`RenderThread` 这类线程也能进建议表；主线程仍然按角色跳过（Unknown 不出单条建议）。
+
+- 命令行工具、shell 这类 argv[0] 不是包名的进程直接跳过；
+- 线程读 `comm` 走 `/proc/<pid>/task/<tid>/comm`，线程刚退出或 tid 被复用时这次读失败即跳过，不猜；
+- 新增 `argv0_name` 单测（包名、路径 basename、空 argv）。
 
 ### 验证
 
-`cargo test --release`：538 passed / 2 failed / 2 ignored（仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）。
+`cargo test --release`：539 passed / 2 failed / 2 ignored（新增 1 条；仍只有 `load.rs:204`、`pmu_allocator.rs:841` 两条 proot 环境用例）。
 
 ### 真机验收
 
-把某个**尚未配规则**的 App 放前台 >60 秒（刷一会儿再退回），进 WebUI →「规则」页顶部应出现「推荐规则 N 条」卡片，点「采纳」写规则、点垃圾桶忽略。若仍为空，日志里 `候选 新增 N 条` 会和 `grep 候选` 对上，可据此定位是扫不到前台线程还是 `comm_to_pkg` 认不出包名。
+用**配置里已有的**应用（先确认它在这份 applist.conf 里），前台连续用 2 分钟以上（第一分钟只累计样本，第二分钟才过 60 秒门），然后进 WebUI「规则」页——顶部应出现「推荐规则 N 条」。日志里会同时出现 `候选 新增 N 条`；若仍为空，先看这行有没有、再看应用是否在配置里。
