@@ -114,6 +114,26 @@ for (const name of baseline)
 for (const name of declared)
   if (!baseline.includes(name)) warn.push(`新顶层声明 ${name}：请加进 tools/web-decls.txt`);
 
+/* 八、动作名闭环：`onAct("x")` 注册的名字必须在模板里有对应 `data-act="x"`。
+   `#sh-x` 这类静态壳里的按钮不经过 mount，漏掉 data-act 后点了没反应，
+   这类坏法没有报错、没有日志，只能靠结构检查兜住。
+   名字也可能由 `setAttribute("data-act", "x")` 在脚本里挂上，两种写法都要算。 */
+const registered = new Set();
+const used = new Set();
+const all = [...files.map((f) => f.text), readFileSync(join(SRC, "shell", "20-mid.html"), "utf8")];
+for (const f of files) {
+  for (const m of f.text.matchAll(/onAct\(\s*"([^"]+)"/g)) registered.add(m[1]);
+  for (const m of f.text.matchAll(/data-act="([^"]+)"/g)) used.add(m[1]);
+  for (const m of f.text.matchAll(/setAttribute\(\s*"data-act"\s*,\s*"([^"]+)"/g)) used.add(m[1]);
+}
+for (const f of readdirSync(join(SRC, "shell")).filter((f) => f.endsWith(".html"))) {
+  const html = readFileSync(join(SRC, "shell", f), "utf8");
+  for (const m of html.matchAll(/data-act="([^"]+)"/g)) used.add(m[1]);
+}
+for (const name of registered)
+  if (!used.has(name))
+    fails.push(`动作 ${name} 注册了 onAct，但没有任何模板元素带 data-act="${name}"（点了不会有反应）`);
+
 if (warn.length) for (const w of warn) console.log("可以更好：" + w);
 if (fails.length) {
   for (const f of fails) console.error("✗ " + f);
