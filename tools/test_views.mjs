@@ -192,6 +192,15 @@ for (const name of ["fmtAgo", "agoTxt", "paintOffline", "fmtUp", "renderDiag", "
 apply({ status, cfg, diag, rt, rules });
 check("renderOver", () => run("renderOver()"));
 check("renderDiag", () => run("renderDiag()"));
+check("diag 只平铺 12 格", () => {
+  const h = String(el("d-stats").innerHTML);
+  const head = h.split('<details class="dm">')[0];
+  const cells = head.match(/class="stat\b/g) || [];
+  if (cells.length !== 12) throw new Error(`首屏 ${cells.length} 格，应为 12 格`);
+  if (!h.includes('class="dm"')) throw new Error("明细没有折叠");
+  if (!h.includes("概览")) throw new Error("缺概览分组");
+  if (!h.includes("最近失败的线程")) throw new Error("折叠里的失败明细丢了");
+});
 check("renderThreads", () => run("renderThreads()"));
 check("renderLambda", () => run("renderLambda(S.status.lambda)"));
 check("renderRules", () => run("renderRules()"));

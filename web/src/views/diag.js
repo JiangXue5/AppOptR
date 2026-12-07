@@ -21,12 +21,26 @@
         const grp = (h, note, cells) =>
           '<div class="dgh">' + h + '</div><div class="dgn">' + note + "</div>" + cells;
         let g = "";
+        let rest = "";
+        const cells12 = [
+          ["调用", a.calls, ""], ["真写", a.writes, ""], ["短路", a.noop, ""],
+          ["失败", a.failed, "e"], ["写前不一致", a.clip, ""], ["被裁剪", a.ineffective, "w"],
+          ["按组重绑", a.retarget, ""], ["桶重设", a.bucket_reset, ""],
+          ["外部加核", a.external_widen, ""], ["后台组跳过", a.sysgroup_skip, ""],
+          ["规则来源", a.rule, ""], ["同步来源", a.sync, ""],
+        ];
         g += grp(
+          "概览",
+          "12 个关键计数；其余按组折叠在下面，点开就是原来的全部明细。",
+          cells12.map(([k, v, c]) => statHTML(k, v, c)).join(""),
+        );
+
+        rest += grp(
           "写入结果",
           "调用=尝试写入的次数；真写=内核接受了新掩码；短路=读回已一致，直接返回。",
           statHTML("调用", a.calls) + statHTML("真写", a.writes) + statHTML("短路", a.noop),
         );
-        g += grp(
+        rest += grp(
           "失败",
           "errno 说明内核为什么拒绝；线程已退出（ESRCH）是竞态，不计入故障。",
           statHTML("失败", a.failed, "e") +
@@ -40,7 +54,7 @@
         const fails = (a.fails || []).filter((f) => f && (num(f.tid) || f.comm));
         if (fails.length) {
           const en = { 1: "无权限", 13: "无权限", 22: "无效参数", 38: "不支持" };
-          g +=
+          rest +=
             '<div class="dgh">最近失败的线程</div>' +
             '<div class="dgn">同一条线程的同一种错误只留最近一次；「→」后面是规则要求的目标核。</div>' +
             '<div class="flist">' +
@@ -64,12 +78,12 @@
               .join("") +
             "</div>";
         }
-        g += grp(
+        rest += grp(
           "cpuset",
           "目录写入失败时改由 sched_setaffinity 单独维持；连续失败会暂停一段时间不再尝试。",
           statHTML("cpuset 失败", a.cpuset_fail, "w") + statHTML("cpuset 暂停", a.cpuset_paused ? 1 : 0),
         );
-        g += grp(
+        rest += grp(
           "校验与重绑",
           "写前不一致=写入之前读到的掩码是目标的子集（多数随后就写宽了，不等于没绑上）；已写宽=其中已按目标补回的次数（不会超过写前不一致）；重置=被整体写回更宽的集合；桶重设=系统改桶后把组内线程设成新集合（下一轮写回即恢复）；改簇=被挪到另一簇；被裁剪=写入后回读仍窄，分三态：组上限裁窄（读回正好是组能给的全部）、其它写入方裁窄、组集合读不到；按组重绑=按线程当前所在组重算并写成功（目标在规划后过期）。",
           statHTML("写前不一致", a.clip) +
@@ -115,17 +129,21 @@
               statHTML("已接管", a.pin_writes) +
               statHTML("已跟随", a.follow_merges),
           );
-        g += grp(
+        rest += grp(
           "跳过",
           "后台组跳过=系统把线程放进受限组，规则目标不在该组；无交集=目标与该组生效集合没有交集，内核必然拒绝；写入竞争=写完连续两次回读给出两个集合，有组件同时写这条线程。",
           statHTML("后台组跳过", a.sysgroup_skip) + statHTML("无交集", a.unreachable, "w"),
         );
-        g += grp(
+        rest += grp(
           "来源",
           "按触发原因拆分，用来看绑核主要由规则、定时同步还是分层动态调度驱动。",
           statHTML("规则来源", a.rule) + statHTML("同步来源", a.sync) + statHTML("动态调度", a.sched),
         );
-        mount($("d-stats"), g, g);
+        mount(
+          $("d-stats"),
+          g + '<details class="dm"><summary>全部 41 项计数（按组折叠）</summary>' + rest + "</details>",
+          g + rest,
+        );
         $("d-line").textContent = a.line || "";
         $("d-errno").textContent = a.errno_line || "";
         const jank = (d.jank || []).slice().sort((x, y) => num(y.wait_ms) - num(x.wait_ms));
