@@ -7,6 +7,7 @@
 
 - 2026-12-17：把四份旧任务书重排为 `docs/roadmap/`（一主三附 + 索引），事实按本仓库 `3.0.0` / `618bf4a` 实测重算。
 - 2026-12-17：建立文档治理三件套：`AGENTS.md`（硬规则）、`docs/ARCHITECTURE.md`（模块与统一封装索引）、本文件。
+- 2026-12-17：文档审计与精简——修正 15 处事实错误（`let _ =` 29、deadline 表述、B-02/B-09 编号、术语表标识、`daemon.sh` 停止逻辑、`lifecycle` 写侧入口名、批次依赖倒置等）；删主纲原 §12 交付物与 §13.0 外部参考；4.0 合并为两个 beta；门禁收敛为 `check_all.sh` 一条命令 + 6 行 PR 模板。
 - **未改任何源码**：代码基线仍是 `618bf4a`（3.0.0）；后续 commit `965a836` 只新增文档（`docs/roadmap/` 5 份 + `.uploads/` 4 份原件），`AppOpt/**` 等源码零改动。
 
 ## 2 关键决策与原因
@@ -19,10 +20,8 @@
 
 ## 3 改动文件清单
 
-- 新增（本轮，未跟踪）：`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/HANDOFF.md`
-- 已入库（commit `965a836`）：`docs/roadmap/README.md`、`01-总纲-4.0-5.0-重构方案.md`、`02-附件A-工程标准化细则.md`、`03-附件B-扫描与触发统一.md`、`04-附件C-常量表清单.md`，以及 `.uploads/` 4 份原件
-- 本轮未提交改动：`docs/roadmap/README.md`（新增 §6 相关文档）、`docs/roadmap/04-附件C-常量表清单.md`（措辞：生成脚本未入库）
-- 未改：`AppOpt/**`、`AppOpt-ebpf/**`、`web/**`、`module/**`、`tools/**`、`build.sh`、`.github/**`
+- 文档：`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/HANDOFF.md`（未跟踪）+ `docs/roadmap/` 5 份（已由 `965a836` 入库，本轮有未提交改动）。
+- 未改：`AppOpt/**`、`AppOpt-ebpf/**`、`web/**`、`module/**`、`tools/**`、`build.sh`、`.github/**`。
 
 ## 4 验证结果
 
@@ -31,12 +30,12 @@
 | `cargo fmt --all -- --check` | 退出 1，7 处 diff / 7 文件（`config`/`lifecycle`/`main`/`pmu`/`rt`/`rule_edit`/`web`） |
 | `node tools/test_web.mjs` | 85 项通过，退出 0 |
 | `cargo test --release` / `cargo clippy` | **未执行**：离线环境无依赖缓存（`cargo metadata --offline` 失败） |
-| 文档自检 | 五份 roadmap 文档表格列数校验通过；编号体系无冲突；行号与源码逐条核对过 |
+| 文档自检 | 8 份文档表格列数校验 0 异常；编号体系无冲突；行号与源码逐条核对（含本轮 15 处修正）；残留引用（`4.0-β3`、`terminology.md`、`@log.privacy`、`cpuset.rs:851`、`let _ =` 30）已清零 |
 
 ## 5 遗留问题 / 风险
 
 - **测试与 lint 基线缺失**：主纲 §3/§9 的「测试全绿、clippy 0」目前无法判定，需在有网络的环境补一次。
-- **真机证据缺失**：性能指标、`EINVAL` 触发次数、24 h WRN 均未测；B-02 自证协议（`collect.sh` + `bench_compare.mjs`）尚未建立。
+- **真机证据缺失**：性能指标、`EINVAL` 触发次数、24 h WRN 均未测；B-02 自证协议（`collect.sh`；`bench_compare.mjs` 可选）尚未建立。
 - **附件 C 生成脚本未入库**：表格按附件 C §0 口径由一次性脚本生成；若要长期做 R3「新增常量登记 + 行数比对」，需把脚本落到 `tools/`。
 - **未提交**：三件套（`AGENTS.md`、`docs/ARCHITECTURE.md`、`docs/HANDOFF.md`）与两处 roadmap 改动尚未提交；`.uploads/` 4 份原件已被 `965a836` 纳入版本库（仅作历史参照，不再作为执行依据）。
 - **Breaking 待确认**：`@group=mask` 废弃、`@pmu*`/`@lambda*` 改名兼容窗口是否接受。

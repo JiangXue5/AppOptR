@@ -59,6 +59,6 @@
 
 1. 仓库里**没有** `snap` / `evict` / `log` / `cmd` / `cgwatch` / `pulse` / `consts` / `sys` / `procfs` / `cgroup`，前端是单文件 `web/index.html`（无 `web/src/`、无构建步骤）。旧任务书对这些的引用已作废，不要据此写代码或文档。
 2. 统一底层入口（清单与行号见 `docs/ARCHITECTURE.md` §4）：锁 `lock_ignore_poison`、日志 `diag::tag`、`/proc` 遍历 `proc_walk` / `proc_walk_set`、cpuset 根 `base_cpuset()`、配置写 `rule_edit`、设置写 `Settings::save`、令牌比较 `token_eq`。新代码走这些入口，不新造。
-3. 可用验证手段：`cargo fmt --all -- --check`、`node tools/test_web.mjs`、`./build.sh -a all`；`cargo test` / `cargo clippy` 需要依赖缓存，离线环境会失败——跑不了就明说，不要写「已通过」。`tools/check_src.sh`、`tools/check_all.sh` 尚不存在（5.0 交付物），不要假装调用。
+3. 可用验证手段：`cargo fmt --all -- --check`、`node tools/test_web.mjs`、`./build.sh -a all`；`cargo test` / `cargo clippy` 需要依赖缓存，离线环境会失败——跑不了就明说，不要写「已通过」。`tools/check_src.sh`、`tools/check_all.sh` 尚不存在（5.0 交付物），不要假装调用。门禁的唯一入口是 `tools/check_all.sh`（5.0-β4 交付）；`check_src.sh` 只做 C1–C5 + R1/R2/R4/R5，R3 常量登记与 C6 探针按需手动跑。
 4. 重构纪律：同一 commit 不「搬 + 改」；拆文件/建门面期间冻结 `AppOpt/src/**` 的其他改动；拆文件以「行多重集 diff = 0」为硬门禁。
-5. 范围与裁决以 `docs/roadmap/` 为准（指令 17→15、API 20→13、诊断格 22→12、计数器 36→20；兜底白名单 K1–K6；安全 SEC-K1…K6）。与既有 `docs/` 设计文档冲突时，先登记到主纲 §14 术语表与 B-13，不擅自改设计文档。
+5. 范围与裁决以 `docs/roadmap/` 为准（指令 17→15、API 20→13、诊断格 22→12、计数器 36→20；兜底白名单 K1–K6；安全 SEC-K1…K6）。与既有 `docs/` 设计文档冲突时，先登记到主纲 §13 术语表与 B-13，不擅自改设计文档。

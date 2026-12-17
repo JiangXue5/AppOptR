@@ -76,11 +76,11 @@
 | 重复 | 现状 | 收口目标 |
 |---|---|---|
 | `/proc` 遍历 | 3 处 `read_dir("/proc")`：`proc_mode.rs:309`、`web.rs:975`、`apply_affinity.rs:709`（底座自身） | `procfs` 门面（5.0-β1） |
-| 组目录枚举 | `cpuset.rs:851`、`lifecycle.rs:1068` | `cgroup` 门面（5.0-β1） |
+| 组目录枚举 | `cpuset.rs:852`、`lifecycle.rs:1068` | `cgroup` 门面（5.0-β1） |
 | 请求体解析 | `web.rs` 的 `from_slice` 16 处 | `body_json` 一处 |
 | 错误文案 | `err_json(400` 55、`err_json(409` 14 | 400 ≤3、409 ≤3 |
 | 日志 | `eprintln!` 11 处（`main.rs` 9、`diag.rs` 2） | `diag::tag` |
-| 吞错误 | `let _ =` 30 处 | 白名单 + 逐条处置（附件 A §3.2） |
+| 吞错误 | `let _ =` 29 处 | 白名单 + 逐条处置（附件 A §3.2） |
 | 绕过统一锁入口 | `apply_affinity.rs:239`、`lifecycle.rs:1036` | `lock_ignore_poison` |
 
 ## 6 分层现状与目标
@@ -96,5 +96,5 @@
 | 格式 | `cargo fmt --all -- --check` | 3.0.0 现状：退出 1，7 处 diff / 7 文件 |
 | 前端纯函数 | `node tools/test_web.mjs` | 3.0.0 现状：85 项通过 |
 | 单测 / lint | `cargo test --release`、`cargo clippy --release -- -D warnings` | 需依赖缓存；离线环境不可执行 |
-| 构建 | `./build.sh -a all` | 产物 `dist/AppOpt-<版本>-<ABI>.zip` |
+| 构建 | `./build.sh -a all` | 产物 `dist/AppOpt-<版本>-<ABI>[-<后缀>].zip`（`-o` 可改输出目录） |
 | CI | `.github/workflows/ci.yml` | 只构建 + 产物核对 + 发布 |
