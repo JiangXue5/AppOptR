@@ -80,16 +80,27 @@
 | 请求体解析 | `web.rs` 的 `from_slice` 16 处 | `body_json` 一处 |
 | 错误文案 | `err_json(400` 55、`err_json(409` 14 | 400 ≤3、409 ≤3 |
 | 日志 | `eprintln!` 11 处（`main.rs` 9、`diag.rs` 2） | `diag::tag` |
-| 吞错误 | `let _ =` 29 处 | 白名单 + 逐条处置（ROADMAP 附录 A.2） |
+| 吞错误 | `let _ =` 29 处 | 白名单 + 逐条处置（`docs/ROADMAP.md` §7.3） |
 | 绕过统一锁入口 | `apply_affinity.rs:239`、`lifecycle.rs:1036` | `lock_ignore_poison` |
 
 ## 6 分层现状与目标
 
 - **现状**：单 crate 平铺模块，模块间 `use crate::` 直接引用；系统调用（`libc::` 250 处）、`/proc` 路径字面量（24 处）、`/dev/cpuset`（53 处）散落在业务模块里；没有门面层。
 - **目标**（5.0-β1）：`sys.rs`（libc 唯一处）、`procfs.rs`、`cgroup.rs` 三个门面 + `scan.rs`；5.0-β3 拆 6 个大文件并引入 `pulse.rs` 周期表。
+
+拆文件目标（先搬后改，行多重集 diff = 0；`rt.rs` / `pmu.rs` / `pmu_lambda.rs` / `lifecycle.rs` 留后续批次）：
+
+| 现文件 | 行数 / 生产函数 | 最长函数 | 目标 |
+|---|---|---|---|
+| `main.rs` | 1016 / 7 | `main()` 696 | `cli.rs`、`app.rs`、`pulse.rs`、`main.rs` ≤60 行 |
+| `config.rs` | 2668 / 56 | `load_config_with()` 590 | `config/{parse,rules,reload,inotify,directives}.rs` |
+| `diag.rs` | 2536 / 49 | `periodic_summary()` 255 | `diag/{sink,stats,reasons,summary,fmt}.rs`（与 `diag_fmt.rs` 合并） |
+| `web.rs` | 2308 / 64 | `diag_json()` 174 | `web/{router,api_rules,api_cfg,api_diag,static}.rs` |
+| `sched.rs` | 2257 / 38 | `decide()` 191 | `sched/{decide,judge,state,report}.rs`（`decide` 保持纯函数，供 loom） |
+| `cpuset.rs` | 2213 / 70 | 无超长函数 | `cpuset/{set,group,eff,topo}.rs` |
 - **依赖方向约定**：门面层在最下，业务模块只依赖门面；前端只经 `web.rs` 的 `/api/*`；内核态与用户态只通过事件类型编号耦合。
-- **合并 / 拆分判据**：见 `docs/ROADMAP.md` §2.3（合并四条件、不合并三条件、AppOpt 自己的合并决策表）。
+- **合并 / 拆分判据**：见 `docs/ROADMAP.md` §2.2（合并四条件、不合并三条件、AppOpt 自己的合并决策表）。
 
 ## 7 构建与验证入口
 
-命令、现状与踩坑见 `docs/TESTING.md` §1 与 `docs/ENVIRONMENT.md` §1–§2；门禁总入口是 `tools/check_all.sh`（5.0-β4 交付）。
+命令、现状与踩坑见 `docs/ENVIRONMENT.md` §1–§3；门禁总入口是 `tools/check_all.sh`（5.0-β4-04 交付）。

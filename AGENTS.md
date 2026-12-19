@@ -12,7 +12,7 @@
 | 单测 | `cd AppOpt && cargo test --release` | 需依赖缓存；离线环境会失败 |
 | lint | `cd AppOpt && cargo clippy --release -- -D warnings` | 同上；5.0-β4 起进门禁 |
 | 构建 | `./build.sh -a all` | 产物 `dist/AppOpt-<版本>-<ABI>[-<后缀>].zip` |
-| 环境自检 | `scripts/check-env.sh`（待建） | 核对 cargo/rustc/node/python 与依赖缓存是否可用 |
+| 环境自检 | `scripts/check-env.sh`（待建） | 清单见 `docs/ENVIRONMENT.md` §1；跑不通先修环境，不要改代码绕过 |
 | 门禁总入口 | `bash tools/check_all.sh`（5.0-β4 交付） | 尚不存在，不要假装调用 |
 
 跑不了就写「未执行 + 原因」。**禁止写「已通过」而没有真实输出。**
@@ -35,7 +35,7 @@
 - **Plan**：先读代码、测试、目录与近期变更；不写代码，先用自己的话复述要做什么，列出受影响文件、假设与完成判据（DoD）。
 - **Guide**：实现满足 DoD 的**最小**改动；保持公开接口名稳定；一处一个职责；说明「哪些测试应该通过」。
 - **Verify**：跑真实命令，用真实输出确认。失败时**不要重写整个方案**——定位最可能的原因、给最小修复、说明哪条假设错了。
-- **DoD**：每个任务在 `docs/TASKS.md` 里有可执行判据；达标即停，不无限打磨（「done is done」）。
+- **DoD**：每个任务在 `docs/ROADMAP.md` §8 里有可执行判据；达标即停，不无限打磨（「done is done」）。
 - **Checkpoint**：每完成一个可验证子目标就落一次盘（commit 或更新 HANDOFF），出错可回退到上一个检查点。
 - **规模**：≥3 文件、跨模块或高风险 → 先出分步计划与影响面，确认后再改。
 - **止损**：同一问题连续 2 次未解决 → 停下，汇报已试方案、根因线索与卡点。
@@ -53,14 +53,12 @@
 | 文件 | 只存什么 | 约束 |
 |---|---|---|
 | `AGENTS.md`（本文件） | 长期硬规则 | ≤150 行 |
-| `docs/ARCHITECTURE.md` | 目录职责、模块索引、统一底层封装、边界与合并准则 | 只写路径与函数名，不贴实现 |
-| `docs/ROADMAP.md` | 4.0–5.0 计划：范围、原则、基线、批次、验收、风险、不做、盲区、术语 | 只写计划，不写进度 |
-| `docs/TASKS.md` | 执行清单：ID、依赖、DoD、状态 | **唯一进度源** |
-| `docs/DECISIONS.md` | 决策记录：背景 / 选项 / 决定 / 后果 | 只追加，3–5 行/条 |
-| `docs/ENVIRONMENT.md` | 工具链、踩坑（含可复制命令）、真机矩阵 | 事实与命令，不写愿望 |
-| `docs/TESTING.md` | 验证命令、固定样本与一致性断言、冒烟清单、自证协议 | — |
+| `docs/ARCHITECTURE.md` | 目录职责、模块索引、统一底层封装、已知重复、目标结构 | 只写路径与函数名，不贴实现 |
+| `docs/ROADMAP.md` | 4.0–5.0 计划 + 任务进度（§8）+ 关键决策（§14） | 状态只在这里改 |
+| `docs/ENVIRONMENT.md` | 环境自检、踩坑、验证命令、固定样本、冒烟清单、自证协议、产物约定 | 事实与命令，不写愿望 |
 | `docs/HANDOFF.md` | 当前迭代状态 | 覆盖更新，≤100 行 |
-| `docs/CONSTANTS.md` | 174 条生产 `const` 清单与去向 | 数据，勿手改 |
+
+常量清单不常驻：`python3 tools/gen_consts.py` 按需生成 `docs/CONSTANTS.md`（口径见 `docs/ROADMAP.md` §7.4）。
 
 ## 6 本项目事实约束（3.0.0 / `618bf4a`）
 
